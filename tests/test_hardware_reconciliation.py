@@ -345,6 +345,26 @@ source <(sed -n '/VM_STATE=\\$(virsh domstate/,/virsh autostart/p' "{startup_scr
         self.assertNotIn("destroy vyos-router", virsh_str)
         self.assertNotIn("define", virsh_str)
 
+    def test_systemd_service_dependencies_prevent_boot_hang(self):
+        """Verify that olg-orchestrator.service depends on network.target, NOT network-online.target, preventing 120s boot stalls."""
+        import pathlib
+        service_path = pathlib.Path(__file__).resolve().parent.parent / "systemd" / "olg-orchestrator.service"
+        content = service_path.read_text()
+        self.assertIn("After=network.target libvirtd.service docker.service", content)
+        self.assertIn("Requires=libvirtd.service docker.service", content)
+        self.assertIn("Wants=network.target", content)
+        self.assertIn("StartLimitIntervalSec=0", content)
+        self.assertNotIn("StartLimitBurst", content)
+        self.assertNotIn("network-online.target", content)
+
+    def test_nats_force_recreate_on_startup(self):
+        """Verify that startup_node.sh uses --force-recreate for nats-server to avoid stale single-file bind mounts."""
+        import pathlib
+        startup_script_path = pathlib.Path(__file__).resolve().parent.parent / "scripts" / "startup_node.sh"
+        content = startup_script_path.read_text()
+
+        self.assertIn('docker compose -f "$OPT_OLG_DIR/docker-compose.yml" up -d --force-recreate nats-server', content)
+
 
 if __name__ == "__main__":
     unittest.main()

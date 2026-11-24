@@ -31,7 +31,7 @@ services:
     environment:
       - OW_INTERFACE_MAP_FILE=/etc/ucentral/interface_map.json
       - OW_CAPABILITIES_FILE=/etc/ucentral/capabilities.json
-      - OLG_TRACE_UPLOAD_ALLOWED_URL=https://openwifi3.routerarchitects.com:16003
+      - OLG_TRACE_UPLOAD_ALLOWED_URL=${OLG_TRACE_UPLOAD_ALLOWED_URL:-https://openwifi.wlan.local:16003}
     command: ["-config", "/etc/olg/client/config.json"]
     networks:
       - olg-bridge

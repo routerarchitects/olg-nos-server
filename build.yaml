@@ -1,0 +1,140 @@
+# ==============================================================================
+# OpenLAN Gateway (OLG) Enterprise Appliance Manifest
+# Single declarative specification for VyOS, Host, Binaries, Patches & Cloud
+# ==============================================================================
+
+# Appliance Identity & Firmware Configuration
+appliance:
+  name: "olg-appliance"
+  version: "1.0.0"
+  # Firmware build mode: 'dev' (default out-of-the-box: enables default credentials for local testing)
+  # or 'production' (secure-by-default, prohibits default credentials).
+  # Can be overridden via CLI flags '--dev' or '--production'.
+  build_mode: "dev"
+
+# ------------------------------------------------------------------------------
+# VyOS Router VM Components
+# Each binary is built (with optional patches) and injected into vyos-golden.qcow2
+# ------------------------------------------------------------------------------
+vyos:
+  base_image:
+    # Supply either a pre-installed VyOS QCOW2 (e.g. "vyos-base.qcow2")
+    # OR an official VyOS installer ISO (e.g. "vyos-2026.03-generic-amd64.iso").
+    # When an ISO is provided, build.sh automatically installs VyOS into a bootable QCOW2.
+    cache_name: "vyos-2026.03-generic-amd64.iso"
+    url: "https://community-downloads.vyos.dev/stream/2026.03/vyos-2026.03-generic-amd64.iso"
+    sha256: "56151a536e4a70c1a3f9202d8e6e59e7dd308cc84e2c50b633884a1376a39010" # SHA-256 checksum for source image verification
+    disk_size: "10G" # Virtual disk capacity (Default: "10G")
+    admin_password: "vyos" # Administrative password for user 'vyos' (Default: "vyos" in dev mode)
+
+  binaries:
+    - name: vyos-nats-agent
+      type: go
+      repo: "https://github.com/RouterArchitects/TIP-olg-server-vyos-client-natsagent.git"
+      ref: "main" # Branch, tag, or pinned Git commit SHA
+      dest: "/usr/local/bin/vyos-nats-agent"
+      build_cmd: "CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags='-w -s' -o {output} ./cmd/..."
+
+    - name: rtty
+      type: cmake
+      url: "https://github.com/zhaojh329/rtty/releases/download/v7.1.4/rtty-7.1.4.tar.gz"
+      dest: "/usr/sbin/rtty"
+      build_container: "debian:bookworm-slim"
+      cmake_args: "-DRTTY_USE_OPENSSL=ON"
+      libraries:
+        - "/usr/lib/x86_64-linux-gnu/libev.so.4*"
+      patches:
+        local_dir: "patches/rtty"
+
+# ------------------------------------------------------------------------------
+# Host Ubuntu OS Components
+# Binaries, containers and packages packaged into the air-gapped Ubuntu installer ISO
+# ------------------------------------------------------------------------------
+host:
+  ubuntu_release: "26.04"
+  ubuntu_iso_url: "https://releases.ubuntu.com/26.04/ubuntu-26.04.1-live-server-amd64.iso"
+  ubuntu_iso_sha256: "cc8a95cde20f6ced61a322420de00f10cc3c90ced545daa46cb9c1a117f1d927" # Expected SHA-256 checksum for base Ubuntu 26.04 LTS installer ISO
+  hardware_profile: "config/hardware-profiles/acer-aspire-gateway.json"
+  admin_username: "olg" # Host administrative username (Default: "olg")
+  admin_password: "olgadmin" # Host administrative password (Default: "olgadmin" in dev mode)
+
+  binaries:
+    - name: pki_init
+      type: go
+      local_path: "tools/cmd/pki_init"
+      dest: "tools/pki_init"
+      build_cmd: "CGO_ENABLED=0 go build -ldflags='-w -s' -o {output} ./cmd/pki_init"
+
+    - name: kv_config_init
+      type: go
+      local_path: "tools/cmd/kv_config_init"
+      dest: "tools/kv_config_init"
+      build_cmd: "CGO_ENABLED=0 go build -ldflags='-w -s' -o {output} ./cmd/kv_config_init"
+
+  containers:
+    - name: ucentral-client
+      type: docker-build
+      repo: "https://github.com/RouterArchitects/TIP-olg-ucentral-client.git"
+      ref: "RA-dev-main" # Branch, tag, or pinned Git commit SHA
+      tag: "ucentral-client:latest"
+      cache_tar: "docker-cache/ucentral-client.tar"
+
+    - name: nats-server
+      type: docker-pull
+      image: "nats:2.10-alpine"
+      cache_tar: "docker-cache/nats-server.tar"
+
+  # ------------------------------------------------------------------------------
+  # Host Custom Files & Configurations (Optional)
+  # Generic mechanism to inject custom files, configurations, capabilities,
+  # scripts, or certificates onto the appliance host filesystem.
+  # NOTE: This section is strictly optional. If any file is declared, it must exist
+  # at the specified path (or download URL), otherwise build.sh aborts.
+  # (Tip: for local untracked certs/files, put this block in build.local.yaml instead)
+  # ------------------------------------------------------------------------------
+  files: []
+  # Example: Uncomment to inject optional custom capabilities, certificates, or remote files:
+  # files:
+  #   # 1. Local file example (e.g. cloud gateway capabilities descriptor):
+  #   - name: "capabilities"
+  #     local_path: "config/capabilities.json"
+  #     dest: "/etc/ucentral/capabilities.json"
+  #     mode: "0644"
+  #
+  #   # 2. Local device certificates example (for mTLS cloud gateway authentication):
+  #   - name: "device-ca-cert"
+  #     local_path: "certs/ca.pem"
+  #     dest: "/etc/olg/device-certs/ca.pem"
+  #     mode: "0644"
+  #   - name: "device-client-cert"
+  #     local_path: "certs/cert.pem"
+  #     dest: "/etc/olg/device-certs/cert.pem"
+  #     mode: "0644"
+  #   - name: "device-client-key"
+  #     local_path: "certs/key.pem"
+  #     dest: "/etc/olg/device-certs/key.pem"
+  #     mode: "0600"
+  #
+  #   # 3. Remote download URL example:
+  #   # - name: "remote-config"
+  #   #   url: "https://example.com/configs/custom.json"
+  #   #   dest: "/etc/olg/custom.json"
+  #   #   mode: "0644"
+
+  offline_packages:
+    - qemu-system-x86
+    - qemu-utils
+    - libvirt-daemon-system
+    - libvirt-clients
+    - virtiofsd
+    - docker.io
+    - docker-compose-v2
+    - containerd
+    - runc
+    - jq
+    - openssl
+    - pciutils
+    - iproute2
+    - curl
+    - ca-certificates
+    - netplan.io

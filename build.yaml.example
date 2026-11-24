@@ -3,12 +3,14 @@
 # Single declarative specification for VyOS, Host, Binaries, Patches & Cloud
 # ==============================================================================
 
-version: "1.0"
-
-# Firmware build mode: 'production' (default: secure-by-default, locks default credentials)
-# or 'dev' (enables default development credentials 'vyos' for local lab testing).
-# Can be overridden via CLI flags '--dev' or '--production'.
-build_mode: "production"
+# Appliance Identity & Firmware Configuration
+appliance:
+  name: "olg-appliance"
+  version: "1.0.0"
+  # Firmware build mode: 'production' (default: secure-by-default, locks default credentials)
+  # or 'dev' (enables default development credentials 'vyos' for local lab testing).
+  # Can be overridden via CLI flags '--dev' or '--production'.
+  build_mode: "production"
 
 # ------------------------------------------------------------------------------
 # VyOS Router VM Components
@@ -32,8 +34,8 @@ vyos:
     - name: vyos-nats-agent
       type: go
       repo: "https://github.com/RouterArchitects/TIP-olg-server-vyos-client-natsagent.git"
-      ref: "feat/rtty" # Branch, tag, or pinned Git commit SHA
-      local_path: "../TIP-olg-server-vyos-client-natsagent"
+      ref: "main" # Branch, tag, or pinned Git commit SHA
+      # local_path: "../TIP-olg-server-vyos-client-natsagent"
       dest: "/usr/local/bin/vyos-nats-agent"
       build_cmd: "CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags='-w -s' -o {output} ./cmd/..."
 
@@ -46,10 +48,7 @@ vyos:
       libraries:
         - "/usr/lib/x86_64-linux-gnu/libev.so.4*"
       patches:
-        repo: "https://github.com/routerarchitects/ra_wlan-ap.git"
-        ref: "Router-Architects_Main"
-        path: "feeds/ucentral/rtty/patches"
-        local_dir: "../ra_wlan-ap/feeds/ucentral/rtty/patches"
+        local_dir: "patches/rtty"
 
 # ------------------------------------------------------------------------------
 # Host Ubuntu OS Components
@@ -60,19 +59,24 @@ host:
   ubuntu_iso_url: "https://releases.ubuntu.com/26.04/ubuntu-26.04.1-live-server-amd64.iso"
   ubuntu_iso_sha256: "cc8a95cde20f6ced61a322420de00f10cc3c90ced545daa46cb9c1a117f1d927" # Optional expected SHA-256 checksum for base Ubuntu installer ISO
   hardware_profile: "config/hardware-profiles/acer-aspire-gateway.json"
+  admin_username: "olg" # Host administrative username (Default: "olg")
+  # Administrative password for host user 'olg'. In 'production' mode, a secure custom password
+  # must be provided via build.yaml, CLI flag --host-admin-password, or env HOST_ADMIN_PASSWORD.
+  # In 'dev' mode, defaults to 'olgadmin' if omitted. Left empty by default in example to prevent shared credentials.
+  admin_password: ""
 
   binaries:
     - name: pki_init
       type: go
-      local_path: "tools/pki_init.go"
+      local_path: "tools/cmd/pki_init"
       dest: "tools/pki_init"
-      build_cmd: "CGO_ENABLED=0 go build -ldflags='-w -s' -o {output} pki_init.go"
+      build_cmd: "CGO_ENABLED=0 go build -ldflags='-w -s' -o {output} ./cmd/pki_init"
 
     - name: kv_config_init
       type: go
-      local_path: "tools/kv_config_init.go"
+      local_path: "tools/cmd/kv_config_init"
       dest: "tools/kv_config_init"
-      build_cmd: "CGO_ENABLED=0 go build -ldflags='-w -s' -o {output} kv_config_init.go"
+      build_cmd: "CGO_ENABLED=0 go build -ldflags='-w -s' -o {output} ./cmd/kv_config_init"
 
   containers:
     - name: ucentral-client
@@ -92,17 +96,21 @@ host:
   # ------------------------------------------------------------------------------
   # Host Custom Files & Configurations (Optional)
   # Generic mechanism to inject arbitrary custom files, configurations, capabilities,
-  # or scripts onto the appliance host filesystem (supports local_path or url).
+  # scripts, or certificates onto the appliance host filesystem (supports local_path or url).
   # NOTE: This section is strictly optional. If any file is declared, it must exist
-  # at the specified path (otherwise build.sh aborts to prevent incomplete builds).
+  # at the specified path (or download URL), otherwise build.sh aborts to prevent incomplete builds.
+  # (Tip: for local untracked certs/files, put this block in build.local.yaml instead)
   # ------------------------------------------------------------------------------
   files: []
-  # Example: Uncomment to inject optional custom capabilities or mTLS certificates:
+  # Example: Uncomment to inject optional custom capabilities, certificates, or remote files:
   # files:
+  #   # 1. Local file example (e.g. cloud gateway capabilities descriptor):
   #   - name: "capabilities"
   #     local_path: "config/capabilities.json"
   #     dest: "/etc/ucentral/capabilities.json"
   #     mode: "0644"
+  #
+  #   # 2. Local device certificates example (for mTLS cloud gateway authentication):
   #   - name: "device-ca-cert"
   #     local_path: "certs/ca.pem"
   #     dest: "/etc/olg/device-certs/ca.pem"
@@ -115,6 +123,12 @@ host:
   #     local_path: "certs/key.pem"
   #     dest: "/etc/olg/device-certs/key.pem"
   #     mode: "0600"
+  #
+  #   # 3. Remote download URL example:
+  #   # - name: "remote-config"
+  #   #   url: "https://example.com/configs/custom.json"
+  #   #   dest: "/etc/olg/custom.json"
+  #   #   mode: "0644"
 
   offline_packages:
     - qemu-system-x86

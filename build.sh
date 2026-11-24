@@ -5,14 +5,150 @@
 # ==============================================================================
 set -euo pipefail
 
+usage() {
+  cat <<EOF
+Usage: $0 [OPTIONS]
+
+OpenLAN Gateway (OLG) Master Unified Appliance Builder
+
+Options:
+  --dev                        Build in development mode (enables default 'vyos' credentials for local testing)
+  --production                 Build in production mode (default: secure-by-default, no reusable default credentials)
+  --admin-password <PW>, --vyos-admin-password <PW>
+                               VyOS administrator password (overrides build.yaml; legacy/dev only - visible in host ps)
+  --admin-password-file <PATH>, --vyos-admin-password-file <PATH>
+                               Path to file containing VyOS administrator password (recommended: read-only secret mount)
+  --host-admin-password <PW>   Ubuntu host administrator password (overrides build.yaml; legacy/dev only - visible in host ps)
+  --host-admin-password-file <PATH> Path to file containing Ubuntu host administrator password (recommended: read-only secret mount)
+  --host-admin-username <USER> Ubuntu host administrative username (Default: 'olg')
+  --vyos-only                  Build only the VyOS Golden Master Disk
+  --iso-only                   Build only the Enterprise Appliance ISO (requires vyos-golden.qcow2)
+  --refresh-debs               Force refresh/regeneration of offline Debian packages cache
+  --config <PATH>              Path to custom build.yaml manifest (Default: ./build.yaml)
+  -h, --help                   Show this help message
+EOF
+  exit 0
+}
+
 # Auto-containerize: If running on the host, automatically re-launch inside Docker
 if [ ! -f /.dockerenv ] && [ "${OLG_CONTAINER_BUILD:-false}" != "true" ]; then
   DOCKER_TTY=""
   [ -t 0 ] && DOCKER_TTY="-it"
 
+  HOST_SECRETS_DIR=""
+  cleanup_host_secrets() {
+    if [ -n "$HOST_SECRETS_DIR" ] && [ -d "$HOST_SECRETS_DIR" ]; then
+      rm -rf "$HOST_SECRETS_DIR" 2>/dev/null || true
+    fi
+  }
+  trap cleanup_host_secrets EXIT INT TERM
+
+  SECRET_MOUNTS=()
+  FORWARDED_ARGS=()
+
+  # Track secret sources (file paths or inline values)
+  VYOS_PASS_FILE=""
+  HOST_PASS_FILE=""
+  INLINE_VYOS_PASS=""
+  INLINE_HOST_PASS=""
+
+  # Support password files and environment variables on the host
+  if [ -n "${VYOS_ADMIN_PASSWORD_FILE:-}" ]; then
+    if [ -f "$VYOS_ADMIN_PASSWORD_FILE" ]; then
+      VYOS_PASS_FILE="$(readlink -f "$VYOS_ADMIN_PASSWORD_FILE" 2>/dev/null || realpath "$VYOS_ADMIN_PASSWORD_FILE" 2>/dev/null || echo "$VYOS_ADMIN_PASSWORD_FILE")"
+    else
+      echo -e "\033[1;31m[ERROR]\033[0m Specified VYOS_ADMIN_PASSWORD_FILE '$VYOS_ADMIN_PASSWORD_FILE' not found." >&2
+      exit 1
+    fi
+  elif [ -n "${VYOS_ADMIN_PASSWORD:-}" ]; then
+    INLINE_VYOS_PASS="$VYOS_ADMIN_PASSWORD"
+  fi
+
+  if [ -n "${HOST_ADMIN_PASSWORD_FILE:-}" ]; then
+    if [ -f "$HOST_ADMIN_PASSWORD_FILE" ]; then
+      HOST_PASS_FILE="$(readlink -f "$HOST_ADMIN_PASSWORD_FILE" 2>/dev/null || realpath "$HOST_ADMIN_PASSWORD_FILE" 2>/dev/null || echo "$HOST_ADMIN_PASSWORD_FILE")"
+    else
+      echo -e "\033[1;31m[ERROR]\033[0m Specified HOST_ADMIN_PASSWORD_FILE '$HOST_ADMIN_PASSWORD_FILE' not found." >&2
+      exit 1
+    fi
+  elif [ -n "${HOST_ADMIN_PASSWORD:-}" ]; then
+    INLINE_HOST_PASS="$HOST_ADMIN_PASSWORD"
+  fi
+
+  # Filter and sanitize CLI arguments on the host to avoid passing credentials via argv or container env
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --admin-password|--vyos-admin-password)
+        [ $# -ge 2 ] || { echo -e "\033[1;31m[ERROR]\033[0m $1 requires a password argument" >&2; exit 1; }
+        INLINE_VYOS_PASS="$2"
+        VYOS_PASS_FILE=""
+        shift 2
+        ;;
+      --admin-password-file|--vyos-admin-password-file)
+        [ $# -ge 2 ] || { echo -e "\033[1;31m[ERROR]\033[0m $1 requires a file path argument" >&2; exit 1; }
+        if [ ! -f "$2" ]; then
+          echo -e "\033[1;31m[ERROR]\033[0m Specified password file '$2' does not exist." >&2
+          exit 1
+        fi
+        VYOS_PASS_FILE="$(readlink -f "$2" 2>/dev/null || realpath "$2" 2>/dev/null || echo "$2")"
+        INLINE_VYOS_PASS=""
+        shift 2
+        ;;
+      --host-admin-password)
+        [ $# -ge 2 ] || { echo -e "\033[1;31m[ERROR]\033[0m $1 requires a password argument" >&2; exit 1; }
+        INLINE_HOST_PASS="$2"
+        HOST_PASS_FILE=""
+        shift 2
+        ;;
+      --host-admin-password-file)
+        [ $# -ge 2 ] || { echo -e "\033[1;31m[ERROR]\033[0m $1 requires a file path argument" >&2; exit 1; }
+        if [ ! -f "$2" ]; then
+          echo -e "\033[1;31m[ERROR]\033[0m Specified password file '$2' does not exist." >&2
+          exit 1
+        fi
+        HOST_PASS_FILE="$(readlink -f "$2" 2>/dev/null || realpath "$2" 2>/dev/null || echo "$2")"
+        INLINE_HOST_PASS=""
+        shift 2
+        ;;
+      -h|--help)
+        usage
+        ;;
+      *)
+        FORWARDED_ARGS+=("$1")
+        shift
+        ;;
+    esac
+  done
+
+  # Setup protected read-only secret file mounts for container execution (no secrets in env or argv)
+  if [ -n "$VYOS_PASS_FILE" ]; then
+    SECRET_MOUNTS+=(-v "${VYOS_PASS_FILE}:/run/secrets/vyos_admin_password:ro")
+    FORWARDED_ARGS+=(--admin-password-file /run/secrets/vyos_admin_password)
+  elif [ -n "$INLINE_VYOS_PASS" ]; then
+    [ -n "$HOST_SECRETS_DIR" ] || { HOST_SECRETS_DIR="$(mktemp -d -t olg-secrets.XXXXXX)"; chmod 700 "$HOST_SECRETS_DIR"; }
+    printf '%s' "$INLINE_VYOS_PASS" > "${HOST_SECRETS_DIR}/vyos_admin_password"
+    chmod 600 "${HOST_SECRETS_DIR}/vyos_admin_password"
+    SECRET_MOUNTS+=(-v "${HOST_SECRETS_DIR}/vyos_admin_password:/run/secrets/vyos_admin_password:ro")
+    FORWARDED_ARGS+=(--admin-password-file /run/secrets/vyos_admin_password)
+  fi
+
+  if [ -n "$HOST_PASS_FILE" ]; then
+    SECRET_MOUNTS+=(-v "${HOST_PASS_FILE}:/run/secrets/host_admin_password:ro")
+    FORWARDED_ARGS+=(--host-admin-password-file /run/secrets/host_admin_password)
+  elif [ -n "$INLINE_HOST_PASS" ]; then
+    [ -n "$HOST_SECRETS_DIR" ] || { HOST_SECRETS_DIR="$(mktemp -d -t olg-secrets.XXXXXX)"; chmod 700 "$HOST_SECRETS_DIR"; }
+    printf '%s' "$INLINE_HOST_PASS" > "${HOST_SECRETS_DIR}/host_admin_password"
+    chmod 600 "${HOST_SECRETS_DIR}/host_admin_password"
+    SECRET_MOUNTS+=(-v "${HOST_SECRETS_DIR}/host_admin_password:/run/secrets/host_admin_password:ro")
+    FORWARDED_ARGS+=(--host-admin-password-file /run/secrets/host_admin_password)
+  fi
+
+  # Purge raw plaintext passwords from host environment before launching Docker container
+  unset VYOS_ADMIN_PASSWORD HOST_ADMIN_PASSWORD INLINE_VYOS_PASS INLINE_HOST_PASS
+
   CRED_FWD=()
   if [ -n "${SSH_AUTH_SOCK:-}" ] && [ -S "${SSH_AUTH_SOCK:-}" ]; then
-    CRED_FWD+=(-v "${SSH_AUTH_SOCK}:${SSH_AUTH_SOCK}" -e SSH_AUTH_SOCK="${SSH_AUTH_SOCK}")
+    CRED_FWD+=(-v "${SSH_AUTH_SOCK}:${SSH_AUTH_SOCK}" -e SSH_AUTH_SOCK)
   fi
 
   USER_HOME="${HOME}"
@@ -33,9 +169,16 @@ if [ ! -f /.dockerenv ] && [ "${OLG_CONTAINER_BUILD:-false}" != "true" ]; then
     CRED_FWD+=(-v "${USER_HOME}/.config/gh:/root/.config/gh:ro")
   fi
   if [ -n "${GITHUB_TOKEN:-}" ]; then
-    CRED_FWD+=(-e GITHUB_TOKEN="${GITHUB_TOKEN}")
+    CRED_FWD+=(-e GITHUB_TOKEN)
   elif [ -n "${GH_TOKEN:-}" ]; then
-    CRED_FWD+=(-e GITHUB_TOKEN="${GH_TOKEN}")
+    export GITHUB_TOKEN="${GH_TOKEN}"
+    CRED_FWD+=(-e GITHUB_TOKEN)
+  fi
+  if [ -n "${HOST_ADMIN_USERNAME:-}" ]; then
+    CRED_FWD+=(-e HOST_ADMIN_USERNAME)
+  fi
+  if [ -n "${GOFLAGS:-}" ]; then
+    CRED_FWD+=(-e GOFLAGS)
   fi
 
   CURRENT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -46,12 +189,13 @@ if [ ! -f /.dockerenv ] && [ "${OLG_CONTAINER_BUILD:-false}" != "true" ]; then
   fi
 
   echo -e "\033[1;32m[OLG-BUILD]\033[0m Launching hermetic build environment inside container..."
-  exec docker run --rm ${DOCKER_TTY} --privileged \
+  docker run --rm ${DOCKER_TTY} --privileged \
     -v /dev:/dev \
     -v /lib/modules:/lib/modules:ro \
     -v /:/host:ro \
     -v /var/run/docker.sock:/var/run/docker.sock \
     "${CRED_FWD[@]}" \
+    "${SECRET_MOUNTS[@]}" \
     -v "${CURRENT_DIR}":"${CURRENT_DIR}" \
     -w "${CURRENT_DIR}" \
     -e SUDO_USER="${SUDO_USER:-}" \
@@ -75,7 +219,10 @@ if [ ! -f /.dockerenv ] && [ "${OLG_CONTAINER_BUILD:-false}" != "true" ]; then
         openssh-client patch squashfs-tools
       echo -e "\033[1;32m[OLG-BUILD]\033[0m Build container toolchain ready. Starting build..."
       exec ./build.sh "$@"
-    ' bash "$@"
+    ' bash "${FORWARDED_ARGS[@]}"
+  DOCKER_EXIT_CODE=$?
+  cleanup_host_secrets
+  exit $DOCKER_EXIT_CODE
 fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -85,6 +232,72 @@ MANIFEST_FILE="${SCRIPT_DIR}/build.yaml"
 log()  { echo -e "\033[1;32m[OLG-BUILD]\033[0m $*"; }
 warn() { echo -e "\033[1;33m[WARNING]\033[0m $*"; }
 err()  { echo -e "\033[1;31m[ERROR]\033[0m $*" >&2; exit 1; }
+
+# Helper: Verify whether a candidate password (plaintext or crypt hash) matches a prohibited password
+matches_prohibited_password() {
+  local candidate="$1"
+  local prohibited="$2"
+
+  [ -z "$candidate" ] && return 1
+
+  # Direct plaintext match
+  if [ "$candidate" = "$prohibited" ]; then
+    return 0
+  fi
+
+  # Crypt hash verification using system crypt library
+  if [[ "$candidate" =~ ^\$(6|5|y|2[aby]|1)\$ ]]; then
+    python3 -c '
+import sys, ctypes, ctypes.util
+cand = sys.argv[1].encode("utf-8")
+target = sys.argv[2].encode("utf-8")
+libname = ctypes.util.find_library("crypt") or "libcrypt.so.1"
+try:
+    lib = ctypes.CDLL(libname)
+    lib.crypt.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
+    lib.crypt.restype = ctypes.c_char_p
+    res = lib.crypt(target, cand)
+    sys.exit(0 if res == cand else 1)
+except Exception:
+    sys.exit(2)
+' "$candidate" "$prohibited" 2>/dev/null
+    local ret=$?
+    if [ $ret -eq 0 ]; then
+      return 0
+    elif [ $ret -eq 1 ]; then
+      return 1
+    fi
+
+    # Fallback verification for standard SHA-512 ($6$) or MD5 ($1$) via openssl
+    if [[ "$candidate" =~ ^\$6\$([^\$]+)\$ ]]; then
+      local s="${BASH_REMATCH[1]}"
+      local exp
+      exp=$(printf '%s' "$prohibited" | openssl passwd -6 -salt "$s" -stdin 2>/dev/null || true)
+      [ "$candidate" = "$exp" ] && return 0
+    elif [[ "$candidate" =~ ^\$1\$([^\$]+)\$ ]]; then
+      local s="${BASH_REMATCH[1]}"
+      local exp
+      exp=$(printf '%s' "$prohibited" | openssl passwd -1 -salt "$s" -stdin 2>/dev/null || true)
+      [ "$candidate" = "$exp" ] && return 0
+    fi
+  fi
+
+  return 1
+}
+
+# Helper: Validate username against standard Ubuntu/POSIX login-name rules
+validate_username() {
+  local user="$1"
+  if [ -z "$user" ]; then
+    err "Host administrator username cannot be empty. Please specify --host-admin-username or configure admin_username under 'host' in build.yaml."
+  fi
+  if [[ ! "$user" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then
+    err "Invalid host administrator username: '$user'. Username must begin with a lowercase letter or underscore, contain only lowercase alphanumeric characters, hyphens, or underscores, and be at most 32 characters in length (no spaces, slashes, or shell-special characters)."
+  fi
+  if [ "$user" = "root" ]; then
+    err "Invalid host administrator username: 'root' is a reserved system account and cannot be configured as the host admin user."
+  fi
+}
 
 # Helper: Find first available free NBD block device
 find_free_nbd() {
@@ -116,23 +329,20 @@ MODE_ISO=true
 REFRESH_DEBS=false
 CLI_BUILD_MODE=""
 
-usage() {
-  cat <<EOF
-Usage: $0 [OPTIONS]
+CLI_ADMIN_PASSWORD=""
+CLI_HOST_ADMIN_PASSWORD=""
+CLI_HOST_ADMIN_USERNAME=""
 
-OpenLAN Gateway (OLG) Master Unified Appliance Builder
+# Support password files specified via environment variables
+if [ -z "${VYOS_ADMIN_PASSWORD:-}" ] && [ -n "${VYOS_ADMIN_PASSWORD_FILE:-}" ]; then
+  [ -f "$VYOS_ADMIN_PASSWORD_FILE" ] || err "Specified VYOS_ADMIN_PASSWORD_FILE '$VYOS_ADMIN_PASSWORD_FILE' not found."
+  VYOS_ADMIN_PASSWORD="$(tr -d '\r\n' < "$VYOS_ADMIN_PASSWORD_FILE")"
+fi
 
-Options:
-  --dev                 Build in development mode (enables default 'vyos' credentials for local testing)
-  --production          Build in production mode (default: secure-by-default, no reusable default credentials)
-  --vyos-only           Build only the VyOS Golden Master Disk
-  --iso-only            Build only the Enterprise Appliance ISO (requires vyos-golden.qcow2)
-  --refresh-debs        Force refresh/regeneration of offline Debian packages cache
-  --config <PATH>       Path to custom build.yaml manifest (Default: ./build.yaml)
-  -h, --help            Show this help message
-EOF
-  exit 0
-}
+if [ -z "${HOST_ADMIN_PASSWORD:-}" ] && [ -n "${HOST_ADMIN_PASSWORD_FILE:-}" ]; then
+  [ -f "$HOST_ADMIN_PASSWORD_FILE" ] || err "Specified HOST_ADMIN_PASSWORD_FILE '$HOST_ADMIN_PASSWORD_FILE' not found."
+  HOST_ADMIN_PASSWORD="$(tr -d '\r\n' < "$HOST_ADMIN_PASSWORD_FILE")"
+fi
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -143,6 +353,28 @@ while [ $# -gt 0 ]; do
     --production)
       CLI_BUILD_MODE="production"
       shift
+      ;;
+    --admin-password|--vyos-admin-password)
+      CLI_ADMIN_PASSWORD="$2"
+      shift 2
+      ;;
+    --admin-password-file|--vyos-admin-password-file)
+      [ -f "$2" ] || err "Specified admin password file '$2' does not exist."
+      CLI_ADMIN_PASSWORD="$(tr -d '\r\n' < "$2")"
+      shift 2
+      ;;
+    --host-admin-password)
+      CLI_HOST_ADMIN_PASSWORD="$2"
+      shift 2
+      ;;
+    --host-admin-password-file)
+      [ -f "$2" ] || err "Specified host admin password file '$2' does not exist."
+      CLI_HOST_ADMIN_PASSWORD="$(tr -d '\r\n' < "$2")"
+      shift 2
+      ;;
+    --host-admin-username)
+      CLI_HOST_ADMIN_USERNAME="$2"
+      shift 2
       ;;
     --vyos-only)
       MODE_VYOS=true
@@ -186,21 +418,212 @@ if ! python3 -c "import yaml" >/dev/null 2>&1; then
   err "Python3 PyYAML module is required. Run: sudo apt install -y python3-yaml"
 fi
 
-# Extract manifest configuration to JSON
+# Local override manifest (untracked build.local.yaml)
+LOCAL_OVERRIDE_FILE="${SCRIPT_DIR}/build.local.yaml"
+
+# Extract manifest configuration to JSON (with optional build.local.yaml deep merge)
 MANIFEST_JSON=$(python3 -c "
-import yaml, json, sys
+import yaml, json, sys, os
+
+def deep_merge(base, override):
+    if not isinstance(base, dict) or not isinstance(override, dict):
+        return override
+    merged = dict(base)
+    for k, v in override.items():
+        if k in merged and isinstance(merged[k], dict) and isinstance(v, dict):
+            merged[k] = deep_merge(merged[k], v)
+        else:
+            merged[k] = v
+    return merged
+
 with open('$MANIFEST_FILE') as f:
-    cfg = yaml.safe_load(f)
+    cfg = yaml.safe_load(f) or {}
+
+local_override = '$LOCAL_OVERRIDE_FILE'
+if os.path.isfile(local_override) and '$MANIFEST_FILE' == '${SCRIPT_DIR}/build.yaml':
+    with open(local_override) as f:
+        loc_cfg = yaml.safe_load(f) or {}
+    cfg = deep_merge(cfg, loc_cfg)
+
 print(json.dumps(cfg))
 ")
 
-# Determine Firmware Build Mode (production vs dev)
-CONFIG_BUILD_MODE=$(jq -r '.build_mode // "production"' <<< "$MANIFEST_JSON")
+if [ -f "$LOCAL_OVERRIDE_FILE" ] && [ "$MANIFEST_FILE" = "${SCRIPT_DIR}/build.yaml" ]; then
+  log "Applied local developer overrides from ${LOCAL_OVERRIDE_FILE}"
+fi
+
+# Validates effective manifest schema, component required fields, and supported types
+validate_effective_manifest() {
+  local m_json="$1"
+
+  # 1. Validate VyOS binaries
+  if jq -e '.vyos.binaries != null and (.vyos.binaries | type != "array")' <<< "$m_json" >/dev/null 2>&1; then
+    err "Manifest validation failed: 'vyos.binaries' must be an array of component definitions."
+  fi
+  local num_vbins
+  num_vbins=$(jq -r 'if .vyos.binaries then (.vyos.binaries | length) else 0 end' <<< "$m_json")
+  for ((i=0; i<num_vbins; i++)); do
+    local b_json
+    b_json=$(jq -c ".vyos.binaries[$i]" <<< "$m_json")
+    local b_name
+    b_name=$(jq -r '.name // empty' <<< "$b_json")
+    if [ -z "$b_name" ]; then
+      err "Manifest validation failed in vyos.binaries: Component at index $i is missing required field 'name'."
+    fi
+
+    local b_type
+    b_type=$(jq -r '.type // empty' <<< "$b_json")
+    if [ -z "$b_type" ]; then
+      err "Manifest validation failed in vyos.binaries: Component '${b_name}' is missing required field 'type' (supported types: go, cmake, make)."
+    fi
+    case "$b_type" in
+      go|cmake|make) ;;
+      *)
+        err "Manifest validation failed in vyos.binaries: Component '${b_name}' has unsupported type '${b_type}' (supported types: go, cmake, make)."
+        ;;
+    esac
+
+    local b_dest
+    b_dest=$(jq -r '.dest // empty' <<< "$b_json")
+    if [ -z "$b_dest" ]; then
+      err "Manifest validation failed in vyos.binaries: Component '${b_name}' is missing required field 'dest' (e.g. '/usr/bin/${b_name}' or '/usr/sbin/${b_name}')."
+    fi
+
+    local b_local b_repo b_url
+    b_local=$(jq -r '.local_path // empty' <<< "$b_json")
+    b_repo=$(jq -r '.repo // empty' <<< "$b_json")
+    b_url=$(jq -r '.url // empty' <<< "$b_json")
+    if [ -z "$b_local" ] && [ -z "$b_repo" ] && [ -z "$b_url" ]; then
+      err "Manifest validation failed in vyos.binaries: Component '${b_name}' must specify at least one source parameter ('local_path', 'repo', or 'url')."
+    fi
+
+    if [ "$b_type" = "go" ]; then
+      local b_build_cmd
+      b_build_cmd=$(jq -r '.build_cmd // empty' <<< "$b_json")
+      if [ -z "$b_build_cmd" ]; then
+        err "Manifest validation failed in vyos.binaries: Go component '${b_name}' is missing required build parameter 'build_cmd'."
+      fi
+    fi
+  done
+
+  # 2. Validate Host binaries
+  if jq -e '.host.binaries != null and (.host.binaries | type != "array")' <<< "$m_json" >/dev/null 2>&1; then
+    err "Manifest validation failed: 'host.binaries' must be an array of component definitions."
+  fi
+  local num_hbins
+  num_hbins=$(jq -r 'if .host.binaries then (.host.binaries | length) else 0 end' <<< "$m_json")
+  for ((i=0; i<num_hbins; i++)); do
+    local hb_json
+    hb_json=$(jq -c ".host.binaries[$i]" <<< "$m_json")
+    local hb_name
+    hb_name=$(jq -r '.name // empty' <<< "$hb_json")
+    if [ -z "$hb_name" ]; then
+      err "Manifest validation failed in host.binaries: Component at index $i is missing required field 'name'."
+    fi
+
+    local hb_type
+    hb_type=$(jq -r '.type // empty' <<< "$hb_json")
+    if [ -z "$hb_type" ]; then
+      err "Manifest validation failed in host.binaries: Component '${hb_name}' is missing required field 'type' (supported types: go, cmake, make)."
+    fi
+    case "$hb_type" in
+      go|cmake|make) ;;
+      *)
+        err "Manifest validation failed in host.binaries: Component '${hb_name}' has unsupported type '${hb_type}' (supported types: go, cmake, make)."
+        ;;
+    esac
+
+    local hb_dest
+    hb_dest=$(jq -r '.dest // empty' <<< "$hb_json")
+    if [ -z "$hb_dest" ]; then
+      err "Manifest validation failed in host.binaries: Component '${hb_name}' is missing required field 'dest' (e.g. '/usr/bin/${hb_name}' or 'tools/${hb_name}')."
+    fi
+
+    local hb_local hb_repo hb_url
+    hb_local=$(jq -r '.local_path // empty' <<< "$hb_json")
+    hb_repo=$(jq -r '.repo // empty' <<< "$hb_json")
+    hb_url=$(jq -r '.url // empty' <<< "$hb_json")
+    if [ -z "$hb_local" ] && [ -z "$hb_repo" ] && [ -z "$hb_url" ]; then
+      err "Manifest validation failed in host.binaries: Component '${hb_name}' must specify at least one source parameter ('local_path', 'repo', or 'url')."
+    fi
+
+    if [ "$hb_type" = "go" ]; then
+      local hb_build_cmd
+      hb_build_cmd=$(jq -r '.build_cmd // empty' <<< "$hb_json")
+      if [ -z "$hb_build_cmd" ]; then
+        err "Manifest validation failed in host.binaries: Go component '${hb_name}' is missing required build parameter 'build_cmd'."
+      fi
+    fi
+  done
+
+  # 3. Validate Host containers
+  if jq -e '.host.containers != null and (.host.containers | type != "array")' <<< "$m_json" >/dev/null 2>&1; then
+    err "Manifest validation failed: 'host.containers' must be an array of container definitions."
+  fi
+  local num_cnts
+  num_cnts=$(jq -r 'if .host.containers then (.host.containers | length) else 0 end' <<< "$m_json")
+  for ((i=0; i<num_cnts; i++)); do
+    local c_json
+    c_json=$(jq -c ".host.containers[$i]" <<< "$m_json")
+    local c_name
+    c_name=$(jq -r '.name // empty' <<< "$c_json")
+    if [ -z "$c_name" ]; then
+      err "Manifest validation failed in host.containers: Container at index $i is missing required field 'name'."
+    fi
+
+    local c_type
+    c_type=$(jq -r '.type // empty' <<< "$c_json")
+    if [ -z "$c_type" ]; then
+      err "Manifest validation failed in host.containers: Container '${c_name}' is missing required field 'type' (supported types: docker-build, docker-pull)."
+    fi
+    case "$c_type" in
+      docker-build|docker-pull) ;;
+      *)
+        err "Manifest validation failed in host.containers: Container '${c_name}' has unsupported type '${c_type}' (supported types: docker-build, docker-pull)."
+        ;;
+    esac
+
+    local c_tar
+    c_tar=$(jq -r '.cache_tar // empty' <<< "$c_json")
+    if [ -z "$c_tar" ]; then
+      err "Manifest validation failed in host.containers: Container '${c_name}' is missing required field 'cache_tar'."
+    fi
+
+    if [ "$c_type" = "docker-pull" ]; then
+      local c_img
+      c_img=$(jq -r '.image // empty' <<< "$c_json")
+      if [ -z "$c_img" ]; then
+        err "Manifest validation failed in host.containers: Container '${c_name}' with type 'docker-pull' is missing required field 'image'."
+      fi
+    elif [ "$c_type" = "docker-build" ]; then
+      local c_tag
+      c_tag=$(jq -r '.tag // empty' <<< "$c_json")
+      if [ -z "$c_tag" ]; then
+        err "Manifest validation failed in host.containers: Container '${c_name}' with type 'docker-build' is missing required field 'tag'."
+      fi
+
+      local c_local c_repo
+      c_local=$(jq -r '.local_path // empty' <<< "$c_json")
+      c_repo=$(jq -r '.repo // empty' <<< "$c_json")
+      if [ -z "$c_local" ] && [ -z "$c_repo" ]; then
+        err "Manifest validation failed in host.containers: Container '${c_name}' with type 'docker-build' must specify 'local_path' or 'repo'."
+      fi
+    fi
+  done
+}
+
+# Validate effective manifest schema and component definitions before starting downloads or builds
+validate_effective_manifest "$MANIFEST_JSON"
+
+# Determine Appliance Identity & Firmware Build Mode (production vs dev)
+APPLIANCE_NAME=$(jq -r '.appliance.name // "olg-appliance"' <<< "$MANIFEST_JSON")
+APPLIANCE_VERSION=$(jq -r '.appliance.version // .version // "1.0.0"' <<< "$MANIFEST_JSON")
+CONFIG_BUILD_MODE=$(jq -r '.appliance.build_mode // .build_mode // "production"' <<< "$MANIFEST_JSON")
 BUILD_MODE="${CLI_BUILD_MODE:-$CONFIG_BUILD_MODE}"
 if [ "$BUILD_MODE" != "dev" ] && [ "$BUILD_MODE" != "production" ]; then
   err "Invalid build_mode: '$BUILD_MODE' (must be 'dev' or 'production')"
 fi
-log "Firmware build mode configured: [${BUILD_MODE^^}] (CLI: '${CLI_BUILD_MODE:-none}', Manifest: '${CONFIG_BUILD_MODE}')"
+log "Appliance: [${APPLIANCE_NAME} v${APPLIANCE_VERSION}] | Firmware build mode: [${BUILD_MODE^^}] (CLI: '${CLI_BUILD_MODE:-none}', Manifest: '${CONFIG_BUILD_MODE}')"
 
 # Global paths & cleanup state tracking
 BUILD_DIR="${SCRIPT_DIR}/build"
@@ -307,6 +730,9 @@ else
 fi
 export GIT_TERMINAL_PROMPT=0
 
+# Disable Go VCS metadata stamping to prevent Git dubious ownership errors under sudo
+export GOFLAGS="${GOFLAGS:+$GOFLAGS }-buildvcs=false"
+
 # ------------------------------------------------------------------------------
 # 1. Dependency Validation
 # ------------------------------------------------------------------------------
@@ -387,28 +813,54 @@ resolve_and_apply_patches() {
   local p_path
   p_path=$(jq -r '.path // empty' <<< "$patches_json")
 
-  if [ -n "$repo" ] && [ -n "$p_path" ]; then
+  if [ -n "$local_dir" ]; then
+    local resolved_dir="$local_dir"
+    [[ "$resolved_dir" != /* ]] && resolved_dir="${SCRIPT_DIR}/${local_dir}"
+    if [ ! -d "$resolved_dir" ]; then
+      rm -rf "$patch_tmp"
+      err "Patch resolution failure: Declared local_dir '${local_dir}' does not exist at '${resolved_dir}'."
+    fi
+    log "Using local patches from ${resolved_dir}..."
+    cp -f "${resolved_dir}"/*.patch "$patch_tmp/" 2>/dev/null || true
+  elif [ -n "$repo" ] && [ -n "$p_path" ]; then
     log "Fetching patches from ${repo} (${p_path} @ ${ref})..."
     local git_sparse_tmp="${WORK_DIR}/git_sparse_$(date +%s%N)"
     mkdir -p "$git_sparse_tmp"
-    git clone --depth 1 --filter=blob:none --sparse --branch "$ref" "$repo" "$git_sparse_tmp" 2>/dev/null || \
-      (git clone --filter=blob:none --sparse "$repo" "$git_sparse_tmp" 2>/dev/null && (cd "$git_sparse_tmp" && git checkout "$ref" 2>/dev/null || true))
+    if ! (git clone --depth 1 --filter=blob:none --sparse --branch "$ref" "$repo" "$git_sparse_tmp" 2>/dev/null || \
+          (git clone --filter=blob:none --sparse "$repo" "$git_sparse_tmp" && (cd "$git_sparse_tmp" && git checkout "$ref"))); then
+      rm -rf "$git_sparse_tmp" "$patch_tmp"
+      err "Patch resolution failure: Could not clone patch repository '${repo}' (${ref})."
+    fi
     if [ -d "$git_sparse_tmp/.git" ]; then
       (cd "$git_sparse_tmp" && git sparse-checkout set "$p_path" 2>/dev/null || true)
       cp -f "$git_sparse_tmp/$p_path"/*.patch "$patch_tmp/" 2>/dev/null || true
     fi
     rm -rf "$git_sparse_tmp"
-  elif [ -n "$local_dir" ] && [ -d "${SCRIPT_DIR}/${local_dir}" ]; then
-    log "Using local patches from ${SCRIPT_DIR}/${local_dir}..."
-    cp -f "${SCRIPT_DIR}/${local_dir}"/*.patch "$patch_tmp/" 2>/dev/null || true
+  else
+    rm -rf "$patch_tmp"
+    err "Invalid patch specification for $(basename "$target_src_dir"): must declare 'local_dir' or 'repo' + 'path'."
+  fi
+
+  # Verify at least one patch was resolved when patches were declared
+  local patch_files=()
+  while IFS= read -r p; do
+    [ -n "$p" ] && patch_files+=("$p")
+  done < <(ls -1v "$patch_tmp"/*.patch 2>/dev/null || true)
+
+  if [ "${#patch_files[@]}" -eq 0 ]; then
+    rm -rf "$patch_tmp"
+    err "Patch resolution failure: Declared patches for $(basename "$target_src_dir") were not found."
   fi
 
   # Apply discovered patches sequentially
   local patch_count=0
-  for p in $(ls -1v "$patch_tmp"/*.patch 2>/dev/null || true); do
+  for p in "${patch_files[@]}"; do
     if [ -f "$p" ]; then
       log "Applying patch: $(basename "$p")..."
-      patch -p1 -d "$target_src_dir" < "$p"
+      if ! patch -p1 -d "$target_src_dir" < "$p"; then
+        rm -rf "$patch_tmp"
+        err "Failed to apply patch $(basename "$p") to $(basename "$target_src_dir")."
+      fi
       patch_count=$((patch_count + 1))
     fi
   done
@@ -463,11 +915,23 @@ generate_provenance_manifest() {
     iso_sha=$(awk '{print $1}' "${final_iso_path}.sha256")
   fi
 
+  local iso_filename=""
+  if [ -n "$final_iso_path" ]; then
+    iso_filename=$(basename "$final_iso_path")
+  else
+    local mode_suffix=""
+    [ "$BUILD_MODE" = "dev" ] && mode_suffix="-dev"
+    iso_filename="${APPLIANCE_NAME}-${APPLIANCE_VERSION}${mode_suffix}-amd64.iso"
+  fi
+
   mkdir -p "$(dirname "$output_file")"
   jq -n \
     --arg build_time "$(date -u +"%Y-%m-%dT%H:%M:%SZ")" \
     --arg builder "$(whoami)@$(hostname 2>/dev/null || echo "builder")" \
-    --arg manifest_ver "$(jq -r '.version // "1.0"' <<< "$MANIFEST_JSON")" \
+    --arg manifest_ver "$(jq -r '.appliance.version // .version // "1.0.0"' <<< "$MANIFEST_JSON")" \
+    --arg appliance_name "$APPLIANCE_NAME" \
+    --arg appliance_ver "$APPLIANCE_VERSION" \
+    --arg build_mode "$BUILD_MODE" \
     --arg ubuntu_rel "$UBUNTU_RELEASE" \
     --arg vyos_base_name "$(jq -r '.base_image.cache_name // "vyos-base.qcow2"' <<< "$vyos_json")" \
     --arg vyos_base_url "$(jq -r '.base_image.url // ""' <<< "$vyos_json")" \
@@ -475,6 +939,7 @@ generate_provenance_manifest() {
     --arg ubuntu_iso_url "$UBUNTU_ISO_URL" \
     --arg ubuntu_iso_sha "$UBUNTU_ISO_SHA256" \
     --arg vyos_golden_sha "$vyos_golden_sha" \
+    --arg iso_filename "$iso_filename" \
     --arg final_iso_sha "$iso_sha" \
     --argjson vyos_binaries "$vyos_bins" \
     --argjson host_binaries "$host_bins" \
@@ -484,6 +949,11 @@ generate_provenance_manifest() {
       schema_version: "1.0",
       build_timestamp: $build_time,
       builder: $builder,
+      appliance: {
+        name: $appliance_name,
+        version: $appliance_ver,
+        build_mode: $build_mode
+      },
       manifest_version: $manifest_ver,
       ubuntu_release: $ubuntu_rel,
       base_images: {
@@ -507,7 +977,7 @@ generate_provenance_manifest() {
           sha256: (if $vyos_golden_sha != "" then $vyos_golden_sha else null end)
         },
         enterprise_iso: {
-          file: ("olg-enterprise-appliance-" + $ubuntu_rel + ".iso"),
+          file: $iso_filename,
           sha256: (if $final_iso_sha != "" then $final_iso_sha else null end)
         }
       }
@@ -951,12 +1421,12 @@ build_vyos() {
   local disk_size
   disk_size=$(jq -r '.base_image.disk_size // .disk_size // "10G"' <<< "$vyos_json")
   local admin_password
-  admin_password=$(jq -r '.base_image.admin_password // .admin_password // empty' <<< "$vyos_json")
+  admin_password="${CLI_ADMIN_PASSWORD:-${VYOS_ADMIN_PASSWORD:-$(jq -r '.base_image.admin_password // .admin_password // empty' <<< "$vyos_json")}}"
 
   if [ "$BUILD_MODE" = "production" ]; then
     # In production mode: Reusable default credentials ('vyos') are strictly prohibited
-    if [ -z "$admin_password" ] || [ "$admin_password" = "vyos" ]; then
-      err "Production build security policy violation: Reusable default credentials ('vyos') or empty passwords are prohibited. Please specify a secure custom admin_password in build.yaml (or build with --dev for local testing)."
+    if [ -z "$admin_password" ] || matches_prohibited_password "$admin_password" "vyos"; then
+      err "Production build security policy violation: Reusable default credentials ('vyos') or empty passwords are prohibited. Please specify a secure custom admin_password in build.yaml, pass --admin-password, or set VYOS_ADMIN_PASSWORD (or build with --dev for local testing)."
     fi
   else
     # In dev mode: Allow default development credentials for local testing
@@ -1476,7 +1946,7 @@ EOF_KEA_HOOK
     # Update VyOS administrative user credentials in config.boot (strictly scoped to user vyos)
     if [ -n "$admin_password" ]; then
       local pass_hash
-      pass_hash=$(openssl passwd -6 "$admin_password")
+      pass_hash=$(openssl passwd -6 -stdin <<< "$admin_password")
       if ! update_vyos_config_boot_password "$CFG_BOOT" "$pass_hash"; then
         err "Failed to update encrypted-password for user 'vyos' in $CFG_BOOT"
       fi
@@ -1520,7 +1990,7 @@ EOF_KEA_HOOK
 
   if [ -n "$admin_password" ]; then
     local shadow_hash
-    shadow_hash=$(openssl passwd -6 "$admin_password")
+    shadow_hash=$(openssl passwd -6 -stdin <<< "$admin_password")
     for shf in "${shadow_files[@]}"; do
       if ! sudo grep -q "^vyos:" "$shf" 2>/dev/null; then
         err "Required administrative user 'vyos' missing from shadow file: $shf"
@@ -1600,13 +2070,17 @@ EOF_KEA_HOOK
       fi
 
       local expected_hash
-      expected_hash=$(openssl passwd -6 -salt "$salt" "$admin_password" 2>/dev/null || true)
+      if ! expected_hash=$(printf '%s' "$admin_password" | openssl passwd -6 -salt "$salt" -stdin); then
+        err "Security Validation FAILED: openssl passwd failed to hash admin_password for shadow verification!"
+      fi
       if [ "$vyos_hash" != "$expected_hash" ]; then
         err "Security Validation FAILED: Stored shadow hash in $shf does not match configured admin_password!"
       fi
 
       local test_default_hash
-      test_default_hash=$(openssl passwd -6 -salt "$salt" "vyos" 2>/dev/null || true)
+      if ! test_default_hash=$(printf '%s' "vyos" | openssl passwd -6 -salt "$salt" -stdin); then
+        err "Security Validation FAILED: openssl passwd failed to compute default 'vyos' hash for shadow verification!"
+      fi
       if [ "$vyos_hash" = "$test_default_hash" ]; then
         err "Security Validation FAILED: Production image contains default password 'vyos' in $shf!"
       fi
@@ -1624,13 +2098,17 @@ EOF_KEA_HOOK
       fi
 
       local expected_boot_hash
-      expected_boot_hash=$(openssl passwd -6 -salt "$bsalt" "$admin_password" 2>/dev/null || true)
+      if ! expected_boot_hash=$(printf '%s' "$admin_password" | openssl passwd -6 -salt "$bsalt" -stdin); then
+        err "Security Validation FAILED: openssl passwd failed to hash admin_password for config.boot verification!"
+      fi
       if [ "$boot_hash" != "$expected_boot_hash" ]; then
         err "Security Validation FAILED: Stored config.boot hash for user 'vyos' in $CFG_BOOT does not match configured admin_password!"
       fi
 
       local test_boot_default
-      test_boot_default=$(openssl passwd -6 -salt "$bsalt" "vyos" 2>/dev/null || true)
+      if ! test_boot_default=$(printf '%s' "vyos" | openssl passwd -6 -salt "$bsalt" -stdin); then
+        err "Security Validation FAILED: openssl passwd failed to compute default 'vyos' hash for config.boot verification!"
+      fi
       if [ "$boot_hash" = "$test_boot_default" ]; then
         err "Security Validation FAILED: Production image config.boot user 'vyos' contains default password hash for 'vyos'!"
       fi
@@ -1824,13 +2302,17 @@ verify_golden_image_attestation_and_credentials() {
         audit_failed=true; audit_reason="Unable to extract salt from $shf"; break
       fi
       local def_h
-      def_h=$(openssl passwd -6 -salt "$vsalt" "vyos" 2>/dev/null || true)
+      if ! def_h=$(printf '%s' "vyos" | openssl passwd -6 -salt "$vsalt" -stdin); then
+        audit_failed=true; audit_reason="openssl passwd failed computing default 'vyos' hash for shadow audit"; break
+      fi
       if [ "$vhash" = "$def_h" ]; then
         audit_failed=true; audit_reason="Default password 'vyos' found in $shf"; break
       fi
       if [ -n "$expected_pass" ]; then
         local exp_h
-        exp_h=$(openssl passwd -6 -salt "$vsalt" "$expected_pass" 2>/dev/null || true)
+        if ! exp_h=$(printf '%s' "$expected_pass" | openssl passwd -6 -salt "$vsalt" -stdin); then
+          audit_failed=true; audit_reason="openssl passwd failed computing expected hash for shadow audit"; break
+        fi
         if [ "$vhash" != "$exp_h" ]; then
           audit_failed=true; audit_reason="Stored hash in $shf does not match expected admin_password"; break
         fi
@@ -1859,13 +2341,17 @@ verify_golden_image_attestation_and_credentials() {
           audit_failed=true; audit_reason="Unable to extract salt from $cboot user 'vyos' hash"; break
         fi
         local b_def_h
-        b_def_h=$(openssl passwd -6 -salt "$b_salt" "vyos" 2>/dev/null || true)
+        if ! b_def_h=$(printf '%s' "vyos" | openssl passwd -6 -salt "$b_salt" -stdin); then
+          audit_failed=true; audit_reason="openssl passwd failed computing default 'vyos' hash for config.boot audit"; break
+        fi
         if [ "$b_hash" = "$b_def_h" ]; then
           audit_failed=true; audit_reason="Default password hash for 'vyos' found in $cboot user 'vyos'"; break
         fi
         if [ -n "$expected_pass" ]; then
           local b_exp_h
-          b_exp_h=$(openssl passwd -6 -salt "$b_salt" "$expected_pass" 2>/dev/null || true)
+          if ! b_exp_h=$(printf '%s' "$expected_pass" | openssl passwd -6 -salt "$b_salt" -stdin); then
+            audit_failed=true; audit_reason="openssl passwd failed computing expected hash for config.boot audit"; break
+          fi
           if [ "$b_hash" != "$b_exp_h" ]; then
             audit_failed=true; audit_reason="Stored hash for user 'vyos' in $cboot does not match expected admin_password"; break
           fi
@@ -1910,16 +2396,49 @@ build_iso() {
   local vyos_json
   vyos_json=$(jq -c '.vyos' <<< "$MANIFEST_JSON")
   local admin_password
-  admin_password=$(jq -r '.base_image.admin_password // .admin_password // empty' <<< "$vyos_json")
+  admin_password="${CLI_ADMIN_PASSWORD:-${VYOS_ADMIN_PASSWORD:-$(jq -r '.base_image.admin_password // .admin_password // empty' <<< "$vyos_json")}}"
 
   if [ "$BUILD_MODE" = "production" ]; then
-    if [ -z "$admin_password" ] || [ "$admin_password" = "vyos" ]; then
-      err "Production build security policy violation: Reusable default credentials ('vyos') or empty passwords are prohibited. Please specify a secure custom admin_password in build.yaml (or build with --dev for local testing)."
+    if [ -z "$admin_password" ] || matches_prohibited_password "$admin_password" "vyos"; then
+      err "Production build security policy violation: Reusable default credentials ('vyos') or empty passwords are prohibited. Please specify a secure custom admin_password in build.yaml, pass --admin-password, or set VYOS_ADMIN_PASSWORD (or build with --dev for local testing)."
     fi
   fi
 
   # Require verified production-mode image attestation and credential audit before packaging
   verify_golden_image_attestation_and_credentials "$golden_disk" "$BUILD_MODE" "$admin_password"
+
+  # Resolve host OS administrative credentials (hierarchy: CLI -> Env -> YAML -> Dev Default)
+  local host_json
+  host_json=$(jq -c '.host // {}' <<< "$MANIFEST_JSON")
+  local host_admin_username
+  host_admin_username="${CLI_HOST_ADMIN_USERNAME:-${HOST_ADMIN_USERNAME:-$(jq -r '.admin_username // "olg"' <<< "$host_json")}}"
+  validate_username "$host_admin_username"
+
+  local host_admin_password
+  host_admin_password="${CLI_HOST_ADMIN_PASSWORD:-${HOST_ADMIN_PASSWORD:-$(jq -r '.admin_password // empty' <<< "$host_json")}}"
+
+  if [ "$BUILD_MODE" = "production" ]; then
+    if [ -z "$host_admin_password" ] || matches_prohibited_password "$host_admin_password" "olgadmin"; then
+      err "Production build security policy violation: Reusable default host credentials ('olgadmin') or empty passwords are prohibited. Please specify a secure custom admin_password under 'host' in build.yaml, pass --host-admin-password, or set HOST_ADMIN_PASSWORD (or build with --dev for local testing)."
+    fi
+  else
+    [ -z "$host_admin_password" ] && host_admin_password="olgadmin"
+  fi
+
+  local host_pass_hash=""
+  if [[ "$host_admin_password" =~ ^\$(6|5|y|2[aby]|1)\$ ]]; then
+    if [[ "$host_admin_password" =~ ^\$6\$(rounds=[0-9]+\$)?[./0-9A-Za-z]{1,16}\$[./0-9A-Za-z]{86}$ ]] || \
+       [[ "$host_admin_password" =~ ^\$y\$[./0-9A-Za-z]+\$[./0-9A-Za-z]{1,64}\$[./0-9A-Za-z]{43,}$ ]] || \
+       [[ "$host_admin_password" =~ ^\$5\$(rounds=[0-9]+\$)?[./0-9A-Za-z]{1,16}\$[./0-9A-Za-z]{43}$ ]] || \
+       [[ "$host_admin_password" =~ ^\$2[aby]\$[0-9]{2}\$[./0-9A-Za-z]{53}$ ]] || \
+       [[ "$host_admin_password" =~ ^\$1\$[./0-9A-Za-z]{1,8}\$[./0-9A-Za-z]{22}$ ]]; then
+      host_pass_hash="$host_admin_password"
+    else
+      err "Invalid or incomplete crypt password hash for host administrative password. Expected a complete SHA-512-crypt hash (e.g., '\$6\$<salt>\$<86-char-hash>') or a plaintext password."
+    fi
+  else
+    host_pass_hash=$(openssl passwd -6 -stdin <<< "$host_admin_password")
+  fi
 
   local base_iso="${CACHE_DIR}/ubuntu-${UBUNTU_RELEASE}-live-server-amd64.iso"
   [ ! -f "$base_iso" ] && [ -f "${BUILD_DIR}/iso/cache/ubuntu-${UBUNTU_RELEASE}-live-server-amd64.iso" ] && base_iso="${BUILD_DIR}/iso/cache/ubuntu-${UBUNTU_RELEASE}-live-server-amd64.iso"
@@ -2009,16 +2528,28 @@ build_iso() {
       mkdir -p "$hb_src_dir"
 
       # Determine source
-      if [ -n "$hb_local" ] && [ -f "${SCRIPT_DIR}/${hb_local}" ]; then
-        local local_file_dir
-        local_file_dir="$(dirname "${SCRIPT_DIR}/${hb_local}")"
-        if [ -f "${local_file_dir}/go.mod" ]; then
-          cp -r "${local_file_dir}"/* "$hb_src_dir/"
-        else
-          cp "${SCRIPT_DIR}/${hb_local}" "$hb_src_dir/"
+      if [ -n "$hb_local" ]; then
+        local src_path="${SCRIPT_DIR}/${hb_local}"
+        local mod_root=""
+        if [ "$hb_type" = "go" ]; then
+          local check_dir="$src_path"
+          [ -f "$check_dir" ] && check_dir="$(dirname "$check_dir")"
+          while [ "$check_dir" != "$SCRIPT_DIR" ] && [ "$check_dir" != "/" ] && [ "$check_dir" != "." ]; do
+            if [ -f "$check_dir/go.mod" ]; then
+              mod_root="$check_dir"
+              break
+            fi
+            check_dir="$(dirname "$check_dir")"
+          done
         fi
-      elif [ -n "$hb_local" ] && [ -d "${SCRIPT_DIR}/${hb_local}" ]; then
-        cp -r "${SCRIPT_DIR}/${hb_local}"/* "$hb_src_dir/"
+
+        if [ -n "$mod_root" ]; then
+          cp -r "$mod_root"/* "$hb_src_dir/"
+        elif [ -f "$src_path" ]; then
+          cp "$src_path" "$hb_src_dir/"
+        elif [ -d "$src_path" ]; then
+          cp -r "$src_path"/* "$hb_src_dir/"
+        fi
       elif [ -n "$hb_repo" ]; then
         git clone --depth 1 --branch "$hb_ref" "$hb_repo" "$hb_src_dir" 2>/dev/null || \
           (git clone "$hb_repo" "$hb_src_dir" && cd "$hb_src_dir" && git checkout "$hb_ref")
@@ -2071,8 +2602,8 @@ build_iso() {
   else
     # Fallback default: Compile native host bootstrap tools if not explicitly in manifest
     log "Compiling default native Go bootstrap binaries..."
-    (cd "$SCRIPT_DIR/tools" && CGO_ENABLED=0 go build -o "$payload_dir/tools/pki_init" pki_init.go)
-    (cd "$SCRIPT_DIR/tools" && CGO_ENABLED=0 go build -o "$payload_dir/tools/kv_config_init" kv_config_init.go)
+    (cd "$SCRIPT_DIR/tools" && CGO_ENABLED=0 go build -o "$payload_dir/tools/pki_init" ./cmd/pki_init)
+    (cd "$SCRIPT_DIR/tools" && CGO_ENABLED=0 go build -o "$payload_dir/tools/kv_config_init" ./cmd/kv_config_init)
     mkdir -p "${PROVENANCE_DIR}"
     jq -n \
       --arg name "pki_init" \
@@ -2149,6 +2680,27 @@ build_iso() {
         local c_img_id
         c_img_id=$(docker inspect --format='{{.Id}}' "$c_tag" 2>/dev/null || echo "unknown")
 
+        local c_base_image=""
+        local c_base_digest="none"
+        local c_builder_image=""
+        local c_builder_digest="none"
+        if [ -f "$c_src/Dockerfile" ]; then
+          c_base_image=$(grep -iE "^FROM[[:space:]]" "$c_src/Dockerfile" | tail -n 1 | awk '{print $2}' || true)
+          if [ -n "$c_base_image" ]; then
+            c_base_digest=$(docker inspect --format='{{range .RepoDigests}}{{.}}{{"\n"}}{{end}}' "$c_base_image" 2>/dev/null | head -n1 || echo "")
+            [ -z "$c_base_digest" ] && c_base_digest="none"
+          fi
+          local from_count
+          from_count=$(grep -c -iE "^FROM[[:space:]]" "$c_src/Dockerfile" || true)
+          if [ "$from_count" -gt 1 ]; then
+            c_builder_image=$(grep -iE "^FROM[[:space:]]" "$c_src/Dockerfile" | head -n 1 | awk '{print $2}' || true)
+            if [ -n "$c_builder_image" ]; then
+              c_builder_digest=$(docker inspect --format='{{range .RepoDigests}}{{.}}{{"\n"}}{{end}}' "$c_builder_image" 2>/dev/null | head -n1 || echo "")
+              [ -z "$c_builder_digest" ] && c_builder_digest="none"
+            fi
+          fi
+        fi
+
         mkdir -p "${PROVENANCE_DIR}"
         jq -n \
           --arg name "$c_name" \
@@ -2158,8 +2710,12 @@ build_iso() {
           --arg ref "${c_ref:-}" \
           --arg commit "$c_actual_commit" \
           --arg image_id "$c_img_id" \
+          --arg builder_image "$c_builder_image" \
+          --arg builder_image_digest "$c_builder_digest" \
+          --arg base_image "$c_base_image" \
+          --arg base_digest "$c_base_digest" \
           --arg cache_tar "$c_tar" \
-          '{name: $name, type: $type, tag: $tag, repo: $repo, ref: $ref, commit_sha: $commit, image_id: $image_id, cache_tar: $cache_tar}' \
+          '{name: $name, type: $type, tag: $tag, repo: $repo, ref: $ref, commit_sha: $commit, image_id: $image_id, builder_image: $builder_image, builder_image_digest: $builder_image_digest, base_image: $base_image, base_image_digest: $base_digest, cache_tar: $cache_tar}' \
           > "${PROVENANCE_DIR}/container_${i}.json"
         ;;
       docker-pull)
@@ -2423,9 +2979,11 @@ EOF_PERM
     chmod 0755 "$perm_script"
   fi
 
-  # Copy finish_install.sh post-install late command hook
+  # Copy finish_install.sh post-install late command hook and configure host administrator
   if [ -f "$BUILD_DIR/iso/scripts/finish_install.sh" ]; then
     cp -f "$BUILD_DIR/iso/scripts/finish_install.sh" "$payload_dir/finish_install.sh"
+    # Parameterize default target user in staged finish_install.sh
+    sed -i "s|^TARGET_USER=.*|TARGET_USER=\"\${1:-${host_admin_username}}\"|" "$payload_dir/finish_install.sh"
     chmod 0755 "$payload_dir/finish_install.sh"
   fi
 
@@ -2443,6 +3001,14 @@ EOF_PERM
   cp -f "$BUILD_DIR/iso/autoinstall/meta-data" "$iso_extract/nocloud/meta-data"
   cp -f "$BUILD_DIR/iso/autoinstall/user-data" "$iso_extract/user-data"
   cp -f "$BUILD_DIR/iso/autoinstall/meta-data" "$iso_extract/meta-data"
+
+  # Dynamically configure parameterized host credentials in extracted user-data
+  log "Configuring parameterized host user '${host_admin_username}' credentials in autoinstall user-data..."
+  for ud_file in "$iso_extract/autoinstall/user-data" "$iso_extract/nocloud/user-data" "$iso_extract/user-data"; do
+    sed -i "s|^[[:space:]]*username:[[:space:]].*|    username: $host_admin_username|" "$ud_file"
+    sed -i "s|^[[:space:]]*password:[[:space:]].*|    password: \"$host_pass_hash\"|" "$ud_file"
+    sed -i "s|/cdrom/olg-payload/finish_install.sh.*|/cdrom/olg-payload/finish_install.sh $host_admin_username|" "$ud_file"
+  done
 
   # Inspect source ISO boot layout and extract boot metadata dynamically using xorriso
   log "Inspecting source ISO boot metadata via xorriso: ${base_iso}..."
@@ -2527,7 +3093,9 @@ EOF_PERM
   generate_provenance_manifest "${payload_dir}/config/image_details.json"
 
   # Package final hybrid ISO using discovered metadata
-  local final_iso="${OUTPUT_DIR}/olg-enterprise-appliance-${UBUNTU_RELEASE}.iso"
+  local mode_suffix=""
+  [ "$BUILD_MODE" = "dev" ] && mode_suffix="-dev"
+  local final_iso="${OUTPUT_DIR}/${APPLIANCE_NAME}-${APPLIANCE_VERSION}${mode_suffix}-amd64.iso"
   log "Packaging final ISO with xorriso: ${final_iso}..."
 
   local xorriso_cmd=(

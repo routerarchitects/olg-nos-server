@@ -50,3 +50,56 @@ jobs:
       - name: Run Test Suite
         run: |
           python3 -m unittest discover -v tests
+
+  go-tools-validation:
+    name: Go Tools Build & Lint Validation
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+
+      - name: Verify Go Tools Package Compilation and Vet
+        run: |
+          set -e
+          cd tools
+          echo "Running go vet ./... across all tool packages..."
+          go vet ./...
+          echo "Running go build ./... across all tool packages..."
+          go build ./...
+          echo "Compiling explicit destination binaries..."
+          go build -ldflags='-w -s' -o /tmp/pki_init ./cmd/pki_init
+          go build -ldflags='-w -s' -o /tmp/kv_config_init ./cmd/kv_config_init
+          /tmp/pki_init --help
+          /tmp/kv_config_init --help
+          echo "Go tools validation successful."
+
+  rtty-binary-integration:
+    name: RTTY Binary mTLS & Throttle Integration Tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install System Build & Runtime Dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cmake build-essential libssl-dev libev-dev patch
+
+      - name: Run RTTY Binary Integration Tests
+        env:
+          RTTY_INTEGRATION_REQUIRED: "1"
+          RTTY_FORCE_REBUILD: "1"
+        run: |
+          sudo -E python3 -m unittest -v tests/test_rtty_integration.py

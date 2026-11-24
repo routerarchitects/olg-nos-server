@@ -171,17 +171,11 @@ olg-ubuntu-orchestrator/
 │   ├── docker-compose.yml        # Declarative Docker Compose microservices specification
 │   ├── vyos_initial_state.json   # Declarative VyOS initial state JSON envelope
 │   └── netplan_bridges.yaml      # Netplan host bridge configuration template
-├── scripts/                      # [Planned] Orchestration & Telemetry Scripts
-│   ├── startup_node.sh           # Master node setup & boot restoration script
-│   ├── telemetry_dashboard.sh    # Visual 3s moving average telemetry dashboard
-│   └── network_simulator.sh      # Network impairment & link simulation suite
-├── tools/                        # [Planned] Auxiliary Binaries & Utilities
-│   ├── dpinger                   # High-precision C telemetry binary
-│   ├── pki_init                  # NATS Operator/Account/User JWT & decorated credentials generator binary
-│   ├── pki_init.go               # NATS PKI bootstrapping source code
-│   ├── kv_config_init            # NATS KV pre-population binary
-│   ├── kv_config_init.go         # NATS KV pre-population source code
-│   └── rotate_credentials.sh     # Host-side atomic credential rotation & rollback tool
+├── scripts/                      # Orchestration Scripts
+│   └── startup_node.sh           # Master node setup & boot restoration script
+├── tools/                        # Auxiliary Utilities
+│   ├── cmd/pki_init/main.go      # NATS PKI bootstrapping source code
+│   └── cmd/kv_config_init/main.go# NATS KV pre-population source code
 ```
 
 ---
@@ -225,8 +219,8 @@ For factory provisioning and production appliance imaging, the orchestrator scri
    - Host directory `/opt/olg/config` is bind-mounted to `/etc/nats:ro` in `nats-server` (enabling TLS `tls://nats-server:4222`), and `/etc/olg/client` is bind-mounted to `/etc/olg/client:ro` in `ucentral-client` (providing `config.json` with `NATSConfig` referencing `ucentral.creds` and `ca.crt`). Directory-level mounting prevents Linux single-file inode pinning during `mv` operations and ensures candidate `.tmp` staging files are immediately visible inside containers for preflight validation.
    - Libvirt mounts `/etc/olg/guest-secrets` directly into the VyOS guest as a read-only `virtiofs` filesystem (`target='guest_secrets'`). `vyos-golden.qcow2` contains guest mount point `/etc/olg/secrets` and `/etc/fstab` entry `guest_secrets /etc/olg/secrets virtiofs ro,_netdev,nofail 0 0`.
    - At guest boot, `vyos-nats-agent.service` enforces `RequiresMountsFor=/etc/olg/secrets` and loads credentials via `EnvironmentFile=/etc/olg/secrets/agent.env` to authenticate against `nats-server` over TLS on `192.168.254.2:4222`.
-3. **Dynamic Zero-VM-Reboot Credential Rotation Protocol (`./tools/rotate_credentials.sh`) & Persistent Transaction Journal**:
-   - *Operational Execution*: Executed via host management utility `/opt/olg/tools/rotate_credentials.sh` to provide failure-atomic, crash-consistent credential rotation across host power failures.
+3. **Dynamic Zero-VM-Reboot Credential Rotation Protocol & Persistent Transaction Journal**:
+   - *Operational Execution*: Executed via atomic transaction sequence to provide failure-atomic, crash-consistent credential rotation across host power failures.
    - *Persistent Transaction Journal (`/etc/olg/credential-generation.json`)*: Secured as mode `0600 root:root`. Tracks generation metadata, participants list, and lifecycle state:
      $$\text{COMMITTED } (N) \longrightarrow \text{PREPARED } (N+1) \longrightarrow \text{FILES\_INSTALLED } (N+1) \longrightarrow \text{VERIFIED } (N+1) \longrightarrow \text{COMMITTED } (N+1)$$
      State transitions follow a 4-step durability protocol: write to `.tmp`, `fsync` file fd, `rename` (`mv`), and `fsync` directory fd (`/etc/olg/`).
@@ -247,7 +241,7 @@ For factory provisioning and production appliance imaging, the orchestrator scri
    - If `state != "COMMITTED"` (power loss occurred mid-rotation during `PREPARED`, `FILES_INSTALLED`, `VERIFIED`, or `ROLLBACK_IN_PROGRESS`), it automatically restores only the `.prev` snapshot files corresponding to `participants` in the journal, purges orphaned `.tmp` and `.prev` files, flushes disk buffers (`sync`), reconciles journal state to the base generation (`{"generation": previous_generation, "previous_generation": $((previous_generation - 1)), "state": "COMMITTED", "participants": []}`), and logs `CREDENTIAL_TRANSACTION_RECOVERY_TRIGGERED`.
    - If `state == "ROLLBACK_FAILED"` or if the journal is corrupt, unreadable, or in an unrecognized state, `startup_node.sh` strictly **fails closed (`exit 1`)**, preserves all existing `*.prev` snapshots and creates a timestamped corrupt journal backup (`${JOURNAL_FILE}.corrupt.$(date +%s)`), refusing to overwrite the journal with a baseline `COMMITTED` state to prevent concealing partial installations.
    - If `state == "COMMITTED"`, it verifies secret permissions (`0600 root:root`) and purges any stale/orphaned `*.prev` or `*.tmp` files left behind by uncompleted post-commit unlinks.
-5. **Pre-Installed Files & Binaries**: `/opt/olg/scripts/startup_node.sh`, `/opt/olg/tools/pki_init`, `/opt/olg/tools/kv_config_init`, `/opt/olg/tools/rotate_credentials.sh`, `/opt/olg/tools/dpinger`, and config templates are pre-placed in `/opt/olg/`.
+5. **Pre-Installed Files & Binaries**: `/opt/olg/scripts/startup_node.sh`, `/opt/olg/tools/pki_init`, `/opt/olg/tools/kv_config_init`, and config templates are pre-placed in `/opt/olg/`.
 6. **Pre-Enabled Systemd Service**: `olg-orchestrator.service` is installed into `/etc/systemd/system/` and pre-enabled (`systemctl enable olg-orchestrator.service`) during OS image building.
 7. **Deterministic Zero-Touch Orchestration**: Upon powering on the OLG hardware appliance for the first time, systemd automatically executes `olg-orchestrator.service` (`startup_node.sh`), triggering hardware profile validation, credential transaction recovery, Netplan bridge setup, Docker container orchestration, NATS state seeding, VFIO driver binding, and router boot entirely offline from immutable local artifacts with zero manual intervention and zero Internet dependencies required.
 
@@ -263,7 +257,7 @@ For factory provisioning and production appliance imaging, the orchestrator scri
    - **Validation & Conflicting State Rejection**: The configuration rendering agent validates incoming desired states (`desired.vyos`) prior to commit. If a cloud desired configuration attempts to modify, overwrite, or remove any immutable invariant, the rendering agent **rejects the conflicting configuration**, **preserves the active configuration**, and publishes a validation error to NATS status/result subjects.
    - **Non-Persistence of Cloud Configuration**: The renderer MUST commit cloud-managed configuration to the running configuration but MUST NOT save cloud-managed configuration to `/config/config.boot`, preserving cold-boot statelessness.
 2. **Native KVM/Libvirt Crash Recovery**: If the VyOS guest kernel panics or crashes, Libvirt automatically intercepts the event and restarts the VM via `<on_crash>restart</on_crash>` and `<on_reboot>restart</on_reboot>` configured in the domain XML to boot the VM back up.
-3. **Passive Telemetry Monitoring**: ICMP metrics collected via `dpinger` and viewed through `telemetry_dashboard.sh` serve strictly as link quality and latency telemetry. Upstream packet loss or WAN disconnects represent ISP impairments and never trigger VM restarts or driver rebinds.
+3. **Decoupled Network Impairment & VM Lifecycle**: Network connectivity changes or external WAN packet loss represent upstream ISP conditions and are strictly decoupled from router lifecycle management, preventing false-positive VM restarts or driver rebinds during external link impairments.
 
 ---
 
@@ -271,6 +265,6 @@ For factory provisioning and production appliance imaging, the orchestrator scri
 
 1. **State Preservation & Invariant Rendering Requirement**: The deployment and recovery lifecycle MUST preserve committed configurations in NATS JetStream. The configuration rendering agent MUST validate incoming state against immutable invariants (`192.168.254.1/24` on `mgmt0`, `br0` WAN routing, SNAT Rule 100 on `br0`, and `LAN_TO_MGMT` firewall policy), rejecting conflicting payloads and preserving active configuration on violation. Cloud configurations MUST be committed to running memory only and MUST NOT be saved to `/config/config.boot`.
 2. **Native Hypervisor Crash Recovery Requirement**: The virtualized router domain MUST configure native Libvirt crash recovery (`<on_crash>restart</on_crash>` and `<on_reboot>restart</on_reboot>`) directly within its dynamically generated domain XML, ensuring the VM automatically boots back up upon guest crash or kernel panic without requiring external supervisor scripts.
-3. **Telemetry-Driven Health Monitoring Requirement**: Passive link latency and packet loss telemetry MUST be decoupled from router lifecycle management, preventing false-positive VM restarts during upstream ISP outages.
+3. **Decoupled Network Impairment Requirement**: External network latency and packet loss conditions MUST be decoupled from router lifecycle management, preventing false-positive VM restarts during upstream ISP outages.
 4. **Control Plane Security & Isolation Requirement**: `nats-server` MUST be published exclusively on management IP `192.168.254.2:4222` and localhost `127.0.0.1:4222` (WAN and LAN listeners strictly prohibited) with mandatory cryptographic NATS 2.0+ Operator/Account JWT authentication and subject authorization (mounted via directory bind mounts `/opt/olg/config:/etc/nats:ro` and `/etc/olg/client:/etc/olg/client:ro`) enforcing least-privilege publish/subscribe subject allow lists between orchestrator bootstrap, cloud-facing uCentral gateway, and VyOS agent components, backed by persistent host volume storage (`/opt/olg/data/nats:/data/jetstream`). Host secrets directories MUST be secured with permissions `0700` and secret files with `0600` owned by `root:root`. VyOS MUST enforce ingress firewall rules blocking traffic from the LAN subnet (`192.168.100.0/24`) to the Management subnet (`192.168.254.0/24`).
 5. **Per-Device Secretless Golden Image & Directory Live-Mounted Provisioning Requirement**: VyOS golden master image (`vyos-golden.qcow2`) MUST remain 100% generic, immutable, and secretless. Per-device credentials MUST be delivered from host persistent storage via directory live mounts (Docker directory bind mounts for containers and read-only `virtiofs` for VyOS), enabling real-time credential rotation with dynamic inode resolution, zero container recreation, zero VM reboot, and zero routing interruption.

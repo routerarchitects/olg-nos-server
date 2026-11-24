@@ -761,7 +761,7 @@ fi
 
 # Tier 3: NATS Operator, Account, and User Credential Reconciliation
 BOOTSTRAP_BIN=""
-for candidate in "$BASE_DIR/tools/pki_init" "$TOOLS_DIR/pki_init"; do
+for candidate in "$TOOLS_DIR/pki_init" "$BASE_DIR/tools/pki_init"; do
   if [ -x "$candidate" ]; then
     BOOTSTRAP_BIN="$candidate"
     break
@@ -988,10 +988,11 @@ if [ ! -f "$OPT_OLG_DIR/docker-compose.yml" ]; then
   exit 1
 fi
 
+# Use --force-recreate to guarantee fresh single-file bind mounts for certificates, configs, and credentials
 docker compose -f "$OPT_OLG_DIR/docker-compose.yml" up -d --force-recreate nats-server
 
 KV_INIT_BIN=""
-for candidate in "$BASE_DIR/tools/kv_config_init" "$TOOLS_DIR/kv_config_init"; do
+for candidate in "$TOOLS_DIR/kv_config_init" "$BASE_DIR/tools/kv_config_init"; do
   if [ -x "$candidate" ]; then
     KV_INIT_BIN="$candidate"
     break
@@ -1018,6 +1019,7 @@ while [ $(( $(date +%s) - PROBE_START_TIME )) -lt "$MAX_PROBE_WAIT_SECS" ]; do
     NATS_READY=true
     break
   fi
+
   sleep 0.5
 done
 
@@ -1377,7 +1379,7 @@ virsh autostart --disable vyos-router >/dev/null 2>&1 || true
 # Phase 10: Post-Boot VyOS Management Gateway Verification
 # ------------------------------------------------------------------------------
 log_info "Phase 10: Verifying VyOS management gateway connectivity (192.168.254.1)..."
-MAX_WAIT_SECS=60
+MAX_WAIT_SECS=120
 START_TIME=$(date +%s)
 CONNECTED=false
 

@@ -1,10 +1,9 @@
 [Unit]
 Description=OpenLAN Gateway (OLG) Node Orchestrator & Boot Reconciliation
-After=network-online.target libvirtd.service docker.service
+After=network.target libvirtd.service docker.service
 Requires=libvirtd.service docker.service
-Wants=network-online.target
-StartLimitIntervalSec=300
-StartLimitBurst=4
+Wants=network.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot

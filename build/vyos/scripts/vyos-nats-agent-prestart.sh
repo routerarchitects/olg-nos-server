@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -e
 
-mkdir -p /etc/olg/secrets /etc/olg/device-certs /opt/olg/state /run/vyatta/config /run/vyos
+mkdir -p /etc/olg/secrets /etc/olg/device-certs /run/vyatta/config /run/vyos /run/vyos-nats-agent
 
 modprobe virtiofs 2>/dev/null || true
 modprobe virtio_pci 2>/dev/null || true

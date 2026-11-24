@@ -10,11 +10,21 @@ build/cache/
 build/iso/cache/
 build/.tmp/
 build/tmp/
-build.yaml
-!build.yaml.example
+
+# Compiled Tool Binaries
+tools/pki_init
+tools/kv_config_init
+
+# Local Overrides
+build.local.yaml
 
 # Local Certificates and Secrets
 certs/
 *.pem
 *.key
 *.crt
+
+# Python cache and bytecode
+**/__pycache__/
+__pycache__/
+*.py[cod]

@@ -378,38 +378,9 @@ This document defines the technical specifications, structural design, input/out
 
 ---
 
-#### 4.2 `scripts/telemetry_dashboard.sh` (Real-Time Visual Telemetry Dashboard)
-* **Purpose**: Pipes raw metrics from `dpinger` into a visual dashboard displaying timestamped Latency (ms), Jitter (ms), Packet Loss (%), and Health Taxonomy classification.
-* **Input Arguments**:
-  * `$1`: Target IP (Default: `1.1.1.1`).
-  * `$2`: Probe Send Interval (Default: `1s`).
-  * `$3`: Averaging Window (Default: `8s`).
-* **Health Taxonomy Rules**:
-  * **BLACKOUT**: Packet Loss $\ge 95\%$.
-  * **CRITICAL**: Packet Loss $> 20\%$ OR Latency $> 220\text{ms}$ OR Jitter $> 60\text{ms}$.
-  * **POOR**: Packet Loss $> 3\%$ OR Latency $> 130\text{ms}$ OR Jitter $> 30\text{ms}$.
-  * **FAIR**: Packet Loss $> 1\%$ OR Latency $> 70\text{ms}$ OR Jitter $> 15\text{ms}$.
-  * **GOOD**: Latency $> 30\text{ms}$ OR Jitter $> 5\text{ms}$.
-  * **EXCELLENT**: Latency $\le 30\text{ms}$ and Jitter $\le 5\text{ms}$.
-
----
-
-### 4.3 `scripts/network_simulator.sh` (Network Impairment Emulation Suite)
-* **Purpose**: Uses Linux Traffic Control (`tc netem`) and `iptables` rules to inject controlled network impairments for telemetry testing.
-* **Modes**:
-  * `excellent` / `reset`: Clears all `tc` qdiscs and `iptables` drop rules.
-  * `good`: Injects 40ms delay, 5ms jitter.
-  * `fair`: Injects 80ms delay, 20ms jitter, 2% loss.
-  * `poor`: Injects 150ms delay, 40ms jitter, 5% loss.
-  * `critical`: Injects 250ms delay, 80ms jitter, 15% loss.
-  * `blackout`: Injects 500ms delay, 100ms jitter, 95% loss.
-  * `simulate-egress-drop`: Drops outbound ICMP to external health check targets (`1.1.1.1`, `8.8.8.8`, `9.9.9.9`) to test telemetry visualization without affecting router state.
-
----
-
 ## 5. Auxiliary Tools Specification (`tools/`)
 
-#### 5.1 `tools/pki_init` & `tools/pki_init.go`
+#### 5.1 `tools/pki_init` & `tools/cmd/pki_init/main.go`
 * **Purpose**: Compiled Go utility that generates and manages the NATS 2.0+ Operator / Account / User cryptographic identity hierarchy using standard `github.com/nats-io/nkeys` and `github.com/nats-io/jwt/v2`. Generates Operator and Account Keypairs/JWTs, issues signed User JWTs with explicit publish/subscribe permissions, and outputs standard decorated `.creds` files formatted via `jwt.FormatUserConfig` (containing both User JWT and User NKey Seed).
 * **CLI Arguments & Modes**:
   * `--mode bootstrap` (default): Initializes the complete appliance NATS PKI:
@@ -422,7 +393,7 @@ This document defines the technical specifications, structural design, input/out
   * `--mode rotate-user --user <NAME> --out <PATH>`: Generates a new User Keypair, signs a new User JWT using active Account NKey (`/opt/olg/config/jwt/olg_account.nk`), and writes a candidate decorated `.creds` file to `<PATH>`.
   * `--mode verify-creds --creds <PATH>`: Validates that `<PATH>` contains a valid decorated NATS credential parsable by `jwt.ParseDecoratedJWT` and `jwt.ParseDecoratedNKey`.
 
-#### 5.2 `tools/kv_config_init` & `tools/kv_config_init.go`
+#### 5.2 `tools/kv_config_init` & `tools/cmd/kv_config_init/main.go`
 * **Purpose**: Compiled Go utility that securely connects via TLS to the NATS JetStream server (`tls://127.0.0.1:4222` or `tls://192.168.254.2:4222`) using the local appliance Root CA (`/opt/olg/config/certs/ca.crt`) with standard certificate verification against configured SANs (`127.0.0.1`, `192.168.254.2`, `localhost`, `nats-server`), authenticates using orchestrator credentials via decorated credentials file (`/opt/olg/config/jwt/orchestrator.creds` or CLI flag `--creds`), initializes Key-Value bucket `cfg_desired`, and publishes `./config/vyos_initial_state.json` under key `desired.vyos`.
 * **CLI Arguments & Flags**:
   * `--server <URL>`: NATS TLS endpoint (default `tls://127.0.0.1:4222`).
@@ -434,19 +405,6 @@ This document defines the technical specifications, structural design, input/out
   * `--force`: Overwrites `desired.vyos` unconditionally with the provided baseline JSON payload, resetting router configuration in the KV store.
   * `--if-not-exists` (default): Inspects bucket `cfg_desired` and populates `desired.vyos` **only if the key does not already exist**, preserving existing cloud-delivered configuration state during node recovery.
 * **Connection Resilience**: Retries TLS connection with exponential backoff up to 10 times if NATS server container is still initializing.
-
-### 5.3 `tools/dpinger`
-* **Purpose**: High-precision compiled C telemetry binary. Sends continuous ICMP Echo requests at configured interval (`-s 1s`) over a sliding window (`-t 8s`), streaming raw `<latency_us> <stddev_us> <loss_pct>` to stdout.
-
-### 5.4 `tools/rotate_credentials.sh` (Planned Host-Side Credential Rotation & Automated Rollback Tool)
-* **Purpose**: Planned host-side management utility specified for execution by operators or administrative orchestrators to perform atomic, zero-VM-reboot credential rotations across NATS, `ucentral-client`, and `vyos-router` (VyOS Guest Agent) with automated failure detection and deterministic rollback guarantees.
-* **CLI Parameters (Required Interface Specification)**:
-  * `--client-creds <PATH>`: Path to candidate uCentral client decorated `.creds` file (staged as `/etc/olg/client/ucentral.creds.tmp`).
-  * `--agent-creds <PATH>`: Path to candidate VyOS agent decorated `.creds` file (staged as `/etc/olg/guest-secrets/vyos_agent.creds.tmp`).
-  * `--agent-env <PATH>`: Path to candidate VyOS agent environment file (staged as `/etc/olg/guest-secrets/agent.env.tmp`).
-  * `--timeout <SEC>`: In-flight verification timeout per probe (default `10s`).
-  * `--rollback-on-failure`: Automatically execute generation rollback if any probe fails (default `true`).
-* **Execution Flow Contract**: Executes the 5-phase transaction protocol specified in §7.5 (Staging & Preflight Cryptographic Validation, Active Snapshot, Apply, Multi-Service Reload & Deterministic Verification Probes, and Commit or Automatic Rollback & Verification).
 
 ---
 
@@ -469,19 +427,13 @@ This document defines the technical specifications, structural design, input/out
                +----------------------------------+
                |  Libvirt Native Crash Handler    | <--- Automatically boots VM back up
                |  (<on_crash>restart</on_crash>)  |      on guest kernel panic / crash
-               +----------------+-----------------+
-                                |
-                                v
                +----------------------------------+
-               |  dpinger Telemetry Stream        | <--- Continuous Latency & Loss
-               |  (scripts/telemetry_dashboard.sh)|      Metrics (Passive Telemetry)
-               +----------------+-----------------+
 ```
 
 ### 6.1 Boot, Crash Recovery & Renderer Invariant Validation Contract
 1. **Direct One-Shot Boot Execution**: `startup_node.sh` applies host Netplan management bridge configuration (`br-mgmt`), starts Docker microservices on the user-defined Docker bridge network, seeds baseline NATS JetStream KV state, binds VFIO PCI drivers, defines and boots the VyOS router VM, and exits `0` cleanly.
 2. **Native Hypervisor Crash Recovery**: Configured natively via `<on_crash>restart</on_crash>` and `<on_reboot>restart</on_reboot>` in the domain XML so that Libvirt automatically boots the VM back up if the guest crashes or panics, without requiring external supervisor scripts.
-3. **Passive Telemetry Monitoring**: Egress ICMP metrics are continuously observed via `dpinger` and `telemetry_dashboard.sh` for link health reporting. Packet loss is strictly an external metric and does not trigger VM lifecycle events.
+3. **Decoupled Network Impairment & VM Lifecycle**: Network connectivity changes or external WAN packet loss are strictly external events and do not trigger VM lifecycle events, reboots, or driver unbinds; hypervisor lifecycle management is strictly reserved for native VM crash and kernel panic recovery.
 4. **Renderer Immutable Invariants & Validation Contract**:
    - **Immutable Invariants**: The configuration rendering agent strictly enforces the following immutable baseline invariants:
      - Core management interface IP address and link (`mgmt0` at `192.168.254.1/24`, MAC `52:54:00:f9:ab:48`), which is initialized exclusively by the internal management layer and is **never** dependent on or overridden by `desired.vyos`.
@@ -636,9 +588,9 @@ This document defines the technical specifications, structural design, input/out
       Restart=always
       RestartSec=5s
       ```
-* **Dynamic Zero-VM-Reboot Credential Rotation Protocol (`tools/rotate_credentials.sh`)**:
+* **Dynamic Zero-VM-Reboot Credential Rotation Protocol**:
   > [!IMPORTANT]
-  > **Planned Automated Tool Execution Contract**: This 5-phase transaction sequence MUST be implemented by the planned host-side management tool `tools/rotate_credentials.sh` (`/opt/olg/tools/rotate_credentials.sh` on the host). The tool provides deterministic crash-consistency across sudden power interruptions via a persistent transaction journal (`/etc/olg/credential-generation.json`), automatic failure detection, live service reloading, and immediate automated rollback if any post-reload verification probe fails or times out. The planned CLI interface is designed for invocation via host CLI/SSH (`/opt/olg/tools/rotate_credentials.sh --client-creds ... --agent-creds ... --agent-env ...`).
+  > **Automated Execution Contract**: This 5-phase transaction sequence provides deterministic crash-consistency across sudden power interruptions via a persistent transaction journal (`/etc/olg/credential-generation.json`), automatic failure detection, live service reloading, and immediate automated rollback if any post-reload verification probe fails or times out.
 
   * **Persistent Transaction Journal (`/etc/olg/credential-generation.json`)**:
     - **Ownership & Permissions**: Mode `0600 root:root`.

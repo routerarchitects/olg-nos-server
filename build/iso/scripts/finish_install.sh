@@ -37,9 +37,35 @@ sed -i 's/GRUB_CMDLINE_LINUX_DEFAULT=.*/GRUB_CMDLINE_LINUX_DEFAULT="quiet splash
 sed -i 's/GRUB_TIMEOUT=.*/GRUB_TIMEOUT=2/' /target/etc/default/grub 2>/dev/null || true
 chroot /target update-grub 2>/dev/null || true
 
-# 2. Add olg user to required groups and ensure groups exist
-chroot /target groupadd -f kvm 2>/dev/null || true
-chroot /target usermod -aG kvm,libvirt,docker olg 2>/dev/null || true
+# 2. Add host administrator to required groups (kvm, libvirt, docker)
+TARGET_USER="${1:-}"
+if [ -z "$TARGET_USER" ]; then
+  TARGET_USER=$(chroot /target awk -F: '$3 == 1000 {print $1}' /etc/passwd 2>/dev/null || true)
+fi
+
+if [ -z "$TARGET_USER" ]; then
+  echo "FATAL: No administrative user specified or found on /target to assign to kvm/libvirt/docker groups." | tee -a "$INSTALL_LOG" >&2
+  exit 1
+fi
+
+if [[ ! "$TARGET_USER" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then
+  echo "FATAL: Invalid username format for administrator: '${TARGET_USER}'." | tee -a "$INSTALL_LOG" >&2
+  exit 1
+fi
+
+if ! chroot /target id "$TARGET_USER" >/dev/null 2>&1; then
+  echo "FATAL: Administrative user '${TARGET_USER}' does not exist on /target." | tee -a "$INSTALL_LOG" >&2
+  exit 1
+fi
+
+echo "Assigning administrative user '${TARGET_USER}' to required groups (kvm, libvirt, docker)..." >> "$INSTALL_LOG"
+for grp in kvm libvirt docker; do
+  chroot /target groupadd -f "$grp" >> "$INSTALL_LOG" 2>&1 || true
+done
+if ! chroot /target usermod -aG kvm,libvirt,docker "$TARGET_USER" >> "$INSTALL_LOG" 2>&1; then
+  echo "FATAL: Failed to add administrative user '${TARGET_USER}' to kvm,libvirt,docker groups." | tee -a "$INSTALL_LOG" >&2
+  exit 1
+fi
 
 # 3. Create OLG Directory Hierarchy
 mkdir -p /target/opt/olg/{scripts,tools,config,images,data,debs,docker-cache}
@@ -187,6 +213,9 @@ if [ ${#MISSING_BINS[@]} -gt 0 ]; then
   exit 1
 fi
 echo "Offline package installation verified successfully." >> "$INSTALL_LOG"
+for grp in kvm libvirt docker; do
+  chroot /target usermod -aG "$grp" "$TARGET_USER" >> "$INSTALL_LOG" 2>&1 || true
+done
 
 # 6. Verify & set permissions on Golden Master VyOS image
 if [ -f /target/opt/olg/images/vyos-golden.qcow2 ]; then

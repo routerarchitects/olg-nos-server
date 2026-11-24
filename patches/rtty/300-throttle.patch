@@ -1,0 +1,98 @@
+diff -u -r -N -x '*.orig' -x build -x .git rtty-7.1.4.orig/src/rtty.c rtty-7.1.4/src/rtty.c
+--- rtty-7.1.4.orig/src/rtty.c	2026-11-24 11:50:54.902612535 +0530
++++ rtty-7.1.4/src/rtty.c	2026-11-24 11:50:54.905391969 +0530
+@@ -39,6 +39,10 @@
+ extern int force_exit;
+ extern int connected;
+ 
++#define RTTY_WB_HIGH_WATER (64 * 1024)
++#define RTTY_WB_LOW_WATER  (16 * 1024)
++#define RTTY_WRITE_THROTTLE_INTERVAL 0.05
++
+ static char login_path[128];       /* /bin/login */
+ 
+ static void del_tty(struct tty *tty)
+@@ -111,7 +115,16 @@
+     buffer_put_u16be(wb, len + 1);
+     buffer_put_u8(wb, tty->sid);
+     buffer_put_data(wb, buf, len);
+-    ev_io_start(loop, &rtty->iow);
++
++    if (buffer_length(wb) >= RTTY_WB_HIGH_WATER) {
++        for (int i = 0; i < RTTY_MAX_TTY; i++) {
++            if (rtty->ttys[i])
++                ev_io_stop(loop, &rtty->ttys[i]->ior);
++        }
++    }
++
++    if (!ev_is_active(&rtty->tmr_write))
++        ev_io_start(loop, &rtty->iow);
+ }
+ 
+ static void pty_on_write(struct ev_loop *loop, struct ev_io *w, int revents)
+@@ -234,6 +247,7 @@
+ {
+     ev_io_stop(rtty->loop, &rtty->ior);
+     ev_io_stop(rtty->loop, &rtty->iow);
++    ev_timer_stop(rtty->loop, &rtty->tmr_write);
+ 
+     buffer_free(&rtty->rb);
+     buffer_free(&rtty->wb);
+@@ -387,6 +401,14 @@
+     }
+ }
+ 
++static void on_net_write_timer(struct ev_loop *loop, struct ev_timer *w, int revents)
++{
++    struct rtty *rtty = container_of(w, struct rtty, tmr_write);
++
++    if (buffer_length(&rtty->wb) > 0)
++        ev_io_start(loop, &rtty->iow);
++}
++
+ static void on_net_write(struct ev_loop *loop, struct ev_io *w, int revents)
+ {
+     struct rtty *rtty = container_of(w, struct rtty, iow);
+@@ -415,8 +437,21 @@
+         return;
+     }
+ 
+-    if (buffer_length(&rtty->wb) < 1)
++    if (buffer_length(&rtty->wb) < 1) {
+         ev_io_stop(loop, w);
++    } else {
++        /* Nonblocking output rate limiting via libev timer */
++        ev_io_stop(loop, w);
++        ev_timer_set(&rtty->tmr_write, RTTY_WRITE_THROTTLE_INTERVAL, 0.0);
++        ev_timer_start(loop, &rtty->tmr_write);
++    }
++
++    if (buffer_length(&rtty->wb) < RTTY_WB_LOW_WATER) {
++        for (int i = 0; i < RTTY_MAX_TTY; i++) {
++            if (rtty->ttys[i] && !ev_is_active(&rtty->ttys[i]->ior))
++                ev_io_start(loop, &rtty->ttys[i]->ior);
++        }
++    }
+ }
+ 
+ static void on_net_connected(int sock, void *arg)
+@@ -504,6 +539,8 @@
+     ev_timer_init(&rtty->tmr, rtty_timer_cb, 1.0, 1.0);
+     ev_timer_start(rtty->loop, &rtty->tmr);
+ 
++    ev_timer_init(&rtty->tmr_write, on_net_write_timer, 0.0, 0.0);
++
+     if (tcp_connect(rtty->loop, rtty->host, rtty->port, on_net_connected, rtty) < 0
+             && !rtty->reconnect)
+         return -1;
+diff -u -r -N -x '*.orig' -x build -x .git rtty-7.1.4.orig/src/rtty.h rtty-7.1.4/src/rtty.h
+--- rtty-7.1.4.orig/src/rtty.h	2026-11-24 11:50:54.902719663 +0530
++++ rtty-7.1.4/src/rtty.h	2026-11-24 11:50:54.905567222 +0530
+@@ -75,6 +75,7 @@
+     struct ev_io iow;
+     struct ev_io ior;
+     struct ev_timer tmr;
++    struct ev_timer tmr_write;
+     struct ev_loop *loop;
+     ev_tstamp active;
+     ev_tstamp last_heartbeat;

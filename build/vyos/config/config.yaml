@@ -2,7 +2,7 @@ agent:
   name: vyos-nats-agent
   version: 0.1.0
   target: vyos
-  state_file: /opt/olg/state/vyos-nats-agent.json
+  state_file: /run/vyos-nats-agent/state.json
   configure:
     mode: real
   apply:

@@ -60,20 +60,5 @@
         }
       ]
     }
-  },
-  "firewall": {
-    "rulesets": {
-      "LAN_TO_MGMT": {
-        "description": "Block LAN clients from accessing host management network",
-        "rules": [
-          {
-            "rule": 10,
-            "action": "drop",
-            "source": "192.168.100.0/24",
-            "destination": "192.168.254.0/24"
-          }
-        ]
-      }
-    }
   }
 }

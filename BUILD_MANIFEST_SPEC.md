@@ -14,8 +14,10 @@ The OpenLAN Gateway (OLG) appliance firmware build engine ([`build.sh`](./build.
 ## 2. Manifest Schema & Block Hierarchy
 
 ```yaml
-version: "1.0"
-build_mode: "production"  # Optional: "production" (default) or "dev"
+appliance:
+  name: "olg-appliance"           # Product appliance name (Default: "olg-appliance")
+  version: "1.0.0"                # Semantic release version
+  build_mode: "production"        # Optional: "production" (default) or "dev"
 
 vyos:
   # Base image, guest binaries, libraries, patches, and guest files
@@ -28,21 +30,22 @@ host:
 
 ## 3. Top-Level Sections & Parameters Reference
 
-### 3.1 `version`
-* **Type**: `string`
-* **Description**: Schema version of the manifest format.
-* **Example**: `"1.0"`
+### 3.1 `appliance`
+Defines the top-level product branding, release version, and security posture.
 
----
+| Parameter | Type | Required | Description |
+| :--- | :--- | :--- | :--- |
+| `name` | `string` | No | Base product name used in release artifact filenames (Default: `"olg-appliance"`). |
+| `version` | `string` | No | Semantic product release version (Default: `"1.0.0"`). |
+| `build_mode` | `string` | No | Security posture: `"production"` (default) or `"dev"`. |
 
-### 3.2 `build_mode`
-* **Type**: `string`
-* **Required**: No (Default: `"production"`)
+#### `appliance.build_mode`
 * **Allowed Values**: `"production"`, `"dev"`
 * **Description**: Sets the appliance firmware security build mode:
-  * `"production"`: Secure-by-default mode. Universal default credentials (`vyos`/`vyos`) are strictly prohibited. The build requires an explicit, secure custom `admin_password` and asserts at build time that no default password hash exists in the final image. Image caches are isolated to prevent credential leakage. Authorized operators can securely access the console and cloud RTTY using their custom password.
-  * `"dev"`: Development and lab testing mode. Allows default development credentials (`vyos`/`vyos`) for immediate serial console access and local testing.
+  * `"production"`: Secure-by-default mode. Universal default credentials (`vyos`/`vyos` and `olg`/`olgadmin`) are strictly prohibited. The build requires explicit, secure custom credentials and asserts at build time that no default password hash exists in the final image. Image caches are isolated to prevent credential leakage.
+  * `"dev"`: Development and lab testing mode. Allows default development credentials for immediate serial console access and local testing.
 * **CLI Overrides**: Can be explicitly overridden at invocation time via `./build.sh --dev` or `./build.sh --production`.
+* **Backward Compatibility**: If the `appliance:` section is omitted, `build.sh` automatically falls back to root-level `.version` and `.build_mode`.
 
 ---
 
@@ -81,10 +84,11 @@ List of guest binaries compiled on the host and injected into the VyOS root file
 ##### `vyos.binaries[].patches` Schema
 ```yaml
 patches:
-  repo: "https://github.com/RouterArchitects/ra_wlan-ap.git"
-  ref: "Router-Architects_Main"
-  path: "feeds/ucentral/rtty/patches"
-  local_dir: "../ra_wlan-ap/feeds/ucentral/rtty/patches" # Optional local override
+  local_dir: "patches/rtty" # Local repository directory containing *.patch files
+  # Optional remote git repository:
+  # repo: "https://github.com/example/repo.git"
+  # ref: "main"
+  # path: "patches/subfolder"
 ```
 
 #### 3.2.3 `vyos.files[]`
@@ -237,7 +241,40 @@ sudo ./build.sh --config custom-build.yaml
 
 ---
 
-### 4.4 Supply-Chain Security & Artifact Provenance Manifest
+### 4.4 Local Developer Overrides (`build.local.yaml`) & Merge Semantics
+
+To allow local customizations without altering tracked git files, `build.sh` supports an optional, git-ignored override manifest: **`build.local.yaml`**.
+
+#### Deep-Merge Semantics
+When `build.sh` runs with the default manifest (`build.yaml`), it merges `build.local.yaml` on top using strict rules:
+1. **Scalars & Primitives**: Overwritten directly.
+2. **Dictionaries**: Recursively merged key by key.
+3. **Lists**: **Replaced in full**.
+
+> [!WARNING]
+> **List Replacement Behavior**:
+> Lists (such as `vyos.binaries`, `host.binaries`, `host.containers`, and `host.files`) are **not** appended or merged by element name; the override list completely replaces the base list. Partial list entries that omit required parameters (e.g., `type`, `dest`, `build_cmd`) will fail manifest validation before builds start.
+>
+> **Recommended Approaches for Component Customization**:
+> 1. **Custom Manifest (Recommended)**: Copy `build.yaml` to a separate file (e.g. `cp build.yaml my-build.yaml`), customize any binary or container components, and run:
+>    ```bash
+>    ./build.sh --config my-build.yaml
+>    ```
+>    *Custom manifests invoked via `--config` are intentionally isolated and will not load `build.local.yaml`.*
+> 2. **Complete Replacement List**: If using `build.local.yaml` to override a component list, provide the full list containing all required fields for each item.
+> 3. **Scalar & Dictionary Overrides in `build.local.yaml`**:
+>    ```yaml
+>    # build.local.yaml - Simple scalar and nested dictionary overrides
+>    appliance:
+>      version: "1.0.0-dev-local"
+>    vyos:
+>      base_image:
+>        admin_password: "CustomDevPassword123!"
+>    ```
+
+---
+
+### 4.5 Supply-Chain Security & Artifact Provenance Manifest
 
 To satisfy strict enterprise security audit requirements and guarantee reproducibility:
 1. **Source Integrity Validation**: Base disk and ISO images can be pinned with SHA-256 hashes (`vyos.base_image.sha256` and `host.ubuntu_iso_sha256`). The builder computes SHA-256 hashes immediately after download/cache resolution and aborts on any mismatch.
@@ -313,7 +350,7 @@ Example `image_details.json`:
       "sha256": "4b68..."
     },
     "enterprise_iso": {
-      "file": "olg-enterprise-appliance-25.10.iso",
+      "file": "olg-appliance-1.0.0-amd64.iso",
       "sha256": "9f8e..."
     }
   }

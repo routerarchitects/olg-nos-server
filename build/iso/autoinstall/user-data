@@ -7,6 +7,12 @@ autoinstall:
   refresh-installer:
     update: false
 
+  # Air-gapped offline installation: disable external mirror queries, GeoIP, and package upgrades
+  apt:
+    fallback: offline-install
+    geoip: false
+    disable_suites: [security, updates, backports]
+
   # Headless serial console + VGA output
   kernel:
     package: linux-generic

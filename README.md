@@ -76,8 +76,10 @@ olg-ubuntu-orchestrator/
 ├── README.md                     # Master Architecture & Overview (this file)
 ├── REQUIREMENTS.md               # Master Architecture & Hardware Requirements
 ├── SPEC.md                       # Technical Specifications for Scripts & Tools
-├── build.yaml                    # Master declarative build manifest (local git-ignored)
-├── build.yaml.example            # Master build manifest template
+├── BUILD_MANIFEST_SPEC.md        # Comprehensive Specification for Declarative Manifests
+├── build.yaml                    # Master declarative build manifest (tracked, dev-mode by default)
+├── build.yaml.example            # Production manifest reference template
+├── build.local.yaml              # Local developer overrides (git-ignored, optional)
 ├── build.sh                      # Unified Master Appliance & ISO Builder engine
 ├── build/                        # Image Building Pipeline
 │   ├── cache/                    # Downloaded base artifacts (Ubuntu ISO, VyOS QCOW2, debs)
@@ -96,16 +98,13 @@ olg-ubuntu-orchestrator/
 │   ├── hardware-profile.json     # Authoritative hardware topology map template
 │   ├── ucentral_client_template.json # Baseline uCentral cloud gateway configuration
 │   └── vyos_initial_state.json   # Declarative initial configuration envelope for VyOS
-├── scripts/                      # Orchestration & Telemetry Scripts
-│   ├── startup_node.sh           # Master one-shot node setup & dynamic VM orchestrator
-│   ├── telemetry_dashboard.sh    # Real-time visual network telemetry monitor (planned)
-│   └── network_simulator.sh      # Network impairment emulation tool (planned)
-└── tools/                        # Auxiliary Binaries & Utilities
+├── scripts/                      # Orchestration Scripts
+│   └── startup_node.sh           # Master one-shot node setup & dynamic VM orchestrator
+└── tools/                        # Auxiliary Utilities
     ├── go.mod                    # Go module definition for tools
-    ├── pki_init.go               # Go source code for NATS PKI bootstrapping utility
-    ├── pki_init                  # Compiled binary for Operator/Account/User JWT & .creds generation
-    ├── kv_config_init.go         # Go source code for NATS KV pusher & TLS readiness probe
-    └── kv_config_init            # Compiled binary to seed NATS KV configuration over TLS
+    └── cmd/
+        ├── pki_init/main.go      # Go source code for NATS PKI bootstrapping utility
+        └── kv_config_init/main.go# Go source code for NATS KV pusher & TLS readiness probe
 ```
 
 ---
@@ -114,56 +113,77 @@ olg-ubuntu-orchestrator/
 
 The repository provides a fully automated, manifest-driven build pipeline that compiles all microservices, injects the VyOS agent into the router master disk, and packages a 100% air-gapped, unattended installer ISO.
 
-### 1. Configure the Build Manifest (`build.yaml`)
-Copy `build.yaml.example` to `build.yaml` and adjust binaries, patches, containers, and parameters as needed:
+### 1. Build on Fresh Clone (Development Mode)
+The repository is tracked with a pre-configured **[`build.yaml`](./build.yaml)** set to **development mode** (`build_mode: "dev"`). Fresh checkouts build immediately out-of-the-box with default development credentials and zero manual configuration:
 
-```yaml
-global:
-  ubuntu_release: "25.10"
-  cloud_gateway_url: "wss://openwifi3.routerarchitects.com:15002"
-  cloud_server_name: "openwifi3.routerarchitects.com"
-
-vyos:
-  binaries:
-    - name: "vyos-nats-agent"
-      type: "go"
-      repo: "https://github.com/RouterArchitects/TIP-olg-server-vyos-client-natsagent.git"
-      ref: "dd40dbe5283a9c4727799710727ee082f898e87b"
-      target_path: "/usr/local/bin/vyos-nats-agent"
-      systemd_service:
-        name: "vyos-nats-agent.service"
-        enable: true
-    - name: "rtty"
-      type: "cmake"
-      repo: "https://github.com/zhaojh329/rtty.git"
-      ref: "master"
-      target_path: "/usr/sbin/rtty"
-      patches:
-        - repo: "https://github.com/RouterArchitects/ra_wlan-ap.git"
-          path: "feeds/openwifi-mesh/rtty/patches"
-          apply_all: true
-      install_symlink:
-        target: "/etc/olg/device-certs"
-        link_name: "/etc/rtty"
-
-host:
-  containers:
-    - name: "ucentral-client"
-      image: "ucentral-client:latest"
-      repo: "https://github.com/RouterArchitects/TIP-olg-ucentral-client.git"
-      ref: "RA-dev-main"
-      archive_output: "ucentral-client.tar"
-```
-
-### 2. Run the Master Builder
-Execute the top-level builder script:
 ```bash
+# Build golden VyOS QCOW2 and installer ISO out-of-the-box
 ./build.sh
 ```
-Options:
+
+### 2. Local Developer Overrides (`build.local.yaml`)
+Do **not** overwrite `build.yaml` with `build.yaml.example`. To customize parameters or override settings without modifying tracked git files, create an optional **`build.local.yaml`** (which is `.gitignore`d). 
+
+The builder automatically deep-merges `build.local.yaml` on top of `build.yaml`:
+* **Scalars & Primitives**: Replaced directly.
+* **Dictionaries**: Recursively merged key-by-key.
+* **Lists**: **Replaced in full**.
+
+```yaml
+# build.local.yaml (optional, git-ignored)
+# Example of scalar and nested dictionary overrides:
+appliance:
+  version: "1.0.0-dev-local"
+
+vyos:
+  base_image:
+    admin_password: "CustomDevPassword123!"
+```
+
+> [!IMPORTANT]
+> **List Replacement Semantics & Custom Manifests**:
+> Overriding a list key (such as `vyos.binaries`, `host.binaries`, `host.containers`, or `host.files`) replaces the entire list from `build.yaml` with the list provided in `build.local.yaml`. Partial list entries that omit required fields (e.g. `type`, `dest`, `build_cmd`) will fail manifest validation before artifact downloads or compilation start.
+>
+> * For modifying, adding, or removing component list entries, the recommended workflow is to copy `build.yaml` to a custom manifest (e.g., `cp build.yaml my-build.yaml`), customize the components, and invoke:
+>   ```bash
+>   ./build.sh --config my-build.yaml
+>   ```
+>   *(Note: Custom manifests supplied via `--config` are intentionally isolated and are not implicitly overridden by `build.local.yaml`).*
+> * Alternatively, if specifying a list in `build.local.yaml`, provide the complete replacement list with all required fields for each component.
+
+### 3. Production Release Builds (`build.yaml.example`)
+For release builds, secure-by-default production mode prohibits default passwords. Refer to **[`build.yaml.example`](./build.yaml.example)** as the production template.
+
+To build in production mode, supply protected secret files or configure `build_mode: "production"` in your manifest:
+
+```bash
+# Option A: Using protected secret files (recommended for production & CI pipelines)
+# Secrets are mounted into the build container as read-only files at /run/secrets/
+# and are never exposed via process command line arguments (argv) or container environment variables.
+./build.sh --production \
+  --admin-password-file /path/to/vyos_password.txt \
+  --host-admin-password-file /path/to/host_password.txt
+
+# Option B: Using password file environment variables
+export VYOS_ADMIN_PASSWORD_FILE="/path/to/vyos_password.txt"
+export HOST_ADMIN_PASSWORD_FILE="/path/to/host_password.txt"
+./build.sh --production
+```
+
+> [!WARNING]
+> **Residual Exposure of Legacy CLI / Environment Interfaces**:
+> Passing credentials via inline CLI arguments (`--admin-password <pass>` / `--host-admin-password <pass>`) or direct environment variables (`VYOS_ADMIN_PASSWORD` / `HOST_ADMIN_PASSWORD`) is retained for backwards compatibility and local testing only. Although `build.sh` isolates and mounts them via temporary secure files (`0600`) into `/run/secrets/` before launching Docker, inline CLI arguments remain visible in host process listings (`ps aux`, `/proc/*/cmdline`) while host environment variables are visible in `/proc/*/environ`. For all production environments, use `--admin-password-file` or `VYOS_ADMIN_PASSWORD_FILE`.
+
+### 4. Build Engine Options
+```bash
+./build.sh [OPTIONS]
+```
+* `./build.sh` : Complete build of both VyOS golden disk and bootable installer ISO.
 * `./build.sh --vyos-only` : Builds only `vyos-golden.qcow2`.
 * `./build.sh --iso-only` : Packages only the bootable Ubuntu ISO (requires `vyos-golden.qcow2`).
-* `./build.sh --config <PATH>` : Path to custom `build.yaml` manifest (Default: `./build.yaml`).
+* `./build.sh --dev` : Force development build mode (allows default credentials).
+* `./build.sh --production` : Force production build mode (enforces secure credential policies).
+* `./build.sh --config <PATH>` : Path to custom manifest (Default: `./build.yaml`).
 
 The script will:
 * Check and auto-install any missing host tools (`xorriso`, `7z`, `curl`, `sha256sum`, `docker`, `go`, `qemu-utils`).
@@ -173,14 +193,20 @@ The script will:
 * Build and package Docker images into `/opt/olg/docker-cache/`.
 * Assemble the hybrid bootable ISO with pre-cached offline deb packages, unattended cloud-init, and headless serial GRUB at:
   ```text
-  build/output/olg-enterprise-appliance-25.10.iso
+  build/output/olg-appliance-1.0.0-dev-amd64.iso     # Default development build
+  build/output/olg-appliance-1.0.0-amd64.iso         # Production release build
   ```
 
-### 3. Flash to USB Drive
+### 5. Flash to USB Drive
 Identify your USB drive with `lsblk` (e.g. `/dev/sda`), then unmount and write:
 ```bash
 sudo umount /dev/sda* 2>/dev/null || true
-sudo dd if=build/output/olg-enterprise-appliance-25.10.iso of=/dev/sda bs=4M status=progress conv=fsync
+
+# For default development build:
+sudo dd if=build/output/olg-appliance-1.0.0-dev-amd64.iso of=/dev/sda bs=4M status=progress conv=fsync
+
+# For production release build:
+# sudo dd if=build/output/olg-appliance-1.0.0-amd64.iso of=/dev/sda bs=4M status=progress conv=fsync
 sync
 ```
 
@@ -190,7 +216,12 @@ Boot the target appliance from the USB drive. The installer runs unattended, for
 
 ## First-Boot Appliance Provisioning (Cloud Connectivity)
 
-Once the appliance boots from the internal SSD, complete the following steps to establish connection with OpenWiFi / MangoCloud (`openwifi3.routerarchitects.com:15002`):
+Once the appliance boots from the internal SSD, complete the following steps to establish connection with your OpenWiFi Cloud Gateway (`openwifi.wlan.local:15002`):
+
+> [!NOTE]
+> **DNS & Controller Resolution**:
+> By default, the uCentral client connects to `wss://openwifi.wlan.local:15002` with TLS SNI `openwifi.wlan.local` (configured in `/etc/olg/client/config.json`).
+> Ensure `openwifi.wlan.local` is resolvable via your local DNS / DHCP server, or update `/etc/olg/client/config.json` (`cloud.url` and `cloud.tls.server_name`) with your production controller's FQDN.
 
 ### 1. Verify USB LAN Hardware Path (`/etc/olg/hardware-profile.json`)
 Check the sysfs path of your connected USB network adapter:
@@ -200,7 +231,7 @@ ls -d /sys/bus/usb/devices/*/net/* /sys/bus/usb/devices/*/*/net/* 2>/dev/null
 Ensure `/etc/olg/hardware-profile.json` has the matching `usb_path` (e.g. `"2-1"` or `"1-4"`).
 
 ### 2. Set Device Serial & Capabilities
-* Ensure `/etc/ucentral/interface_map.json` contains the serial number registered in your MangoCloud controller:
+* Ensure `/etc/ucentral/interface_map.json` contains the serial number registered in your OpenWiFi controller:
   ```json
   { "serial": "<REGISTERED_DEVICE_SERIAL>" }
   ```
@@ -230,7 +261,7 @@ sudo docker logs -f ucentral-client
 Expected output:
 ```text
 [NATS STATE] Changed to: connected
-ws: dialing wss://openwifi3.routerarchitects.com:15002
+ws: dialing wss://openwifi.wlan.local:15002
 ws: connected, performing handshake...
 ws: connect handshake frame sent
 [WS STATE] Changed to: connected
