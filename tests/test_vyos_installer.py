@@ -2148,6 +2148,20 @@ class TestPatchResolutionAndApplication(unittest.TestCase):
         self.assertIn("FAILED", res.stderr)
         self.assertIn("RTTY_BIN specified", res.stderr)
 
+    def test_source_tarball_sha256_verification_in_build_sh_and_integration_test(self):
+        """Verify that source tarball SHA-256 is validated before extraction in both build.sh and test_rtty_integration.py."""
+        import pathlib
+        repo_root = pathlib.Path(__file__).resolve().parent.parent
+
+        build_sh = (repo_root / "build.sh").read_text()
+        # build.sh must check sha256 for tarballs before extracting
+        self.assertIn('Source tarball SHA-256 mismatch for ${b_name}', build_sh)
+        self.assertIn('Source tarball SHA-256 mismatch for ${hb_name}', build_sh)
+
+        rtty_test = (repo_root / "tests" / "test_rtty_integration.py").read_text()
+        self.assertIn('RTTY_SHA256 = "f0b8cf4c4d3d4b34d10097fe430d32ab1576edbf41131d27b6b964e078be1716"', rtty_test)
+        self.assertIn('actual_sha256 != RTTY_SHA256', rtty_test)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1580,6 +1580,8 @@ build_vyos() {
     b_ref=$(jq -r '.ref // "main"' <<< "$b_json")
     local b_url
     b_url=$(jq -r '.url // empty' <<< "$b_json")
+    local b_sha256
+    b_sha256=$(jq -r '.sha256 // empty' <<< "$b_json")
 
     log "Processing VyOS binary: ${b_name} [${b_type}] -> ${b_dest}"
     local b_src_dir="${WORK_DIR}/src_${b_name}"
@@ -1595,7 +1597,22 @@ build_vyos() {
         (git clone "$b_repo" "$b_src_dir" && cd "$b_src_dir" && git checkout "$b_ref")
     elif [ -n "$b_url" ]; then
       log "Downloading source tarball for ${b_name} from ${b_url}..."
-      curl -f -sL "$b_url" | tar -xz -C "$b_src_dir" --strip-components=1
+      local b_tar="${WORK_DIR}/${b_name}_src.tar.gz"
+      if ! curl -f -sL "$b_url" -o "$b_tar"; then
+        rm -f "$b_tar"
+        err "Failed to download source tarball for ${b_name} from ${b_url}"
+      fi
+      if [ -n "$b_sha256" ]; then
+        local actual_tar_sha
+        actual_tar_sha=$(sha256sum "$b_tar" | awk '{print $1}')
+        if [ "${actual_tar_sha,,}" != "${b_sha256,,}" ]; then
+          rm -f "$b_tar"
+          err "Source tarball SHA-256 mismatch for ${b_name}! Expected: ${b_sha256}, Got: ${actual_tar_sha}"
+        fi
+        log "Source tarball SHA-256 for ${b_name} verified [OK]."
+      fi
+      tar -xzf "$b_tar" -C "$b_src_dir" --strip-components=1
+      rm -f "$b_tar"
     fi
 
     # Record provenance for VyOS binary
@@ -2522,6 +2539,8 @@ build_iso() {
       hb_ref=$(jq -r '.ref // "main"' <<< "$hb_json")
       local hb_url
       hb_url=$(jq -r '.url // empty' <<< "$hb_json")
+      local hb_sha256
+      hb_sha256=$(jq -r '.sha256 // empty' <<< "$hb_json")
 
       log "Compiling Host binary: ${hb_name} [${hb_type}] -> ${hb_dest}"
       local hb_src_dir="${WORK_DIR}/hsrc_${hb_name}"
@@ -2554,7 +2573,23 @@ build_iso() {
         git clone --depth 1 --branch "$hb_ref" "$hb_repo" "$hb_src_dir" 2>/dev/null || \
           (git clone "$hb_repo" "$hb_src_dir" && cd "$hb_src_dir" && git checkout "$hb_ref")
       elif [ -n "$hb_url" ]; then
-        curl -f -sL "$hb_url" | tar -xz -C "$hb_src_dir" --strip-components=1
+        log "Downloading source tarball for ${hb_name} from ${hb_url}..."
+        local hb_tar="${WORK_DIR}/${hb_name}_src.tar.gz"
+        if ! curl -f -sL "$hb_url" -o "$hb_tar"; then
+          rm -f "$hb_tar"
+          err "Failed to download source tarball for ${hb_name} from ${hb_url}"
+        fi
+        if [ -n "$hb_sha256" ]; then
+          local actual_htar_sha
+          actual_htar_sha=$(sha256sum "$hb_tar" | awk '{print $1}')
+          if [ "${actual_htar_sha,,}" != "${hb_sha256,,}" ]; then
+            rm -f "$hb_tar"
+            err "Source tarball SHA-256 mismatch for ${hb_name}! Expected: ${hb_sha256}, Got: ${actual_htar_sha}"
+          fi
+          log "Source tarball SHA-256 for ${hb_name} verified [OK]."
+        fi
+        tar -xzf "$hb_tar" -C "$hb_src_dir" --strip-components=1
+        rm -f "$hb_tar"
       fi
 
       # Apply patches if defined

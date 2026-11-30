@@ -36,6 +36,7 @@ import tarfile
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 RTTY_URL = "https://sources.openwrt.org/rtty-7.1.4.tar.gz"
+RTTY_SHA256 = "f0b8cf4c4d3d4b34d10097fe430d32ab1576edbf41131d27b6b964e078be1716"
 RTTY_CACHE_DIR = REPO_ROOT / "build" / "cache" / "rtty"
 PATCH_DIR = REPO_ROOT / "patches" / "rtty"
 
@@ -101,6 +102,13 @@ def build_rtty_binary():
             urllib.request.urlretrieve(RTTY_URL, tar_path)
         except Exception as e:
             raise RuntimeError(f"Failed to download RTTY source from {RTTY_URL}: {e}") from e
+
+        actual_sha256 = hashlib.sha256(tar_path.read_bytes()).hexdigest()
+        if actual_sha256 != RTTY_SHA256:
+            raise RuntimeError(
+                f"RTTY source tarball SHA-256 checksum mismatch for {RTTY_URL}: "
+                f"expected {RTTY_SHA256}, got {actual_sha256}"
+            )
 
         with tarfile.open(tar_path) as tar:
             tar.extractall(tpath)
