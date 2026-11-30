@@ -35,7 +35,7 @@ import urllib.request
 import tarfile
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-RTTY_URL = "https://github.com/zhaojh329/rtty/releases/download/v7.1.4/rtty-7.1.4.tar.gz"
+RTTY_URL = "https://sources.openwrt.org/rtty-7.1.4.tar.gz"
 RTTY_CACHE_DIR = REPO_ROOT / "build" / "cache" / "rtty"
 PATCH_DIR = REPO_ROOT / "patches" / "rtty"
 

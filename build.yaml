@@ -37,7 +37,7 @@ vyos:
 
     - name: rtty
       type: cmake
-      url: "https://github.com/zhaojh329/rtty/releases/download/v7.1.4/rtty-7.1.4.tar.gz"
+      url: "https://sources.openwrt.org/rtty-7.1.4.tar.gz"
       dest: "/usr/sbin/rtty"
       build_container: "debian:bookworm-slim"
       cmake_args: "-DRTTY_USE_OPENSSL=ON"
