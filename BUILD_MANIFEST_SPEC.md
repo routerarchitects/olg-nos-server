@@ -75,7 +75,8 @@ List of guest binaries compiled on the host and injected into the VyOS root file
 | `ref` | `string` | Conditional | Git branch, tag, or pinned 40-character commit SHA (e.g. `"main"`, `"v1.0.0"`, `"e1a2b3c4..."`). Defaults to `"main"`. |
 | `local_path` | `string` | No | Relative or absolute path to a local directory containing source code. If present, the engine builds from this folder instead of cloning from git. |
 | `build_cmd` | `string` | Yes (for `go`) | Exact compilation command string. `{output}` is dynamically replaced with the temporary output binary path. Required for Go binaries. |
-| `url` | `string` | Conditional | Source tarball download URL for tarball-based builds (e.g. CMake release tarballs). |
+| `url` | `string` | Conditional | Source tarball download URL (`.tar.gz`) for tarball-based builds (e.g. CMake release tarballs). At least one of `local_path`, `repo`, or `url` must be specified. |
+| `sha256` | `string` | Conditional | 64-character hexadecimal SHA-256 digest of the `url` source tarball. **Required in `production` mode** for URL-sourced binaries (build fails manifest validation and runtime verification if omitted). Optional in `dev` mode (emits a warning and skips pinning). Invalid format, download failure, or checksum mismatch aborts the build before extraction. |
 | `build_container`| `string` | Conditional | Docker container image used to isolate CMake builds (e.g. `"debian:bookworm-slim"`). |
 | `cmake_args` | `string` | No | Additional flags passed directly to `cmake` (e.g. `"-DRTTY_USE_OPENSSL=ON"`). |
 | `libraries` | `list` | No | List of host/container library glob patterns to copy into the VyOS guest `/usr/lib/x86_64-linux-gnu/` (e.g. `["/usr/lib/x86_64-linux-gnu/libev.so.4*"]`). |
@@ -115,15 +116,20 @@ Declares host Ubuntu target release version, base ISO, host binaries, containers
 | `hardware_profile` | `string` | No | Path to model-specific hardware profile JSON (e.g. `"config/hardware-profiles/acer-aspire-gateway.json"`). Baked into `/etc/olg/hardware-profile.json` on the appliance. |
 
 #### 3.3.1 `host.binaries[]`
-Utilities compiled on the host for orchestration and state seeding.
+Utilities compiled on the host for orchestration and state seeding. Supports `local_path`, Git (`repo`/`ref`), or tarball (`url`/`sha256`) sources.
 
 | Parameter | Type | Required | Description |
 | :--- | :--- | :--- | :--- |
 | `name` | `string` | Yes | Name of binary (e.g. `pki_init`, `kv_config_init`). |
-| `type` | `string` | Yes | Toolchain (currently `go`). |
-| `local_path` | `string` | Yes | Relative path to source code / main `.go` file. |
+| `type` | `string` | Yes | Toolchain: `go`, `cmake`, or `make`. |
 | `dest` | `string` | Yes | Target destination within `/opt/olg/` (e.g. `tools/pki_init`). |
+| `local_path` | `string` | Conditional | Relative path to local source code / main `.go` file. |
+| `repo` | `string` | Conditional | Remote Git repository URL (used if `local_path` is omitted). |
+| `ref` | `string` | Conditional | Git branch, tag, or pinned commit SHA (defaults to `"main"`). |
+| `url` | `string` | Conditional | Source tarball download URL (`.tar.gz`). At least one of `local_path`, `repo`, or `url` must be specified. |
+| `sha256` | `string` | Conditional | 64-character hexadecimal SHA-256 digest of the `url` source tarball. **Required in `production` mode** for URL-sourced binaries; optional with an explicit warning in `dev` mode. Invalid format, download failure, or checksum mismatch aborts the build before extraction and cleans up temporary archives. |
 | `build_cmd` | `string` | Yes (for `go`) | Exact compilation command string. `{output}` is replaced with the target binary path. Required for Go binaries. |
+| `patches` | `object` | No | Optional patches applied to source before compiling (same schema as `vyos.binaries[].patches`). |
 
 #### 3.3.2 `host.containers[]`
 Docker images packaged into the offline installer ISO as compressed `.tar` archives in `/opt/olg/docker-cache/`.
@@ -308,20 +314,43 @@ Example `image_details.json`:
     {
       "name": "vyos-nats-agent",
       "type": "go",
+      "dest": "/usr/local/bin/vyos-nats-agent",
+      "source_type": "git",
       "repo": "https://github.com/RouterArchitects/TIP-olg-server-vyos-client-natsagent.git",
       "ref": "main",
       "commit_sha": "7f8b9a10c11d12e13f14a15b16c17d18e19f20a1",
-      "dest": "/usr/local/bin/vyos-nats-agent"
+      "source_url": "",
+      "expected_sha256": "",
+      "computed_sha256": "",
+      "verification_status": "not_applicable"
+    },
+    {
+      "name": "rtty",
+      "type": "cmake",
+      "dest": "/usr/sbin/rtty",
+      "source_type": "tarball",
+      "repo": "",
+      "ref": "",
+      "commit_sha": "",
+      "source_url": "https://sources.openwrt.org/rtty-7.1.4.tar.gz",
+      "expected_sha256": "f0b8cf4c4d3d4b34d10097fe430d32ab1576edbf41131d27b6b964e078be1716",
+      "computed_sha256": "f0b8cf4c4d3d4b34d10097fe430d32ab1576edbf41131d27b6b964e078be1716",
+      "verification_status": "verified"
     }
   ],
   "host_binaries": [
     {
       "name": "pki_init",
       "type": "go",
-      "repo": "local",
-      "ref": "local",
+      "dest": "tools/pki_init",
+      "source_type": "local",
+      "repo": "",
+      "ref": "",
       "commit_sha": "local",
-      "dest": "tools/pki_init"
+      "source_url": "",
+      "expected_sha256": "",
+      "computed_sha256": "",
+      "verification_status": "not_applicable"
     }
   ],
   "containers": [

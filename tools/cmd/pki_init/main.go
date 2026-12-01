@@ -17,7 +17,7 @@ var (
 		"cmd.configure.>",
 		"cmd.action.>",
 		"status.get.>",
-		"state.get.>",
+		"state.get.*",
 		"capabilities.get.>",
 		"$KV.cfg_desired.>",
 		"$JS.API.STREAM.INFO.KV_cfg_desired",
@@ -27,7 +27,7 @@ var (
 	}
 	ucentralSubAllow = []string{
 		"status.>",
-		"state.>",
+		"state.*",
 		"telemetry.>",
 		"logs.>",
 		"health.>",
@@ -37,7 +37,7 @@ var (
 
 	vyosPubAllow = []string{
 		"status.>",
-		"state.>",
+		"state.*",
 		"telemetry.>",
 		"logs.>",
 		"health.>",
@@ -55,7 +55,7 @@ var (
 		"cmd.configure.>",
 		"cmd.action.>",
 		"status.get.>",
-		"state.get.>",
+		"state.get.*",
 		"capabilities.get.>",
 		"$KV.cfg_desired.>",
 		"_INBOX.>",

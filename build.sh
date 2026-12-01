@@ -455,6 +455,27 @@ fi
 # Validates effective manifest schema, component required fields, and supported types
 validate_effective_manifest() {
   local m_json="$1"
+  local cfg_mode
+  cfg_mode=$(jq -r '.appliance.build_mode // .build_mode // "production"' <<< "$m_json")
+  local m_mode="${CLI_BUILD_MODE:-$cfg_mode}"
+
+  _validate_binary_sha256_policy() {
+    local section="$1"
+    local comp_name="$2"
+    local comp_url="$3"
+    local comp_sha256="$4"
+
+    if [ -n "$comp_sha256" ] && ! [[ "$comp_sha256" =~ ^[a-fA-F0-9]{64}$ ]]; then
+      err "Manifest validation failed in ${section}: Component '${comp_name}' has invalid 'sha256' (expected 64-character hex string)."
+    fi
+    if [ -n "$comp_url" ] && [ -z "$comp_sha256" ]; then
+      if [ "$m_mode" = "production" ]; then
+        err "Manifest validation failed in ${section}: Component '${comp_name}' uses 'url' without required 'sha256' in production mode."
+      else
+        warn "Manifest validation (${section}): Component '${comp_name}' uses 'url' without 'sha256' in ${m_mode} mode; checksum verification will be skipped."
+      fi
+    fi
+  }
 
   # 1. Validate VyOS binaries
   if jq -e '.vyos.binaries != null and (.vyos.binaries | type != "array")' <<< "$m_json" >/dev/null 2>&1; then
@@ -496,6 +517,10 @@ validate_effective_manifest() {
     if [ -z "$b_local" ] && [ -z "$b_repo" ] && [ -z "$b_url" ]; then
       err "Manifest validation failed in vyos.binaries: Component '${b_name}' must specify at least one source parameter ('local_path', 'repo', or 'url')."
     fi
+
+    local b_sha256
+    b_sha256=$(jq -r '.sha256 // empty' <<< "$b_json")
+    _validate_binary_sha256_policy "vyos.binaries" "$b_name" "$b_url" "$b_sha256"
 
     if [ "$b_type" = "go" ]; then
       local b_build_cmd
@@ -546,6 +571,10 @@ validate_effective_manifest() {
     if [ -z "$hb_local" ] && [ -z "$hb_repo" ] && [ -z "$hb_url" ]; then
       err "Manifest validation failed in host.binaries: Component '${hb_name}' must specify at least one source parameter ('local_path', 'repo', or 'url')."
     fi
+
+    local hb_sha256
+    hb_sha256=$(jq -r '.sha256 // empty' <<< "$hb_json")
+    _validate_binary_sha256_policy "host.binaries" "$hb_name" "$hb_url" "$hb_sha256"
 
     if [ "$hb_type" = "go" ]; then
       local hb_build_cmd
@@ -788,6 +817,97 @@ if ! lsmod | grep -q "^nbd "; then
   log "Loading nbd kernel module..."
   sudo modprobe nbd max_part=8 2>/dev/null || true
 fi
+
+# ==============================================================================
+# Helper: Verified Tarball Downloader & Extractor
+# Downloads a source tarball to a temporary file, validates SHA-256 if pinned,
+# and extracts only after verification succeeds.
+# ==============================================================================
+download_and_extract_tarball() {
+  local comp_name="$1"
+  local tar_url="$2"
+  local expected_sha256="$3"
+  local dest_dir="$4"
+
+  if [ -n "$expected_sha256" ] && ! [[ "$expected_sha256" =~ ^[a-fA-F0-9]{64}$ ]]; then
+    err "Invalid expected SHA-256 format for ${comp_name}: '${expected_sha256}' (expected 64-character hex string)."
+  fi
+
+  local tar_tmp
+  tar_tmp=$(mktemp "${WORK_DIR}/tarball_XXXXXX.tar.gz")
+
+  log "Downloading source tarball for ${comp_name} from ${tar_url}..."
+  if ! curl -f -sL "$tar_url" -o "$tar_tmp"; then
+    rm -f "$tar_tmp"
+    err "Failed to download source tarball for ${comp_name} from ${tar_url}"
+  fi
+
+  local actual_sha256
+  actual_sha256=$(sha256sum "$tar_tmp" | awk '{print $1}')
+  LAST_TARBALL_SHA256="$actual_sha256"
+
+  if [ -n "$expected_sha256" ]; then
+    if [ "${actual_sha256,,}" != "${expected_sha256,,}" ]; then
+      rm -f "$tar_tmp"
+      err "Source tarball SHA-256 mismatch for ${comp_name}! Expected: ${expected_sha256}, Got: ${actual_sha256}"
+    fi
+    LAST_TARBALL_VERIFIED="verified"
+    log "Source tarball SHA-256 for ${comp_name} verified [OK]."
+  elif [ "${BUILD_MODE:-dev}" = "production" ]; then
+    rm -f "$tar_tmp"
+    err "Source tarball SHA-256 is required for ${comp_name} in production mode."
+  else
+    LAST_TARBALL_VERIFIED="unpinned"
+  fi
+
+  if ! tar -xzf "$tar_tmp" -C "$dest_dir" --strip-components=1; then
+    rm -f "$tar_tmp"
+    err "Failed to extract source tarball for ${comp_name}"
+  fi
+  rm -f "$tar_tmp"
+}
+
+record_binary_provenance() {
+  local out_file="$1"
+  local name="$2"
+  local type="$3"
+  local dest="$4"
+  local source_type="$5"
+  local repo="$6"
+  local ref="$7"
+  local commit_sha="$8"
+  local source_url="$9"
+  local expected_sha256="${10}"
+  local computed_sha256="${11}"
+  local verification_status="${12}"
+
+  mkdir -p "$(dirname "$out_file")"
+  jq -n \
+    --arg name "$name" \
+    --arg type "$type" \
+    --arg dest "$dest" \
+    --arg source_type "$source_type" \
+    --arg repo "$repo" \
+    --arg ref "$ref" \
+    --arg commit "$commit_sha" \
+    --arg source_url "$source_url" \
+    --arg expected_sha256 "$expected_sha256" \
+    --arg computed_sha256 "$computed_sha256" \
+    --arg verification_status "$verification_status" \
+    '{
+      name: $name,
+      type: $type,
+      dest: $dest,
+      source_type: $source_type,
+      repo: $repo,
+      ref: $ref,
+      commit_sha: $commit,
+      source_url: $source_url,
+      expected_sha256: $expected_sha256,
+      computed_sha256: $computed_sha256,
+      verification_status: $verification_status
+    }' > "$out_file"
+}
 
 # ==============================================================================
 # Helper: Patch Resolver
@@ -1588,48 +1708,38 @@ build_vyos() {
     mkdir -p "$b_src_dir"
 
     # Acquire source
+    local b_source_type="unknown"
+    local b_computed_sha="" b_verify_status="not_applicable"
+    LAST_TARBALL_SHA256=""
+    LAST_TARBALL_VERIFIED=""
     if [ -n "$b_local" ] && [ -d "${SCRIPT_DIR}/${b_local}" ]; then
+      b_source_type="local"
       log "Using local repository for ${b_name} from ${SCRIPT_DIR}/${b_local}..."
       cp -r "${SCRIPT_DIR}/${b_local}"/* "$b_src_dir/"
     elif [ -n "$b_repo" ]; then
+      b_source_type="git"
       log "Cloning ${b_name} from ${b_repo} (ref: ${b_ref})..."
       git clone --depth 1 --branch "$b_ref" "$b_repo" "$b_src_dir" 2>/dev/null || \
         (git clone "$b_repo" "$b_src_dir" && cd "$b_src_dir" && git checkout "$b_ref")
     elif [ -n "$b_url" ]; then
-      log "Downloading source tarball for ${b_name} from ${b_url}..."
-      local b_tar="${WORK_DIR}/${b_name}_src.tar.gz"
-      if ! curl -f -sL "$b_url" -o "$b_tar"; then
-        rm -f "$b_tar"
-        err "Failed to download source tarball for ${b_name} from ${b_url}"
-      fi
-      if [ -n "$b_sha256" ]; then
-        local actual_tar_sha
-        actual_tar_sha=$(sha256sum "$b_tar" | awk '{print $1}')
-        if [ "${actual_tar_sha,,}" != "${b_sha256,,}" ]; then
-          rm -f "$b_tar"
-          err "Source tarball SHA-256 mismatch for ${b_name}! Expected: ${b_sha256}, Got: ${actual_tar_sha}"
-        fi
-        log "Source tarball SHA-256 for ${b_name} verified [OK]."
-      fi
-      tar -xzf "$b_tar" -C "$b_src_dir" --strip-components=1
-      rm -f "$b_tar"
+      b_source_type="tarball"
+      download_and_extract_tarball "$b_name" "$b_url" "$b_sha256" "$b_src_dir"
+      b_computed_sha="$LAST_TARBALL_SHA256"
+      b_verify_status="$LAST_TARBALL_VERIFIED"
     fi
 
     # Record provenance for VyOS binary
-    local actual_commit="local"
-    if [ -d "$b_src_dir/.git" ]; then
+    local actual_commit=""
+    if [ "$b_source_type" = "local" ]; then
+      actual_commit="local"
+    elif [ -d "$b_src_dir/.git" ]; then
       actual_commit=$(git -C "$b_src_dir" rev-parse HEAD 2>/dev/null || echo "unknown")
     fi
-    mkdir -p "${PROVENANCE_DIR}"
-    jq -n \
-      --arg name "$b_name" \
-      --arg type "$b_type" \
-      --arg repo "${b_repo:-local}" \
-      --arg ref "${b_ref:-}" \
-      --arg commit "$actual_commit" \
-      --arg dest "$b_dest" \
-      '{name: $name, type: $type, repo: $repo, ref: $ref, commit_sha: $commit, dest: $dest}' \
-      > "${PROVENANCE_DIR}/vyos_bin_${i}.json"
+    record_binary_provenance \
+      "${PROVENANCE_DIR}/vyos_bin_${i}.json" \
+      "$b_name" "$b_type" "$b_dest" "$b_source_type" \
+      "${b_repo:-}" "${b_ref:-}" "$actual_commit" \
+      "${b_url:-}" "${b_sha256:-}" "$b_computed_sha" "$b_verify_status"
 
     # Resolve and apply patches
     resolve_and_apply_patches "$b_json" "$b_src_dir"
@@ -2547,7 +2657,12 @@ build_iso() {
       mkdir -p "$hb_src_dir"
 
       # Determine source
+      local hb_source_type="unknown"
+      local hb_computed_sha="" hb_verify_status="not_applicable"
+      LAST_TARBALL_SHA256=""
+      LAST_TARBALL_VERIFIED=""
       if [ -n "$hb_local" ]; then
+        hb_source_type="local"
         local src_path="${SCRIPT_DIR}/${hb_local}"
         local mod_root=""
         if [ "$hb_type" = "go" ]; then
@@ -2570,46 +2685,31 @@ build_iso() {
           cp -r "$src_path"/* "$hb_src_dir/"
         fi
       elif [ -n "$hb_repo" ]; then
+        hb_source_type="git"
         git clone --depth 1 --branch "$hb_ref" "$hb_repo" "$hb_src_dir" 2>/dev/null || \
           (git clone "$hb_repo" "$hb_src_dir" && cd "$hb_src_dir" && git checkout "$hb_ref")
       elif [ -n "$hb_url" ]; then
-        log "Downloading source tarball for ${hb_name} from ${hb_url}..."
-        local hb_tar="${WORK_DIR}/${hb_name}_src.tar.gz"
-        if ! curl -f -sL "$hb_url" -o "$hb_tar"; then
-          rm -f "$hb_tar"
-          err "Failed to download source tarball for ${hb_name} from ${hb_url}"
-        fi
-        if [ -n "$hb_sha256" ]; then
-          local actual_htar_sha
-          actual_htar_sha=$(sha256sum "$hb_tar" | awk '{print $1}')
-          if [ "${actual_htar_sha,,}" != "${hb_sha256,,}" ]; then
-            rm -f "$hb_tar"
-            err "Source tarball SHA-256 mismatch for ${hb_name}! Expected: ${hb_sha256}, Got: ${actual_htar_sha}"
-          fi
-          log "Source tarball SHA-256 for ${hb_name} verified [OK]."
-        fi
-        tar -xzf "$hb_tar" -C "$hb_src_dir" --strip-components=1
-        rm -f "$hb_tar"
+        hb_source_type="tarball"
+        download_and_extract_tarball "$hb_name" "$hb_url" "$hb_sha256" "$hb_src_dir"
+        hb_computed_sha="$LAST_TARBALL_SHA256"
+        hb_verify_status="$LAST_TARBALL_VERIFIED"
       fi
 
       # Apply patches if defined
       resolve_and_apply_patches "$hb_json" "$hb_src_dir"
 
       # Record provenance for Host binary
-      local hb_actual_commit="local"
-      if [ -d "$hb_src_dir/.git" ]; then
+      local hb_actual_commit=""
+      if [ "$hb_source_type" = "local" ]; then
+        hb_actual_commit="local"
+      elif [ -d "$hb_src_dir/.git" ]; then
         hb_actual_commit=$(git -C "$hb_src_dir" rev-parse HEAD 2>/dev/null || echo "unknown")
       fi
-      mkdir -p "${PROVENANCE_DIR}"
-      jq -n \
-        --arg name "$hb_name" \
-        --arg type "$hb_type" \
-        --arg repo "${hb_repo:-local}" \
-        --arg ref "${hb_ref:-}" \
-        --arg commit "$hb_actual_commit" \
-        --arg dest "$hb_dest" \
-        '{name: $name, type: $type, repo: $repo, ref: $ref, commit_sha: $commit, dest: $dest}' \
-        > "${PROVENANCE_DIR}/host_bin_${i}.json"
+      record_binary_provenance \
+        "${PROVENANCE_DIR}/host_bin_${i}.json" \
+        "$hb_name" "$hb_type" "$hb_dest" "$hb_source_type" \
+        "${hb_repo:-}" "${hb_ref:-}" "$hb_actual_commit" \
+        "${hb_url:-}" "${hb_sha256:-}" "$hb_computed_sha" "$hb_verify_status"
 
       # Ensure destination directory inside payload
       local target_out="${payload_dir}/${hb_dest#/}"
