@@ -18,6 +18,55 @@ import (
 	"github.com/nats-io/nkeys"
 )
 
+// These are the exact allowlists from the base branch before state publication
+// and state request/reply permissions were added. Keep them explicit: deriving
+// a migration fixture from the current allowlists could hide an accidental
+// removal or addition in the legacy contract.
+var (
+	baseUcentralPubAllow = []string{
+		"cmd.configure.>",
+		"cmd.action.>",
+		"status.get.>",
+		"capabilities.get.>",
+		"$KV.cfg_desired.>",
+		"$JS.API.STREAM.INFO.KV_cfg_desired",
+		"$JS.API.DIRECT.GET.KV_cfg_desired.>",
+		"$JS.ACK.KV_cfg_desired.>",
+		"_INBOX.>",
+	}
+	baseUcentralSubAllow = []string{
+		"status.>",
+		"telemetry.>",
+		"logs.>",
+		"health.>",
+		"result.>",
+		"_INBOX.>",
+	}
+	baseVyosPubAllow = []string{
+		"status.>",
+		"telemetry.>",
+		"logs.>",
+		"health.>",
+		"result.>",
+		"$JS.API.STREAM.INFO.KV_cfg_desired",
+		"$JS.API.DIRECT.GET.KV_cfg_desired.>",
+		"$JS.API.CONSUMER.CREATE.KV_cfg_desired.>",
+		"$JS.API.CONSUMER.INFO.KV_cfg_desired.>",
+		"$JS.API.CONSUMER.MSG.NEXT.KV_cfg_desired.>",
+		"$JS.API.CONSUMER.DELETE.KV_cfg_desired.>",
+		"$JS.ACK.KV_cfg_desired.>",
+		"_INBOX.>",
+	}
+	baseVyosSubAllow = []string{
+		"cmd.configure.>",
+		"cmd.action.>",
+		"status.get.>",
+		"capabilities.get.>",
+		"$KV.cfg_desired.>",
+		"_INBOX.>",
+	}
+)
+
 // matchNATSSubject implements NATS publish/subscribe subject matching semantics
 // for literal tokens, single-token wildcards ('*'), and multi-token tail wildcards ('>').
 func matchNATSSubject(pattern, subject string) bool {
@@ -198,17 +247,19 @@ func freeTCPPort(t *testing.T) int {
 	return ln.Addr().(*net.TCPAddr).Port
 }
 
-func startNATSContainer(t *testing.T, containerName string, port int, natsConfPath, jwtDir, resolverPath string) {
+func startNATSContainer(t *testing.T, containerName string, port int, natsConfPath, jwtDir, resolverPath, jetstreamDir string) {
 	t.Helper()
 	// Ensure container is stopped/removed on cleanup
 	_ = exec.Command("docker", "rm", "-f", containerName).Run()
 	args := []string{
 		"run", "-d",
 		"--name", containerName,
+		"--user", fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()),
 		"-p", fmt.Sprintf("127.0.0.1:%d:4222", port),
 		"-v", fmt.Sprintf("%s:/etc/nats/nats.conf:ro", natsConfPath),
 		"-v", fmt.Sprintf("%s:/etc/nats/resolver.conf:ro", resolverPath),
 		"-v", fmt.Sprintf("%s:/etc/nats/jwt/operator.jwt:ro", filepath.Join(jwtDir, "operator.jwt")),
+		"-v", fmt.Sprintf("%s:/data/jetstream", jetstreamDir),
 		"nats:2.10-alpine",
 		"nats-server", "-c", "/etc/nats/nats.conf",
 	}
@@ -270,7 +321,9 @@ func TestRealNATSServerReconciliationAndAuthorization(t *testing.T) {
 		t.Fatalf("read orchestrator.creds: %v", err)
 	}
 
-	// 2. Replace user credentials with legacy broad permissions (state.> and state.get.>)
+	// 2. Replace user credentials with the exact base-branch permissions. The
+	// base branch had no state-related permissions; the separate wildcard test
+	// above covers rejection of stale state.> / state.get.> credentials.
 	olgKp, err := nkeys.FromSeed(bytes.TrimSpace(origOlgSeed))
 	if err != nil {
 		t.Fatalf("FromSeed olg_account.nk: %v", err)
@@ -281,15 +334,15 @@ func TestRealNATSServerReconciliationAndAuthorization(t *testing.T) {
 	}
 
 	legacyUcentralCreds, err := createUserCreds("ucentral_client", olgKp, func(u *jwt.UserClaims) {
-		u.Permissions.Pub.Allow = []string{"cmd.configure.>", "cmd.action.>", "status.get.>", "state.get.>", "_INBOX.>"}
-		u.Permissions.Sub.Allow = []string{"status.>", "state.>", "_INBOX.>"}
+		u.Permissions.Pub.Allow = slices.Clone(baseUcentralPubAllow)
+		u.Permissions.Sub.Allow = slices.Clone(baseUcentralSubAllow)
 	})
 	if err != nil {
 		t.Fatalf("create legacy ucentral creds: %v", err)
 	}
 	legacyVyosCreds, err := createUserCreds("vyos_agent", olgKp, func(u *jwt.UserClaims) {
-		u.Permissions.Pub.Allow = []string{"status.>", "state.>", "_INBOX.>"}
-		u.Permissions.Sub.Allow = []string{"cmd.configure.>", "cmd.action.>", "status.get.>", "state.get.>", "_INBOX.>"}
+		u.Permissions.Pub.Allow = slices.Clone(baseVyosPubAllow)
+		u.Permissions.Sub.Allow = slices.Clone(baseVyosSubAllow)
 	})
 	if err != nil {
 		t.Fatalf("create legacy vyos creds: %v", err)
@@ -302,6 +355,16 @@ func TestRealNATSServerReconciliationAndAuthorization(t *testing.T) {
 	}
 	if err := os.WriteFile(vyosCredsPath, legacyVyosCreds, 0600); err != nil {
 		t.Fatalf("write legacy vyos_agent.creds: %v", err)
+	}
+	legacyUcentralClaims := decodeCredsClaims(t, ucentralCredsPath)
+	legacyVyosClaims := decodeCredsClaims(t, vyosCredsPath)
+	if !equalStringSlices(legacyUcentralClaims.Permissions.Pub.Allow, baseUcentralPubAllow) ||
+		!equalStringSlices(legacyUcentralClaims.Permissions.Sub.Allow, baseUcentralSubAllow) {
+		t.Fatal("legacy uCentral fixture does not exactly match base-branch permissions")
+	}
+	if !equalStringSlices(legacyVyosClaims.Permissions.Pub.Allow, baseVyosPubAllow) ||
+		!equalStringSlices(legacyVyosClaims.Permissions.Sub.Allow, baseVyosSubAllow) {
+		t.Fatal("legacy VyOS fixture does not exactly match base-branch permissions")
 	}
 
 	// 3. Verify outdated credentials are detected
@@ -334,6 +397,20 @@ func TestRealNATSServerReconciliationAndAuthorization(t *testing.T) {
 	if !isValidUserCreds(vyosCredsPath, olgPub, vyosPubAllow, vyosSubAllow) {
 		t.Fatal("reconciled vyos_agent.creds failed validation")
 	}
+	assertPreserved := func(role, direction string, baseline, reconciled []string) {
+		t.Helper()
+		for _, permission := range baseline {
+			if !slices.Contains(reconciled, permission) {
+				t.Errorf("%s reconciliation dropped base-branch %s permission %q", role, direction, permission)
+			}
+		}
+	}
+	reconciledUcentralClaims := decodeCredsClaims(t, ucentralCredsPath)
+	reconciledVyosClaims := decodeCredsClaims(t, vyosCredsPath)
+	assertPreserved("uCentral", "publish", baseUcentralPubAllow, reconciledUcentralClaims.Permissions.Pub.Allow)
+	assertPreserved("uCentral", "subscribe", baseUcentralSubAllow, reconciledUcentralClaims.Permissions.Sub.Allow)
+	assertPreserved("VyOS", "publish", baseVyosPubAllow, reconciledVyosClaims.Permissions.Pub.Allow)
+	assertPreserved("VyOS", "subscribe", baseVyosSubAllow, reconciledVyosClaims.Permissions.Sub.Allow)
 
 	// 5. Repeat reconciliation and verify valid credentials are NOT rotated
 	refreshedUC, _ := os.ReadFile(ucentralCredsPath)
@@ -357,7 +434,17 @@ func TestRealNATSServerReconciliationAndAuthorization(t *testing.T) {
 	_ = os.Chmod(resolverPath, 0644)
 	_ = os.Chmod(filepath.Join(jwtDir, "operator.jwt"), 0644)
 
+	jetstreamDir := filepath.Join(tmpDir, "jetstream")
+	if err := os.MkdirAll(jetstreamDir, 0777); err != nil {
+		t.Fatalf("create JetStream storage directory: %v", err)
+	}
+	if err := os.Chmod(jetstreamDir, 0777); err != nil {
+		t.Fatalf("chmod JetStream storage directory: %v", err)
+	}
 	natsConf := `port: 4222
+jetstream {
+  store_dir: "/data/jetstream"
+}
 include ./resolver.conf
 `
 	if err := os.WriteFile(natsConfPath, []byte(natsConf), 0644); err != nil {
@@ -367,7 +454,7 @@ include ./resolver.conf
 	// 6. Start real nats-server container and connect both refreshed identities
 	port := freeTCPPort(t)
 	containerName := fmt.Sprintf("pki-init-test-nats-%d", time.Now().UnixNano())
-	startNATSContainer(t, containerName, port, natsConfPath, jwtDir, resolverPath)
+	startNATSContainer(t, containerName, port, natsConfPath, jwtDir, resolverPath, jetstreamDir)
 
 	var errMu sync.Mutex
 	var ucErrors, vyosErrors []string
@@ -416,8 +503,14 @@ include ./resolver.conf
 		t.Fatalf("vyos_agent connect failed: %v", err)
 	}
 	defer vyosConn.Close()
+	orchConn, err := nats.Connect(natsURL, nats.UserCredentials(filepath.Join(jwtDir, "orchestrator.creds")))
+	if err != nil {
+		t.Fatalf("orchestrator connect failed: %v", err)
+	}
+	defer orchConn.Close()
 
-	// 7. Verify existing configure/status access is preserved
+	// 7. Verify existing command, status, telemetry, and JetStream-backed
+	// configuration access is preserved.
 	cfgCh := make(chan string, 1)
 	if _, err := vyosConn.Subscribe("cmd.configure.vyos", func(m *nats.Msg) {
 		cfgCh <- string(m.Data)
@@ -436,6 +529,73 @@ include ./resolver.conf
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for cmd.configure.vyos")
+	}
+
+	statusCh := make(chan string, 1)
+	telemetryCh := make(chan string, 1)
+	if _, err := ucConn.Subscribe("status.vyos", func(m *nats.Msg) { statusCh <- string(m.Data) }); err != nil {
+		t.Fatalf("uc subscribe status.vyos failed: %v", err)
+	}
+	if _, err := ucConn.Subscribe("telemetry.vyos", func(m *nats.Msg) { telemetryCh <- string(m.Data) }); err != nil {
+		t.Fatalf("uc subscribe telemetry.vyos failed: %v", err)
+	}
+	_ = ucConn.Flush()
+	if err := vyosConn.Publish("status.vyos", []byte("status-ok")); err != nil {
+		t.Fatalf("vyos publish status.vyos failed: %v", err)
+	}
+	if err := vyosConn.Publish("telemetry.vyos", []byte("telemetry-ok")); err != nil {
+		t.Fatalf("vyos publish telemetry.vyos failed: %v", err)
+	}
+	_ = vyosConn.Flush()
+	select {
+	case got := <-statusCh:
+		if got != "status-ok" {
+			t.Fatalf("unexpected status payload: %q", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for status.vyos")
+	}
+	select {
+	case got := <-telemetryCh:
+		if got != "telemetry-ok" {
+			t.Fatalf("unexpected telemetry payload: %q", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for telemetry.vyos")
+	}
+
+	orchJS, err := orchConn.JetStream()
+	if err != nil {
+		t.Fatalf("create orchestrator JetStream context: %v", err)
+	}
+	if _, err := orchJS.CreateKeyValue(&nats.KeyValueConfig{Bucket: "cfg_desired", Storage: nats.FileStorage}); err != nil {
+		t.Fatalf("orchestrator create cfg_desired KV bucket: %v", err)
+	}
+	ucJS, err := ucConn.JetStream()
+	if err != nil {
+		t.Fatalf("create uCentral JetStream context: %v", err)
+	}
+	ucKV, err := ucJS.KeyValue("cfg_desired")
+	if err != nil {
+		t.Fatalf("uCentral open cfg_desired KV bucket: %v", err)
+	}
+	if _, err := ucKV.Put("desired.vyos", []byte("desired-config")); err != nil {
+		t.Fatalf("uCentral write desired configuration: %v", err)
+	}
+	vyosJS, err := vyosConn.JetStream()
+	if err != nil {
+		t.Fatalf("create VyOS JetStream context: %v", err)
+	}
+	vyosKV, err := vyosJS.KeyValue("cfg_desired")
+	if err != nil {
+		t.Fatalf("VyOS open cfg_desired KV bucket: %v", err)
+	}
+	entry, err := vyosKV.Get("desired.vyos")
+	if err != nil {
+		t.Fatalf("VyOS read desired configuration: %v", err)
+	}
+	if string(entry.Value()) != "desired-config" {
+		t.Fatalf("VyOS desired configuration = %q, want %q", entry.Value(), "desired-config")
 	}
 
 	// 8. Verify periodic state publication (vyos -> ucentral on state.vyos)
@@ -507,13 +667,20 @@ include ./resolver.conf
 	}
 
 	// 11. Simulate nats-server recreation (as in startup_node.sh) and verify reconnect with refreshed creds
-	startNATSContainer(t, containerName, port, natsConfPath, jwtDir, resolverPath)
+	startNATSContainer(t, containerName, port, natsConfPath, jwtDir, resolverPath, jetstreamDir)
 	for i := 0; i < 2; i++ {
 		select {
 		case <-reconnectedCh:
 		case <-time.After(5 * time.Second):
 			t.Fatalf("timed out waiting for client %d to reconnect after nats-server recreation", i+1)
 		}
+	}
+	entry, err = vyosKV.Get("desired.vyos")
+	if err != nil {
+		t.Fatalf("VyOS read persisted desired configuration after NATS recreation: %v", err)
+	}
+	if string(entry.Value()) != "desired-config" {
+		t.Fatalf("persisted desired configuration = %q, want %q", entry.Value(), "desired-config")
 	}
 
 	if err := vyosConn.Publish("state.vyos", []byte(`{"state":"post-recreate"}`)); err != nil {
