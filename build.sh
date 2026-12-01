@@ -1697,7 +1697,7 @@ build_vyos() {
     local b_repo
     b_repo=$(jq -r '.repo // empty' <<< "$b_json")
     local b_ref
-    b_ref=$(jq -r '.ref // "main"' <<< "$b_json")
+    b_ref=$(jq -r '.ref // empty' <<< "$b_json")
     local b_url
     b_url=$(jq -r '.url // empty' <<< "$b_json")
     local b_sha256
@@ -1709,37 +1709,40 @@ build_vyos() {
 
     # Acquire source
     local b_source_type="unknown"
-    local b_computed_sha="" b_verify_status="not_applicable"
+    local b_prov_repo="" b_prov_ref="" b_prov_commit=""
+    local b_prov_url="" b_prov_expected_sha="" b_prov_computed_sha=""
+    local b_verify_status="not_applicable"
     LAST_TARBALL_SHA256=""
     LAST_TARBALL_VERIFIED=""
     if [ -n "$b_local" ] && [ -d "${SCRIPT_DIR}/${b_local}" ]; then
       b_source_type="local"
+      b_prov_commit="local"
       log "Using local repository for ${b_name} from ${SCRIPT_DIR}/${b_local}..."
       cp -r "${SCRIPT_DIR}/${b_local}"/* "$b_src_dir/"
     elif [ -n "$b_repo" ]; then
       b_source_type="git"
+      [ -z "$b_ref" ] && b_ref="main"
+      b_prov_repo="$b_repo"
+      b_prov_ref="$b_ref"
       log "Cloning ${b_name} from ${b_repo} (ref: ${b_ref})..."
       git clone --depth 1 --branch "$b_ref" "$b_repo" "$b_src_dir" 2>/dev/null || \
         (git clone "$b_repo" "$b_src_dir" && cd "$b_src_dir" && git checkout "$b_ref")
+      b_prov_commit=$(git -C "$b_src_dir" rev-parse HEAD 2>/dev/null || echo "unknown")
     elif [ -n "$b_url" ]; then
       b_source_type="tarball"
+      b_prov_url="$b_url"
+      b_prov_expected_sha="$b_sha256"
       download_and_extract_tarball "$b_name" "$b_url" "$b_sha256" "$b_src_dir"
-      b_computed_sha="$LAST_TARBALL_SHA256"
+      b_prov_computed_sha="$LAST_TARBALL_SHA256"
       b_verify_status="$LAST_TARBALL_VERIFIED"
     fi
 
     # Record provenance for VyOS binary
-    local actual_commit=""
-    if [ "$b_source_type" = "local" ]; then
-      actual_commit="local"
-    elif [ -d "$b_src_dir/.git" ]; then
-      actual_commit=$(git -C "$b_src_dir" rev-parse HEAD 2>/dev/null || echo "unknown")
-    fi
     record_binary_provenance \
       "${PROVENANCE_DIR}/vyos_bin_${i}.json" \
       "$b_name" "$b_type" "$b_dest" "$b_source_type" \
-      "${b_repo:-}" "${b_ref:-}" "$actual_commit" \
-      "${b_url:-}" "${b_sha256:-}" "$b_computed_sha" "$b_verify_status"
+      "$b_prov_repo" "$b_prov_ref" "$b_prov_commit" \
+      "$b_prov_url" "$b_prov_expected_sha" "$b_prov_computed_sha" "$b_verify_status"
 
     # Resolve and apply patches
     resolve_and_apply_patches "$b_json" "$b_src_dir"
@@ -2275,6 +2278,24 @@ EOF_KEA_HOOK
   local timestamp
   timestamp=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
 
+  # Persist VyOS binary provenance alongside golden QCOW2 and bind to its checksum
+  local prov_sidecar="${golden_disk}.provenance.json"
+  local prov_bins_json="[]"
+  if compgen -G "${PROVENANCE_DIR}/vyos_bin_*.json" >/dev/null 2>&1; then
+    prov_bins_json=$(jq -s '.' "${PROVENANCE_DIR}"/vyos_bin_*.json)
+  fi
+  jq -n \
+    --arg qcow2_sha256 "$act_golden_sha" \
+    --arg build_mode "$BUILD_MODE" \
+    --argjson vyos_binaries "$prov_bins_json" \
+    '{
+      qcow2_sha256: $qcow2_sha256,
+      build_mode: $build_mode,
+      vyos_binaries: $vyos_binaries
+    }' > "$prov_sidecar"
+  local prov_sidecar_sha
+  prov_sidecar_sha=$(sha256sum "$prov_sidecar" | awk '{print $1}')
+
   local attestation_file="${golden_disk}.attestation.json"
   jq -n \
     --arg artifact "$(basename "$golden_disk")" \
@@ -2284,6 +2305,7 @@ EOF_KEA_HOOK
     --arg built_at "$timestamp" \
     --arg source_iso "$(basename "${cached_iso:-unknown.iso}")" \
     --arg source_iso_sha256 "${act_iso_sha:-unknown}" \
+    --arg vyos_binaries_provenance_sha256 "$prov_sidecar_sha" \
     --argjson credentials_verified true \
     '{
       artifact: $artifact,
@@ -2293,11 +2315,75 @@ EOF_KEA_HOOK
       built_at: $built_at,
       source_iso: $source_iso,
       source_iso_sha256: $source_iso_sha256,
+      vyos_binaries_provenance_sha256: $vyos_binaries_provenance_sha256,
       credentials_verified: $credentials_verified
     }' > "$attestation_file"
   log "Generated cryptographic image attestation at: ${attestation_file}"
   log "VyOS Golden Master Disk built successfully at: ${golden_disk}"
   generate_provenance_manifest "${OUTPUT_DIR}/image_details.json"
+}
+
+# ==============================================================================
+# Helper: Verify & Import Persisted VyOS Binary Provenance (Split-Build Support)
+# ==============================================================================
+verify_and_import_vyos_provenance() {
+  local disk="$1"
+  local expected_mode="$2"
+  local actual_qcow2_sha="$3"
+  local att_prov_sha="$4"
+  local prov_sidecar="${disk}.provenance.json"
+
+  if [ ! -f "$prov_sidecar" ]; then
+    if [ "$expected_mode" = "production" ]; then
+      err "Production security violation: Golden master binary provenance missing at ${prov_sidecar}. Rebuild VyOS disk with --production."
+    fi
+    warn "Golden master binary provenance missing at ${prov_sidecar}; vyos_binaries in image_details.json will be empty in ${expected_mode} mode."
+    return 0
+  fi
+
+  local actual_prov_sha
+  actual_prov_sha=$(sha256sum "$prov_sidecar" | awk '{print $1}')
+  if [ "$expected_mode" = "production" ] && [ -z "$att_prov_sha" ]; then
+    err "Production security violation: Attestation does not bind vyos_binaries_provenance_sha256 for ${prov_sidecar}."
+  fi
+  if [ -n "$att_prov_sha" ] && [ "$actual_prov_sha" != "$att_prov_sha" ]; then
+    err "Production security violation: Binary provenance checksum mismatch for ${prov_sidecar}! Expected ${att_prov_sha}, got ${actual_prov_sha}."
+  fi
+
+  local prov_qcow2_sha
+  prov_qcow2_sha=$(jq -r '.qcow2_sha256 // empty' "$prov_sidecar" 2>/dev/null || true)
+  if [ -z "$prov_qcow2_sha" ] || [ "$prov_qcow2_sha" != "$actual_qcow2_sha" ]; then
+    err "Production security violation: Binary provenance qcow2_sha256 (${prov_qcow2_sha}) does not match disk (${actual_qcow2_sha})."
+  fi
+
+  if [ "$expected_mode" = "production" ]; then
+    local invalid_tarball
+    invalid_tarball=$(jq -r '
+      (.vyos_binaries // [])[]
+      | select(.source_type == "tarball")
+      | select(
+          (.verification_status != "verified")
+          or ((.expected_sha256 // "") | test("^[a-fA-F0-9]{64}$") | not)
+          or ((.computed_sha256 // "" | ascii_downcase) != (.expected_sha256 // "" | ascii_downcase))
+        )
+      | .name // "unknown"
+    ' "$prov_sidecar" 2>/dev/null | head -n 1 || true)
+    if [ -n "$invalid_tarball" ]; then
+      err "Production security violation: Reused golden disk binary '${invalid_tarball}' lacks verified SHA-256 source provenance in ${prov_sidecar}."
+    fi
+  fi
+
+  # Import records into PROVENANCE_DIR when running --iso-only
+  if ! compgen -G "${PROVENANCE_DIR}/vyos_bin_*.json" >/dev/null 2>&1; then
+    mkdir -p "$PROVENANCE_DIR"
+    local count
+    count=$(jq -r '(.vyos_binaries // []) | length' "$prov_sidecar")
+    local idx
+    for ((idx=0; idx<count; idx++)); do
+      jq -c ".vyos_binaries[$idx]" "$prov_sidecar" > "${PROVENANCE_DIR}/vyos_bin_${idx}.json"
+    done
+    log "Imported ${count} persisted VyOS binary provenance record(s) from ${prov_sidecar} [OK]."
+  fi
 }
 
 # ==============================================================================
@@ -2335,12 +2421,13 @@ verify_golden_image_attestation_and_credentials() {
   fi
 
   # 3. Attestation content and integrity validation
-  local att_artifact att_mode att_sha att_pass_sha att_verified
+  local att_artifact att_mode att_sha att_pass_sha att_verified att_prov_sha
   att_artifact=$(jq -r '.artifact // empty' "$attestation_file" 2>/dev/null || true)
   att_mode=$(jq -r '.build_mode // empty' "$attestation_file" 2>/dev/null || true)
   att_sha=$(jq -r '.qcow2_sha256 // empty' "$attestation_file" 2>/dev/null || true)
   att_pass_sha=$(jq -r '.admin_password_hash_sha256 // empty' "$attestation_file" 2>/dev/null || true)
   att_verified=$(jq -r '.credentials_verified // false' "$attestation_file" 2>/dev/null || true)
+  att_prov_sha=$(jq -r '.vyos_binaries_provenance_sha256 // empty' "$attestation_file" 2>/dev/null || true)
 
   if [ -z "$att_mode" ] || [ -z "$att_sha" ]; then
     err "Production security violation: Corrupted or unreadable image attestation in ${attestation_file}."
@@ -2353,6 +2440,9 @@ verify_golden_image_attestation_and_credentials() {
   if [ "$att_verified" != "true" ]; then
     err "Production security violation: Image attestation indicates credentials were NOT verified at build time."
   fi
+
+  # Verify and import persisted VyOS binary provenance (for --iso-only split builds)
+  verify_and_import_vyos_provenance "$disk" "$expected_mode" "$actual_sha" "$att_prov_sha"
 
   # 4. Mode gate: Reject development image when building in production mode
   if [ "$expected_mode" = "production" ]; then
@@ -2646,7 +2736,7 @@ build_iso() {
       local hb_repo
       hb_repo=$(jq -r '.repo // empty' <<< "$hb_json")
       local hb_ref
-      hb_ref=$(jq -r '.ref // "main"' <<< "$hb_json")
+      hb_ref=$(jq -r '.ref // empty' <<< "$hb_json")
       local hb_url
       hb_url=$(jq -r '.url // empty' <<< "$hb_json")
       local hb_sha256
@@ -2658,11 +2748,14 @@ build_iso() {
 
       # Determine source
       local hb_source_type="unknown"
-      local hb_computed_sha="" hb_verify_status="not_applicable"
+      local hb_prov_repo="" hb_prov_ref="" hb_prov_commit=""
+      local hb_prov_url="" hb_prov_expected_sha="" hb_prov_computed_sha=""
+      local hb_verify_status="not_applicable"
       LAST_TARBALL_SHA256=""
       LAST_TARBALL_VERIFIED=""
       if [ -n "$hb_local" ]; then
         hb_source_type="local"
+        hb_prov_commit="local"
         local src_path="${SCRIPT_DIR}/${hb_local}"
         local mod_root=""
         if [ "$hb_type" = "go" ]; then
@@ -2686,12 +2779,18 @@ build_iso() {
         fi
       elif [ -n "$hb_repo" ]; then
         hb_source_type="git"
+        [ -z "$hb_ref" ] && hb_ref="main"
+        hb_prov_repo="$hb_repo"
+        hb_prov_ref="$hb_ref"
         git clone --depth 1 --branch "$hb_ref" "$hb_repo" "$hb_src_dir" 2>/dev/null || \
           (git clone "$hb_repo" "$hb_src_dir" && cd "$hb_src_dir" && git checkout "$hb_ref")
+        hb_prov_commit=$(git -C "$hb_src_dir" rev-parse HEAD 2>/dev/null || echo "unknown")
       elif [ -n "$hb_url" ]; then
         hb_source_type="tarball"
+        hb_prov_url="$hb_url"
+        hb_prov_expected_sha="$hb_sha256"
         download_and_extract_tarball "$hb_name" "$hb_url" "$hb_sha256" "$hb_src_dir"
-        hb_computed_sha="$LAST_TARBALL_SHA256"
+        hb_prov_computed_sha="$LAST_TARBALL_SHA256"
         hb_verify_status="$LAST_TARBALL_VERIFIED"
       fi
 
@@ -2699,17 +2798,11 @@ build_iso() {
       resolve_and_apply_patches "$hb_json" "$hb_src_dir"
 
       # Record provenance for Host binary
-      local hb_actual_commit=""
-      if [ "$hb_source_type" = "local" ]; then
-        hb_actual_commit="local"
-      elif [ -d "$hb_src_dir/.git" ]; then
-        hb_actual_commit=$(git -C "$hb_src_dir" rev-parse HEAD 2>/dev/null || echo "unknown")
-      fi
       record_binary_provenance \
         "${PROVENANCE_DIR}/host_bin_${i}.json" \
         "$hb_name" "$hb_type" "$hb_dest" "$hb_source_type" \
-        "${hb_repo:-}" "${hb_ref:-}" "$hb_actual_commit" \
-        "${hb_url:-}" "${hb_sha256:-}" "$hb_computed_sha" "$hb_verify_status"
+        "$hb_prov_repo" "$hb_prov_ref" "$hb_prov_commit" \
+        "$hb_prov_url" "$hb_prov_expected_sha" "$hb_prov_computed_sha" "$hb_verify_status"
 
       # Ensure destination directory inside payload
       local target_out="${payload_dir}/${hb_dest#/}"
@@ -2739,23 +2832,14 @@ build_iso() {
     log "Compiling default native Go bootstrap binaries..."
     (cd "$SCRIPT_DIR/tools" && CGO_ENABLED=0 go build -o "$payload_dir/tools/pki_init" ./cmd/pki_init)
     (cd "$SCRIPT_DIR/tools" && CGO_ENABLED=0 go build -o "$payload_dir/tools/kv_config_init" ./cmd/kv_config_init)
-    mkdir -p "${PROVENANCE_DIR}"
-    jq -n \
-      --arg name "pki_init" \
-      --arg type "go" \
-      --arg repo "local" \
-      --arg commit "local" \
-      --arg dest "tools/pki_init" \
-      '{name: $name, type: $type, repo: $repo, ref: "local", commit_sha: $commit, dest: $dest}' \
-      > "${PROVENANCE_DIR}/host_bin_0.json"
-    jq -n \
-      --arg name "kv_config_init" \
-      --arg type "go" \
-      --arg repo "local" \
-      --arg commit "local" \
-      --arg dest "tools/kv_config_init" \
-      '{name: $name, type: $type, repo: $repo, ref: "local", commit_sha: $commit, dest: $dest}' \
-      > "${PROVENANCE_DIR}/host_bin_1.json"
+    record_binary_provenance \
+      "${PROVENANCE_DIR}/host_bin_0.json" \
+      "pki_init" "go" "tools/pki_init" "local" \
+      "" "" "local" "" "" "" "not_applicable"
+    record_binary_provenance \
+      "${PROVENANCE_DIR}/host_bin_1.json" \
+      "kv_config_init" "go" "tools/kv_config_init" "local" \
+      "" "" "local" "" "" "" "not_applicable"
   fi
 
   # Bundle VyOS golden disk

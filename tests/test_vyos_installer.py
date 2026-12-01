@@ -2337,6 +2337,174 @@ class TestPatchResolutionAndApplication(unittest.TestCase):
         })
         self.assertEqual(res.returncode, 0, res.stderr)
 
+    def test_binary_provenance_schema_and_source_specific_metadata(self):
+        """Verify all binary paths use one schema and emit metadata only for the selected source type."""
+        import json, pathlib, subprocess, tempfile
+
+        repo_root = pathlib.Path(__file__).resolve().parent.parent
+        build_sh_text = (repo_root / "build.sh").read_text()
+        start_idx = build_sh_text.index("record_binary_provenance() {")
+        end_idx = build_sh_text.index("\n}\n", start_idx) + 3
+        fn_def = build_sh_text[start_idx:end_idx]
+
+        expected_keys = {
+            "name", "type", "dest", "source_type", "repo", "ref",
+            "commit_sha", "source_url", "expected_sha256",
+            "computed_sha256", "verification_status",
+        }
+
+        with tempfile.TemporaryDirectory() as td:
+            tpath = pathlib.Path(td)
+            script = (
+                "set -e\n"
+                f"{fn_def}\n"
+                f"record_binary_provenance '{tpath}/local.json' 'pki_init' 'go' 'tools/pki_init' "
+                "'local' '' '' 'local' '' '' '' 'not_applicable'\n"
+                f"record_binary_provenance '{tpath}/git.json' 'agent' 'go' '/usr/local/bin/agent' "
+                "'git' 'https://example.invalid/agent.git' 'main' '0123456789abcdef' '' '' '' 'not_applicable'\n"
+                f"record_binary_provenance '{tpath}/tarball.json' 'rtty' 'cmake' '/usr/sbin/rtty' "
+                "'tarball' '' '' '' 'https://example.invalid/rtty.tar.gz' "
+                f"'{'a' * 64}' '{'a' * 64}' 'verified'\n"
+            )
+            res = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+
+            local = json.loads((tpath / "local.json").read_text())
+            git = json.loads((tpath / "git.json").read_text())
+            tarball = json.loads((tpath / "tarball.json").read_text())
+            for record in (local, git, tarball):
+                self.assertEqual(set(record), expected_keys)
+
+            self.assertEqual(local["source_type"], "local")
+            self.assertEqual(local["commit_sha"], "local")
+            for field in ("repo", "ref", "source_url", "expected_sha256", "computed_sha256"):
+                self.assertEqual(local[field], "", f"local provenance leaked non-local field {field}")
+
+            self.assertEqual(git["source_type"], "git")
+            self.assertEqual(git["repo"], "https://example.invalid/agent.git")
+            self.assertEqual(git["ref"], "main")
+            self.assertEqual(git["commit_sha"], "0123456789abcdef")
+            for field in ("source_url", "expected_sha256", "computed_sha256"):
+                self.assertEqual(git[field], "", f"Git provenance leaked tarball field {field}")
+
+            self.assertEqual(tarball["source_type"], "tarball")
+            self.assertEqual(tarball["source_url"], "https://example.invalid/rtty.tar.gz")
+            self.assertEqual(tarball["verification_status"], "verified")
+            for field in ("repo", "ref", "commit_sha"):
+                self.assertEqual(tarball[field], "", f"tarball provenance leaked Git field {field}")
+
+        vyos_loop = build_sh_text[
+            build_sh_text.index("# Process VyOS Binaries declared in manifest"):
+            build_sh_text.index("# Resolve and apply patches", build_sh_text.index("# Process VyOS Binaries declared in manifest"))
+        ]
+        host_loop = build_sh_text[
+            build_sh_text.index("# Process Host Binaries from manifest"):
+            build_sh_text.index("# Ensure destination directory inside payload", build_sh_text.index("# Process Host Binaries from manifest"))
+        ]
+        fallback = build_sh_text[
+            build_sh_text.index("# Fallback default: Compile native host bootstrap tools"):
+            build_sh_text.index("# Bundle VyOS golden disk", build_sh_text.index("# Fallback default: Compile native host bootstrap tools"))
+        ]
+
+        # Git's implicit main ref is assigned only after Git is selected.
+        self.assertIn("b_ref=$(jq -r '.ref // empty'", vyos_loop)
+        self.assertIn('[ -z "$b_ref" ] && b_ref="main"', vyos_loop)
+        self.assertIn("hb_ref=$(jq -r '.ref // empty'", host_loop)
+        self.assertIn('[ -z "$hb_ref" ] && hb_ref="main"', host_loop)
+
+        # Provenance calls consume source-scoped variables, never raw manifest
+        # values that are irrelevant to the selected source.
+        self.assertIn('"$b_prov_repo" "$b_prov_ref" "$b_prov_commit"', vyos_loop)
+        self.assertIn('"$b_prov_url" "$b_prov_expected_sha" "$b_prov_computed_sha"', vyos_loop)
+        self.assertIn('"$hb_prov_repo" "$hb_prov_ref" "$hb_prov_commit"', host_loop)
+        self.assertIn('"$hb_prov_url" "$hb_prov_expected_sha" "$hb_prov_computed_sha"', host_loop)
+
+        # Default bootstrap binaries use the same helper/schema as manifest entries.
+        self.assertEqual(fallback.count("record_binary_provenance"), 2)
+        self.assertNotIn("jq -n", fallback)
+        self.assertIn('"pki_init" "go" "tools/pki_init" "local"', fallback)
+        self.assertIn('"kv_config_init" "go" "tools/kv_config_init" "local"', fallback)
+
+    def test_split_build_vyos_binary_provenance_persistence_and_import(self):
+        """Verify vyos_binaries provenance persists alongside vyos-golden.qcow2 and is validated/imported on --iso-only."""
+        import hashlib, json, pathlib, subprocess, tempfile
+
+        repo_root = pathlib.Path(__file__).resolve().parent.parent
+        build_sh_text = (repo_root / "build.sh").read_text()
+        start_idx = build_sh_text.index("verify_and_import_vyos_provenance() {")
+        end_idx = build_sh_text.index("\n}\n", start_idx) + 3
+        fn_def = build_sh_text[start_idx:end_idx]
+
+        with tempfile.TemporaryDirectory() as td:
+            tpath = pathlib.Path(td)
+            disk = tpath / "vyos-golden.qcow2"
+            disk.write_bytes(b"fake-qcow2-image-bytes")
+            disk_sha = hashlib.sha256(disk.read_bytes()).hexdigest()
+            prov_sidecar = tpath / "vyos-golden.qcow2.provenance.json"
+            prov_dir = tpath / "provenance"
+
+            def make_sidecar(qcow2_sha=disk_sha, verification_status="verified", expected_sha="f" * 64, computed_sha="f" * 64):
+                payload = {
+                    "qcow2_sha256": qcow2_sha,
+                    "build_mode": "production",
+                    "vyos_binaries": [
+                        {
+                            "name": "rtty",
+                            "type": "cmake",
+                            "dest": "/usr/sbin/rtty",
+                            "source_type": "tarball",
+                            "source_url": "https://sources.openwrt.org/rtty-7.1.4.tar.gz",
+                            "expected_sha256": expected_sha,
+                            "computed_sha256": computed_sha,
+                            "verification_status": verification_status,
+                        }
+                    ],
+                }
+                prov_sidecar.write_text(json.dumps(payload))
+                return hashlib.sha256(prov_sidecar.read_bytes()).hexdigest()
+
+            def run_import(mode, att_prov_sha):
+                if prov_dir.exists():
+                    import shutil
+                    shutil.rmtree(prov_dir)
+                script = (
+                    "set -e\n"
+                    f"PROVENANCE_DIR='{prov_dir}'\n"
+                    "log() { echo \"$*\"; }\n"
+                    "warn() { echo \"WARN: $*\" >&2; }\n"
+                    "err() { echo \"ERROR: $*\" >&2; exit 1; }\n"
+                    f"{fn_def}\n"
+                    f"verify_and_import_vyos_provenance '{disk}' '{mode}' '{disk_sha}' '{att_prov_sha}'\n"
+                )
+                return subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+
+            # 1. Valid verified sidecar is imported into empty PROVENANCE_DIR (--iso-only)
+            sidecar_sha = make_sidecar()
+            res = run_import("production", sidecar_sha)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            imported = prov_dir / "vyos_bin_0.json"
+            self.assertTrue(imported.is_file())
+            self.assertEqual(json.loads(imported.read_text())["name"], "rtty")
+            self.assertEqual(json.loads(imported.read_text())["verification_status"], "verified")
+
+            # 2. Tampered sidecar (checksum mismatch vs attestation) fails closed
+            make_sidecar(expected_sha="a" * 64, computed_sha="a" * 64)
+            res = run_import("production", sidecar_sha)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("Binary provenance checksum mismatch", res.stderr)
+
+            # 3. Unpinned tarball in production mode fails closed even if attestation hash matches
+            unpinned_sha = make_sidecar(verification_status="unpinned", expected_sha="", computed_sha="b" * 64)
+            res = run_import("production", unpinned_sha)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("lacks verified SHA-256 source provenance", res.stderr)
+
+            # 4. Missing sidecar in production mode fails closed
+            prov_sidecar.unlink()
+            res = run_import("production", sidecar_sha)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("binary provenance missing", res.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

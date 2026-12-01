@@ -283,13 +283,33 @@ func startNATSContainer(t *testing.T, containerName string, port int, natsConfPa
 	t.Fatalf("nats-server container did not become ready on port %d; logs:\n%s", port, string(logs))
 }
 
-func TestRealNATSServerReconciliationAndAuthorization(t *testing.T) {
+func isStrictNATSIntegration() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("NATS_INTEGRATION_REQUIRED"))) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+func requireDockerForNATSTest(t *testing.T, strict bool) {
+	t.Helper()
 	if _, err := exec.LookPath("docker"); err != nil {
+		if strict {
+			t.Fatalf("NATS_INTEGRATION_REQUIRED is set, but docker is not available: %v", err)
+		}
 		t.Skip("docker is not available; skipping live NATS server integration test")
 	}
 	if err := exec.Command("docker", "info").Run(); err != nil {
+		if strict {
+			t.Fatalf("NATS_INTEGRATION_REQUIRED is set, but docker daemon is not accessible: %v", err)
+		}
 		t.Skipf("docker daemon not accessible; skipping live NATS server integration test: %v", err)
 	}
+}
+
+func TestRealNATSServerReconciliationAndAuthorization(t *testing.T) {
+	requireDockerForNATSTest(t, isStrictNATSIntegration())
 
 	tmpDir := t.TempDir()
 	// Make temp dir world-readable/executable so container user can read mounted configs
