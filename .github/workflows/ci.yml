@@ -65,11 +65,15 @@ jobs:
           go-version: "1.22"
 
       - name: Verify Go Tools Package Compilation and Vet
+        env:
+          NATS_INTEGRATION_REQUIRED: "1"
         run: |
           set -e
           cd tools
           echo "Running go vet ./... across all tool packages..."
           go vet ./...
+          echo "Running go test -v ./... across all tool packages..."
+          go test -v ./...
           echo "Running go build ./... across all tool packages..."
           go build ./...
           echo "Compiling explicit destination binaries..."
