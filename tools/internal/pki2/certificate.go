@@ -1,0 +1,111 @@
+package pki2
+
+import (
+	"crypto/x509"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"time"
+)
+
+// LoadCertificateFile reads and parses a PEM-encoded X.509 certificate (and optional chain) from disk.
+func LoadCertificateFile(path string) (*x509.Certificate, []*x509.Certificate, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, nil, errors.New("pki2: certificate path is required")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, nil, fmt.Errorf("pki2: read certificate %q: %w", path, err)
+	}
+	return ParseCertificatePEM(data)
+}
+
+// ParseCertificatePEM parses the leaf certificate (first CERTIFICATE block) and any intermediate chain certificates.
+func ParseCertificatePEM(pemData []byte) (*x509.Certificate, []*x509.Certificate, error) {
+	if len(strings.TrimSpace(string(pemData))) == 0 {
+		return nil, nil, errors.New("pki2: certificate PEM is empty")
+	}
+
+	var parsed []*x509.Certificate
+	rest := pemData
+	for {
+		var block *pem.Block
+		block, rest = pem.Decode(rest)
+		if block == nil {
+			break
+		}
+		if block.Type != "CERTIFICATE" {
+			return nil, nil, fmt.Errorf("pki2: unexpected PEM block type %q in certificate file", block.Type)
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return nil, nil, fmt.Errorf("pki2: parse X.509 certificate: %w", err)
+		}
+		parsed = append(parsed, cert)
+	}
+
+	if len(strings.TrimSpace(string(rest))) > 0 {
+		return nil, nil, errors.New("pki2: certificate file contains trailing non-PEM data")
+	}
+	if len(parsed) == 0 {
+		return nil, nil, errors.New("pki2: no certificates found in PEM input")
+	}
+
+	return parsed[0], parsed[1:], nil
+}
+
+// VerifyCertificateExpiry checks that NotBefore <= now < NotAfter.
+func VerifyCertificateExpiry(cert *x509.Certificate, now time.Time) error {
+	if cert == nil {
+		return errors.New("pki2: certificate is nil")
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	if now.Before(cert.NotBefore) {
+		return fmt.Errorf("pki2: certificate not valid until %s (now=%s)", cert.NotBefore.UTC().Format(time.RFC3339), now.UTC().Format(time.RFC3339))
+	}
+	if !now.Before(cert.NotAfter) {
+		return fmt.Errorf("pki2: certificate expired at %s (now=%s)", cert.NotAfter.UTC().Format(time.RFC3339), now.UTC().Format(time.RFC3339))
+	}
+	return nil
+}
+
+// VerifyCertificateChain validates the leaf certificate against roots using optional intermediates at time now.
+func VerifyCertificateChain(leaf *x509.Certificate, intermediates []*x509.Certificate, roots *x509.CertPool, now time.Time) ([][]*x509.Certificate, error) {
+	if leaf == nil {
+		return nil, errors.New("pki2: leaf certificate is nil")
+	}
+	if roots == nil {
+		return nil, errors.New("pki2: root CA pool is nil")
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	if err := VerifyCertificateExpiry(leaf, now); err != nil {
+		return nil, err
+	}
+
+	var interPool *x509.CertPool
+	if len(intermediates) > 0 {
+		interPool = x509.NewCertPool()
+		for _, ic := range intermediates {
+			if ic != nil {
+				interPool.AddCert(ic)
+			}
+		}
+	}
+
+	chains, err := leaf.Verify(x509.VerifyOptions{
+		Roots:         roots,
+		Intermediates: interPool,
+		CurrentTime:   now,
+		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("pki2: certificate chain verification failed: %w", err)
+	}
+	return chains, nil
+}

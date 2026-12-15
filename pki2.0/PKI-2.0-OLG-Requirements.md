@@ -124,20 +124,19 @@ The reference PKI 2.0 implementation in OpenWiFi was written for monolithic embe
 
 ### Phase 1: Cryptographic Profiles & CA Hierarchy (REQ-OLG-PKI-01)
 
-* **REQ-OLG-PKI-01.1 (Trust Hierarchy Support):** The gateway must embed the official TIP/Insta OpenLAN root trust bundles:
-  * Production: `OpenLAN Root CA` (20-year operational validity) and `OpenLAN Server Issuing CA`.
-  * Demo/Staging: `OpenLAN Demo Root CA` and `OpenLAN Demo Birth CA`.
-  * Bundles must be stored at `/etc/olg/ca-bundle/insta.pem` and `/etc/olg/ca-bundle/openlan.pem` (mode `0644 root:root`).
+* **REQ-OLG-PKI-01.1 (Trust Hierarchy & Environment Isolation):** Initial CA trust is **manually provisioned** into `/etc/olg/factory/birth.ca` (mode `0444 root:root` on `OLG_CERTS`) rather than embedding device-provider CA bundles inside the generic ISO. Operational CA trust obtained or staged during EST enrollment is persisted to `/etc/olg/device-certs/operational.ca` (and `ca.pem` symlink), anchored strictly against authorized trust bundles.
+  * Production and QA/Demo/Staging environments must remain strictly isolated: certificates issued under QA/Demo/Staging CAs must be rejected in Production trust contexts and vice versa.
+  * Manufacturing manifest verification relies on an independent manufacturing authority verification key rather than device Birth/Operational CA chains.
 * **REQ-OLG-PKI-01.2 (Key & Signature Algorithms):** 
   * Support RSA 2048/4096-bit and ECC NIST P-256 (secp256r1) keypairs.
   * Hashing: SHA-256 or SHA-384. Default for factory key generation: RSA 2048 with SHA-256.
 * **REQ-OLG-PKI-01.3 (Certificate Profiles & Key Usage):**
   * **Birth Certificate (`birth.crt`):**
-    * `KeyUsage`: `digitalSignature, keyEncipherment`
+    * `KeyUsage`: `digitalSignature, keyEncipherment` for RSA certificates; `digitalSignature` for ECDSA certificates.
     * `ExtendedKeyUsage`: `clientAuth`
     * Validity: 10 to 20 years.
   * **Operational Certificate (`operational.pem`):**
-    * `KeyUsage`: `digitalSignature, keyEncipherment`
+    * `KeyUsage`: `digitalSignature, keyEncipherment` for RSA certificates; `digitalSignature` for ECDSA certificates.
     * `ExtendedKeyUsage`: `clientAuth`
     * Validity: 1 to 5 years (production) or 30 to 90 days (staging/demo).
 * **REQ-OLG-PKI-01.4 (Subject DN Standard):**
