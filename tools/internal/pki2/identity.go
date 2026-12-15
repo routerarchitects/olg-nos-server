@@ -7,25 +7,60 @@ import (
 	"strings"
 )
 
-// NormalizeSerial converts a WAN MAC or hex serial (e.g. "08:97:98:EE:B4:50" or "089798eeb450")
-// into the canonical lowercase 12-character hexadecimal format ("089798eeb450").
-func NormalizeSerial(raw string) (string, error) {
-	cleaned := strings.TrimSpace(raw)
-	cleaned = strings.ReplaceAll(cleaned, ":", "")
-	cleaned = strings.ReplaceAll(cleaned, "-", "")
-	cleaned = strings.ToLower(cleaned)
+const maxSystemSerialLength = 64
 
-	if len(cleaned) != 12 {
-		return "", fmt.Errorf("pki2: invalid serial %q (expected 12 hex characters after normalization, got %d)", raw, len(cleaned))
+// NormalizeSerial normalizes an appliance serial into its canonical lowercase representation.
+// It supports both 12-hex WAN MAC identities (with or without ':'/'-' separators, e.g.
+// "08:97:98:EE:B4:50" -> "089798eeb450") and general non-MAC system serials documented in
+// REQ-OLG-PKI-01.4 (e.g. "9602497672").
+func NormalizeSerial(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", errors.New("pki2: serial cannot be empty")
 	}
-	for i := 0; i < len(cleaned); i++ {
-		c := cleaned[i]
-		isHex := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
-		if !isHex {
-			return "", fmt.Errorf("pki2: invalid non-hex character %q in serial %q", c, raw)
+
+	if strings.Contains(trimmed, ":") {
+		// Colon-separated input is only valid as a 12-hex MAC identity.
+		macHex := strings.ToLower(strings.ReplaceAll(trimmed, ":", ""))
+		if !isHex12(macHex) {
+			return "", fmt.Errorf("pki2: invalid colon-separated MAC serial %q (expected 12 hex characters)", raw)
+		}
+		return macHex, nil
+	}
+
+	dashStripped := strings.ToLower(strings.ReplaceAll(trimmed, "-", ""))
+	if isHex12(dashStripped) {
+		return dashStripped, nil
+	}
+
+	if len(trimmed) > maxSystemSerialLength {
+		return "", fmt.Errorf("pki2: serial %q exceeds maximum length of %d characters", raw, maxSystemSerialLength)
+	}
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
+		valid := (c >= '0' && c <= '9') ||
+			(c >= 'a' && c <= 'z') ||
+			(c >= 'A' && c <= 'Z') ||
+			c == '-' || c == '_' || c == '.'
+		if !valid {
+			return "", fmt.Errorf("pki2: invalid character %q in serial %q", c, raw)
 		}
 	}
-	return cleaned, nil
+
+	return strings.ToLower(trimmed), nil
+}
+
+func isHex12(s string) bool {
+	if len(s) != 12 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
 }
 
 // VerifyCertificateSerial checks that cert.Subject.CommonName normalizes to expectedSerial.

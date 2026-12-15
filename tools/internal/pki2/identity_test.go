@@ -2,6 +2,7 @@ package pki2
 
 import (
 	"crypto/x509"
+	"strings"
 	"testing"
 	"time"
 )
@@ -16,10 +17,15 @@ func TestNormalizeSerial(t *testing.T) {
 		{in: "08-97-98-ee-b4-50", want: "089798eeb450"},
 		{in: " 089798EEB450 ", want: "089798eeb450"},
 		{in: "089798eeb450", want: "089798eeb450"},
+		{in: "9602497672", want: "9602497672"},
+		{in: " OLG-AP-00123 ", want: "olg-ap-00123"},
 		{in: "", wantErr: true},
-		{in: "089798eeb45", wantErr: true},
-		{in: "089798eeb4501", wantErr: true},
+		{in: "   ", wantErr: true},
 		{in: "08:97:98:gg:b4:50", wantErr: true},
+		{in: "08:97:98:ee:b4", wantErr: true},
+		{in: "bad serial", wantErr: true},
+		{in: "bad/serial", wantErr: true},
+		{in: strings.Repeat("a", maxSystemSerialLength+1), wantErr: true},
 	}
 	for _, tc := range tests {
 		got, err := NormalizeSerial(tc.in)
@@ -36,7 +42,7 @@ func TestVerifyCertificateSerial(t *testing.T) {
 	now := time.Now().UTC()
 	ca := newTestCA(t, "OpenLAN Root CA", false, nil, now)
 
-	cert, _, _ := newTestLeaf(t, leafSpec{
+	macCert, _, _ := newTestLeaf(t, leafSpec{
 		CN:        "08:97:98:EE:B4:50",
 		NotBefore: now.Add(-time.Hour),
 		NotAfter:  now.Add(24 * time.Hour),
@@ -44,11 +50,26 @@ func TestVerifyCertificateSerial(t *testing.T) {
 		ExtKU:     []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
 		Parent:    ca,
 	})
-	if err := VerifyCertificateSerial(cert, "089798eeb450"); err != nil {
-		t.Fatalf("expected matching serial across formats: %v", err)
+	if err := VerifyCertificateSerial(macCert, "089798eeb450"); err != nil {
+		t.Fatalf("expected matching MAC serial across formats: %v", err)
 	}
-	if err := VerifyCertificateSerial(cert, "089798eeb451"); err == nil {
-		t.Fatal("expected error for serial mismatch")
+	if err := VerifyCertificateSerial(macCert, "089798eeb451"); err == nil {
+		t.Fatal("expected error for MAC serial mismatch")
+	}
+
+	sysCert, _, _ := newTestLeaf(t, leafSpec{
+		CN:        "9602497672",
+		NotBefore: now.Add(-time.Hour),
+		NotAfter:  now.Add(24 * time.Hour),
+		KeyUsage:  x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKU:     []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		Parent:    ca,
+	})
+	if err := VerifyCertificateSerial(sysCert, "9602497672"); err != nil {
+		t.Fatalf("expected matching numeric system serial: %v", err)
+	}
+	if err := VerifyCertificateSerial(sysCert, "9602497673"); err == nil {
+		t.Fatal("expected error for numeric serial mismatch")
 	}
 
 	emptyCNCert, _, _ := newTestLeaf(t, leafSpec{
@@ -64,7 +85,7 @@ func TestVerifyCertificateSerial(t *testing.T) {
 	}
 
 	badCNCert, _, _ := newTestLeaf(t, leafSpec{
-		CN:        "not-a-serial",
+		CN:        "bad serial with space",
 		NotBefore: now.Add(-time.Hour),
 		NotAfter:  now.Add(24 * time.Hour),
 		KeyUsage:  x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
@@ -72,6 +93,6 @@ func TestVerifyCertificateSerial(t *testing.T) {
 		Parent:    ca,
 	})
 	if err := VerifyCertificateSerial(badCNCert, "089798eeb450"); err == nil {
-		t.Fatal("expected error for invalid non-hex CN")
+		t.Fatal("expected error for invalid CN")
 	}
 }

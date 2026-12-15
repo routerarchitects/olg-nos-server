@@ -83,15 +83,16 @@ func newTestCA(t *testing.T, cn string, useECDSA bool, parent *testCA, now time.
 }
 
 type leafSpec struct {
-	CN         string
-	NotBefore  time.Time
-	NotAfter   time.Time
-	KeyUsage   x509.KeyUsage
-	ExtKU      []x509.ExtKeyUsage
-	SigAlg     x509.SignatureAlgorithm
-	IsCA       bool
-	SignerKey  crypto.Signer // optional custom key; defaults to RSA 2048
-	Parent     *testCA
+	CN           string
+	Organization []string // nil defaults to []string{"OpenLAN"}; pass []string{} for empty
+	NotBefore    time.Time
+	NotAfter     time.Time
+	KeyUsage     x509.KeyUsage
+	ExtKU        []x509.ExtKeyUsage
+	SigAlg       x509.SignatureAlgorithm
+	IsCA         bool
+	SignerKey    crypto.Signer // optional custom key; defaults to RSA 2048
+	Parent       *testCA
 }
 
 func newTestLeaf(t *testing.T, spec leafSpec) (*x509.Certificate, crypto.Signer, []byte) {
@@ -106,11 +107,16 @@ func newTestLeaf(t *testing.T, spec leafSpec) (*x509.Certificate, crypto.Signer,
 		}
 	}
 
+	org := spec.Organization
+	if org == nil {
+		org = []string{"OpenLAN"}
+	}
+
 	tmpl := &x509.Certificate{
 		SerialNumber: randomSerial(t),
 		Subject: pkix.Name{
 			CommonName:   spec.CN,
-			Organization: []string{"OpenLAN"},
+			Organization: org,
 		},
 		NotBefore:             spec.NotBefore,
 		NotAfter:              spec.NotAfter,

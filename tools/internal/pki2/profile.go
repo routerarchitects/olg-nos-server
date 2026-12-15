@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -19,15 +20,22 @@ const (
 	ProfileOperational CertificateProfile = "operational"
 )
 
+// DefaultAllowedOrganizations lists the Subject Organization (O) values permitted by REQ-OLG-PKI-01.4.
+var DefaultAllowedOrganizations = []string{
+	"OpenLAN",
+	"Telecom Infra Project",
+}
+
 // ValidationOptions configures end-to-end device certificate profile validation.
 type ValidationOptions struct {
-	Profile        CertificateProfile
-	Leaf           *x509.Certificate
-	Intermediates  []*x509.Certificate
-	Trust          *TrustBundle
-	PrivateKey     crypto.Signer // Optional; verified for correspondence if provided
-	ExpectedSerial string        // Optional; verified against Subject CN if provided
-	Now            time.Time     // Optional; defaults to time.Now().UTC()
+	Profile              CertificateProfile
+	Leaf                 *x509.Certificate
+	Intermediates        []*x509.Certificate
+	Trust                *TrustBundle
+	PrivateKey           crypto.Signer // Optional; verified for correspondence if provided
+	ExpectedSerial       string        // Required; verified against Subject CN
+	AllowedOrganizations []string      // Optional override; defaults to DefaultAllowedOrganizations
+	Now                  time.Time     // Optional; defaults to time.Now().UTC()
 }
 
 // ValidateSignatureAlgorithm verifies that cert uses SHA-256 or SHA-384 with RSA or ECDSA.
@@ -78,6 +86,73 @@ func ValidateExtendedKeyUsage(cert *x509.Certificate) error {
 	return nil
 }
 
+// ValidateOrganization verifies that cert.Subject.Organization contains at least one allowed organization.
+func ValidateOrganization(cert *x509.Certificate, allowed ...string) error {
+	if cert == nil {
+		return errors.New("pki2: certificate is nil")
+	}
+	if len(allowed) == 0 {
+		allowed = DefaultAllowedOrganizations
+	}
+	for _, org := range cert.Subject.Organization {
+		trimmed := strings.TrimSpace(org)
+		for _, want := range allowed {
+			if strings.EqualFold(trimmed, strings.TrimSpace(want)) && trimmed != "" {
+				return nil
+			}
+		}
+	}
+	return fmt.Errorf("pki2: certificate Subject Organization %v is not in allowed list %v", cert.Subject.Organization, allowed)
+}
+
+// ValidateCertificateLifetime enforces REQ-OLG-PKI-01.3 issued validity ranges:
+//   - Birth: 10 to 20 years
+//   - Operational (production): 1 to 5 years
+//   - Operational (qa): 30 to 90 days
+func ValidateCertificateLifetime(cert *x509.Certificate, profile CertificateProfile, env Environment) error {
+	if cert == nil {
+		return errors.New("pki2: certificate is nil")
+	}
+	if !cert.NotAfter.After(cert.NotBefore) {
+		return errors.New("pki2: certificate NotAfter must be after NotBefore")
+	}
+
+	nb := cert.NotBefore.UTC()
+	na := cert.NotAfter.UTC()
+
+	switch profile {
+	case ProfileBirth:
+		minEnd := nb.AddDate(10, 0, 0)
+		maxEnd := nb.AddDate(20, 0, 0)
+		if na.Before(minEnd) || na.After(maxEnd) {
+			return fmt.Errorf("pki2: birth certificate lifetime (%s to %s) outside required 10 to 20 year range", nb.Format(time.RFC3339), na.Format(time.RFC3339))
+		}
+		return nil
+	case ProfileOperational:
+		parsedEnv, err := ParseEnvironment(string(env))
+		if err != nil {
+			return fmt.Errorf("pki2: trust environment is required for operational lifetime validation: %w", err)
+		}
+		switch parsedEnv {
+		case EnvProduction:
+			minEnd := nb.AddDate(1, 0, 0)
+			maxEnd := nb.AddDate(5, 0, 0)
+			if na.Before(minEnd) || na.After(maxEnd) {
+				return fmt.Errorf("pki2: production operational certificate lifetime (%s to %s) outside required 1 to 5 year range", nb.Format(time.RFC3339), na.Format(time.RFC3339))
+			}
+		case EnvQA:
+			minEnd := nb.AddDate(0, 0, 30)
+			maxEnd := nb.AddDate(0, 0, 90)
+			if na.Before(minEnd) || na.After(maxEnd) {
+				return fmt.Errorf("pki2: qa operational certificate lifetime (%s to %s) outside required 30 to 90 day range", nb.Format(time.RFC3339), na.Format(time.RFC3339))
+			}
+		}
+		return nil
+	default:
+		return fmt.Errorf("pki2: unsupported certificate profile %q", profile)
+	}
+}
+
 // ValidateCertificate performs complete REQ-OLG-PKI-01 validation for Birth or Operational certificates.
 func ValidateCertificate(opts ValidationOptions) error {
 	if opts.Profile != ProfileBirth && opts.Profile != ProfileOperational {
@@ -88,6 +163,12 @@ func ValidateCertificate(opts ValidationOptions) error {
 	}
 	if opts.Leaf.IsCA {
 		return fmt.Errorf("pki2: %s device certificate cannot be a CA certificate", opts.Profile)
+	}
+	if opts.Trust == nil || opts.Trust.Pool == nil {
+		return errors.New("pki2: trust bundle is required for chain validation")
+	}
+	if strings.TrimSpace(opts.ExpectedSerial) == "" {
+		return errors.New("pki2: expected serial is required for profile validation")
 	}
 	if err := ValidatePublicKey(opts.Leaf.PublicKey); err != nil {
 		return err
@@ -101,18 +182,19 @@ func ValidateCertificate(opts ValidationOptions) error {
 	if err := ValidateExtendedKeyUsage(opts.Leaf); err != nil {
 		return err
 	}
-	if opts.ExpectedSerial != "" {
-		if err := VerifyCertificateSerial(opts.Leaf, opts.ExpectedSerial); err != nil {
-			return err
-		}
+	if err := ValidateOrganization(opts.Leaf, opts.AllowedOrganizations...); err != nil {
+		return err
+	}
+	if err := ValidateCertificateLifetime(opts.Leaf, opts.Profile, opts.Trust.Environment); err != nil {
+		return err
+	}
+	if err := VerifyCertificateSerial(opts.Leaf, opts.ExpectedSerial); err != nil {
+		return err
 	}
 	if opts.PrivateKey != nil {
 		if err := VerifyKeyPairMatch(opts.Leaf, opts.PrivateKey); err != nil {
 			return err
 		}
-	}
-	if opts.Trust == nil || opts.Trust.Pool == nil {
-		return errors.New("pki2: trust bundle is required for chain validation")
 	}
 	now := opts.Now
 	if now.IsZero() {
