@@ -11,21 +11,62 @@ import (
 	"time"
 )
 
-// decodeNextPEMBlock strictly requires only whitespace before the next "-----BEGIN " marker,
-// rejecting leading garbage, inter-block garbage, and malformed PEM blocks.
+// decodeNextPEMBlock strictly requires only whitespace before the next "-----BEGIN <TYPE>-----"
+// marker and decodes only that single block, rejecting leading garbage, inter-block garbage,
+// unclosed blocks, and malformed PEM blocks followed by valid ones.
 func decodeNextPEMBlock(data []byte) (*pem.Block, []byte, error) {
 	trimmed := bytes.TrimLeft(data, " \t\r\n")
 	if len(trimmed) == 0 {
 		return nil, nil, nil
 	}
-	if !bytes.HasPrefix(trimmed, []byte("-----BEGIN ")) {
+	const beginPrefix = "-----BEGIN "
+	const dashSuffix = "-----"
+	if !bytes.HasPrefix(trimmed, []byte(beginPrefix)) {
 		return nil, nil, errors.New("pki2: unexpected non-PEM data")
 	}
-	block, rest := pem.Decode(trimmed)
-	if block == nil {
+
+	lineEnd := bytes.IndexByte(trimmed, '\n')
+	if lineEnd < 0 {
 		return nil, nil, errors.New("pki2: malformed PEM block")
 	}
-	return block, rest, nil
+	headerLine := bytes.TrimSuffix(trimmed[:lineEnd], []byte("\r"))
+	if !bytes.HasSuffix(headerLine, []byte(dashSuffix)) || len(headerLine) <= len(beginPrefix)+len(dashSuffix) {
+		return nil, nil, errors.New("pki2: malformed PEM header")
+	}
+	blockType := headerLine[len(beginPrefix) : len(headerLine)-len(dashSuffix)]
+	endMarker := append(append([]byte("\n-----END "), blockType...), []byte(dashSuffix)...)
+
+	body := trimmed[lineEnd:]
+	endIdx := bytes.Index(body, endMarker)
+	if endIdx < 0 {
+		return nil, nil, errors.New("pki2: malformed PEM block (missing END marker)")
+	}
+	// Reject an unclosed BEGIN before the matching END marker.
+	if nested := bytes.Index(body[:endIdx], []byte("\n"+beginPrefix)); nested >= 0 {
+		return nil, nil, errors.New("pki2: malformed PEM block (nested BEGIN before END)")
+	}
+
+	endLineStart := lineEnd + endIdx + 1 // skip '\n'
+	afterEnd := endLineStart + len(endMarker) - 1
+	if afterEnd < len(trimmed) {
+		switch trimmed[afterEnd] {
+		case '\n':
+			afterEnd++
+		case '\r':
+			afterEnd++
+			if afterEnd < len(trimmed) && trimmed[afterEnd] == '\n' {
+				afterEnd++
+			}
+		default:
+			return nil, nil, errors.New("pki2: malformed PEM footer")
+		}
+	}
+
+	block, rem := pem.Decode(trimmed[:afterEnd])
+	if block == nil || len(bytes.TrimSpace(rem)) > 0 {
+		return nil, nil, errors.New("pki2: malformed PEM block")
+	}
+	return block, trimmed[afterEnd:], nil
 }
 
 // LoadCertificateFile reads and parses a PEM-encoded X.509 certificate (and optional chain) from disk.

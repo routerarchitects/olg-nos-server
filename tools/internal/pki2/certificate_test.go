@@ -50,6 +50,14 @@ func TestLoadAndParseCertificatePEM(t *testing.T) {
 	if _, _, err := ParseCertificatePEM(interBlockGarbage); err == nil {
 		t.Fatal("expected error for inter-block non-PEM bytes")
 	}
+	malformedThenValid := append([]byte("-----BEGIN CERTIFICATE-----\n!!!invalid-base64!!!\n-----END CERTIFICATE-----\n"), leafPEM...)
+	if _, _, err := ParseCertificatePEM(malformedThenValid); err == nil {
+		t.Fatal("expected error for malformed PEM block followed by valid certificate")
+	}
+	unclosedThenValid := append([]byte("-----BEGIN CERTIFICATE-----\n"), leafPEM...)
+	if _, _, err := ParseCertificatePEM(unclosedThenValid); err == nil {
+		t.Fatal("expected error for unclosed BEGIN header followed by valid certificate")
+	}
 }
 
 func TestVerifyCertificateExpiry(t *testing.T) {

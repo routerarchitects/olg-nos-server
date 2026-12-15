@@ -70,6 +70,10 @@ func TestLoadAndParseCABundle(t *testing.T) {
 	if _, err := ParseCABundlePEM(interGarbage, EnvProduction); err == nil {
 		t.Fatal("expected error for inter-block non-PEM data")
 	}
+	malformedThenValidCA := append([]byte("-----BEGIN CERTIFICATE-----\n!!!invalid-base64!!!\n-----END CERTIFICATE-----\n"), ca1.PEM...)
+	if _, err := ParseCABundlePEM(malformedThenValidCA, EnvProduction); err == nil {
+		t.Fatal("expected error for malformed PEM block followed by valid CA")
+	}
 
 	// Non-CA certificate inside birth.ca must be rejected.
 	_, _, leafPEM := newTestLeaf(t, leafSpec{
