@@ -9,10 +9,11 @@ import (
 
 const maxSystemSerialLength = 64
 
-// NormalizeSerial normalizes an appliance serial into its canonical lowercase representation.
-// It supports both 12-hex WAN MAC identities (with or without ':'/'-' separators, e.g.
-// "08:97:98:EE:B4:50" -> "089798eeb450") and general non-MAC system serials documented in
-// REQ-OLG-PKI-01.4 (e.g. "9602497672").
+// NormalizeSerial normalizes an appliance serial into its canonical comparison form:
+//   - Confirmed MAC identities (12 contiguous hex digits, or exactly 6 two-hex-digit octets
+//     separated consistently by ':' or '-') are normalized to lowercase 12-hex ("089798eeb450").
+//   - General non-MAC system serials (e.g. "9602497672", "ABC-DEF-123456") preserve their
+//     exact case and separators and are compared case-sensitively.
 func NormalizeSerial(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -20,17 +21,19 @@ func NormalizeSerial(raw string) (string, error) {
 	}
 
 	if strings.Contains(trimmed, ":") {
-		// Colon-separated input is only valid as a 12-hex MAC identity.
-		macHex := strings.ToLower(strings.ReplaceAll(trimmed, ":", ""))
-		if !isHex12(macHex) {
-			return "", fmt.Errorf("pki2: invalid colon-separated MAC serial %q (expected 12 hex characters)", raw)
+		macHex, ok := parseSeparatedMAC(trimmed, ":")
+		if !ok {
+			return "", fmt.Errorf("pki2: invalid colon-separated MAC serial %q (expected 6 two-hex octets)", raw)
 		}
 		return macHex, nil
 	}
 
-	dashStripped := strings.ToLower(strings.ReplaceAll(trimmed, "-", ""))
-	if isHex12(dashStripped) {
-		return dashStripped, nil
+	if isHex12(strings.ToLower(trimmed)) {
+		return strings.ToLower(trimmed), nil
+	}
+
+	if macHex, ok := parseSeparatedMAC(trimmed, "-"); ok {
+		return macHex, nil
 	}
 
 	if len(trimmed) > maxSystemSerialLength {
@@ -47,7 +50,33 @@ func NormalizeSerial(raw string) (string, error) {
 		}
 	}
 
-	return strings.ToLower(trimmed), nil
+	return trimmed, nil
+}
+
+func parseSeparatedMAC(s, sep string) (string, bool) {
+	parts := strings.Split(s, sep)
+	if len(parts) != 6 {
+		return "", false
+	}
+	var b strings.Builder
+	b.Grow(12)
+	for _, p := range parts {
+		if len(p) != 2 {
+			return "", false
+		}
+		for i := 0; i < 2; i++ {
+			c := p[i]
+			switch {
+			case c >= '0' && c <= '9', c >= 'a' && c <= 'f':
+				b.WriteByte(c)
+			case c >= 'A' && c <= 'F':
+				b.WriteByte(c + ('a' - 'A'))
+			default:
+				return "", false
+			}
+		}
+	}
+	return b.String(), true
 }
 
 func isHex12(s string) bool {

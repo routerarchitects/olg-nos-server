@@ -18,11 +18,14 @@ func TestNormalizeSerial(t *testing.T) {
 		{in: " 089798EEB450 ", want: "089798eeb450"},
 		{in: "089798eeb450", want: "089798eeb450"},
 		{in: "9602497672", want: "9602497672"},
-		{in: " OLG-AP-00123 ", want: "olg-ap-00123"},
+		{in: " OLG-AP-00123 ", want: "OLG-AP-00123"},
+		{in: "ABC-DEF-123456", want: "ABC-DEF-123456"},
 		{in: "", wantErr: true},
 		{in: "   ", wantErr: true},
 		{in: "08:97:98:gg:b4:50", wantErr: true},
 		{in: "08:97:98:ee:b4", wantErr: true},
+		{in: "08:97-98:ee:b4:50", wantErr: true},
+		{in: "089:798:eeb:450", wantErr: true},
 		{in: "bad serial", wantErr: true},
 		{in: "bad/serial", wantErr: true},
 		{in: strings.Repeat("a", maxSystemSerialLength+1), wantErr: true},
@@ -70,6 +73,25 @@ func TestVerifyCertificateSerial(t *testing.T) {
 	}
 	if err := VerifyCertificateSerial(sysCert, "9602497673"); err == nil {
 		t.Fatal("expected error for numeric serial mismatch")
+	}
+
+	// Non-MAC serial with dashes must never collide with a 12-hex MAC identity, and general serials are case-sensitive.
+	dashSerialCert, _, _ := newTestLeaf(t, leafSpec{
+		CN:        "ABC-DEF-123456",
+		NotBefore: now.Add(-time.Hour),
+		NotAfter:  now.Add(24 * time.Hour),
+		KeyUsage:  x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKU:     []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		Parent:    ca,
+	})
+	if err := VerifyCertificateSerial(dashSerialCert, "AB:CD:EF:12:34:56"); err == nil {
+		t.Fatal("expected non-MAC ABC-DEF-123456 not to match MAC AB:CD:EF:12:34:56")
+	}
+	if err := VerifyCertificateSerial(dashSerialCert, "abc-def-123456"); err == nil {
+		t.Fatal("expected general serial comparison to preserve case sensitivity")
+	}
+	if err := VerifyCertificateSerial(dashSerialCert, "ABC-DEF-123456"); err != nil {
+		t.Fatalf("expected exact general serial match: %v", err)
 	}
 
 	emptyCNCert, _, _ := newTestLeaf(t, leafSpec{

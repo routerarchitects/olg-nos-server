@@ -63,6 +63,13 @@ func TestLoadAndParseCABundle(t *testing.T) {
 	if _, err := ParseCABundlePEM(append(ca1.PEM, []byte("garbage")...), EnvProduction); err == nil {
 		t.Fatal("expected error for trailing non-PEM data")
 	}
+	if _, err := ParseCABundlePEM(append([]byte("leading garbage\n"), ca1.PEM...), EnvProduction); err == nil {
+		t.Fatal("expected error for leading non-PEM data")
+	}
+	interGarbage := bytes.Join([][]byte{ca1.PEM, []byte("inter-block garbage"), ca2.PEM}, []byte("\n"))
+	if _, err := ParseCABundlePEM(interGarbage, EnvProduction); err == nil {
+		t.Fatal("expected error for inter-block non-PEM data")
+	}
 
 	// Non-CA certificate inside birth.ca must be rejected.
 	_, _, leafPEM := newTestLeaf(t, leafSpec{

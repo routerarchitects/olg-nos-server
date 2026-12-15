@@ -4,7 +4,6 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/hex"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"os"
@@ -73,11 +72,14 @@ func ParseCABundlePEM(pemData []byte, env Environment) (*TrustBundle, error) {
 
 	rest := pemData
 	for {
-		var block *pem.Block
-		block, rest = pem.Decode(rest)
+		block, next, err := decodeNextPEMBlock(rest)
+		if err != nil {
+			return nil, err
+		}
 		if block == nil {
 			break
 		}
+		rest = next
 		if block.Type != "CERTIFICATE" {
 			return nil, fmt.Errorf("pki2: unexpected PEM block type %q in CA bundle", block.Type)
 		}
@@ -94,9 +96,6 @@ func ParseCABundlePEM(pemData []byte, env Environment) (*TrustBundle, error) {
 		fps = append(fps, hex.EncodeToString(sum[:]))
 	}
 
-	if len(strings.TrimSpace(string(rest))) > 0 {
-		return nil, errors.New("pki2: CA bundle contains trailing non-PEM data")
-	}
 	if len(certs) == 0 {
 		return nil, errors.New("pki2: no CA certificates found in PEM bundle")
 	}

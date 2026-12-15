@@ -7,7 +7,6 @@ import (
 	"crypto/elliptic"
 	"crypto/rsa"
 	"crypto/x509"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"os"
@@ -32,11 +31,14 @@ func ParsePrivateKeyPEM(pemData []byte) (crypto.Signer, error) {
 		return nil, errors.New("pki2: private key PEM is empty")
 	}
 
-	block, rest := pem.Decode(pemData)
+	block, rest, err := decodeNextPEMBlock(pemData)
+	if err != nil {
+		return nil, err
+	}
 	if block == nil {
 		return nil, errors.New("pki2: failed to decode private key PEM")
 	}
-	if len(strings.TrimSpace(string(rest))) > 0 {
+	if len(bytes.TrimSpace(rest)) > 0 {
 		return nil, errors.New("pki2: private key PEM contains unexpected trailing data")
 	}
 	if x509.IsEncryptedPEMBlock(block) { //nolint:staticcheck // reject legacy encrypted PEM explicitly
@@ -44,7 +46,6 @@ func ParsePrivateKeyPEM(pemData []byte) (crypto.Signer, error) {
 	}
 
 	var parsed any
-	var err error
 	switch block.Type {
 	case "PRIVATE KEY":
 		parsed, err = x509.ParsePKCS8PrivateKey(block.Bytes)

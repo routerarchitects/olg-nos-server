@@ -1,6 +1,7 @@
 package pki2
 
 import (
+	"bytes"
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
@@ -9,6 +10,23 @@ import (
 	"strings"
 	"time"
 )
+
+// decodeNextPEMBlock strictly requires only whitespace before the next "-----BEGIN " marker,
+// rejecting leading garbage, inter-block garbage, and malformed PEM blocks.
+func decodeNextPEMBlock(data []byte) (*pem.Block, []byte, error) {
+	trimmed := bytes.TrimLeft(data, " \t\r\n")
+	if len(trimmed) == 0 {
+		return nil, nil, nil
+	}
+	if !bytes.HasPrefix(trimmed, []byte("-----BEGIN ")) {
+		return nil, nil, errors.New("pki2: unexpected non-PEM data")
+	}
+	block, rest := pem.Decode(trimmed)
+	if block == nil {
+		return nil, nil, errors.New("pki2: malformed PEM block")
+	}
+	return block, rest, nil
+}
 
 // LoadCertificateFile reads and parses a PEM-encoded X.509 certificate (and optional chain) from disk.
 func LoadCertificateFile(path string) (*x509.Certificate, []*x509.Certificate, error) {
@@ -31,11 +49,14 @@ func ParseCertificatePEM(pemData []byte) (*x509.Certificate, []*x509.Certificate
 	var parsed []*x509.Certificate
 	rest := pemData
 	for {
-		var block *pem.Block
-		block, rest = pem.Decode(rest)
+		block, next, err := decodeNextPEMBlock(rest)
+		if err != nil {
+			return nil, nil, err
+		}
 		if block == nil {
 			break
 		}
+		rest = next
 		if block.Type != "CERTIFICATE" {
 			return nil, nil, fmt.Errorf("pki2: unexpected PEM block type %q in certificate file", block.Type)
 		}
@@ -46,9 +67,6 @@ func ParseCertificatePEM(pemData []byte) (*x509.Certificate, []*x509.Certificate
 		parsed = append(parsed, cert)
 	}
 
-	if len(strings.TrimSpace(string(rest))) > 0 {
-		return nil, nil, errors.New("pki2: certificate file contains trailing non-PEM data")
-	}
 	if len(parsed) == 0 {
 		return nil, nil, errors.New("pki2: no certificates found in PEM input")
 	}

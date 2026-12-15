@@ -155,6 +155,7 @@ The reference PKI 2.0 implementation in OpenWiFi was written for monolithic embe
   * Injected on the manufacturing line or during secure commissioning directly onto the persistent partition (`LABEL=OLG_CERTS`):
     * `/etc/olg/factory/birth.key` (mode `0400 root:root`)
     * `/etc/olg/factory/birth.crt` (mode `0444 root:root`)
+    * `/etc/olg/factory/birth.ca` (mode `0444 root:root`, manually provisioned Birth/Operational CA trust bundle)
     * `/etc/olg/factory/serial.txt` (mode `0444 root:root`)
 * **REQ-OLG-MFG-02.3 (Algorithm-Neutral Cryptographic Correspondence & Integrity Verification):**
   * On every cold boot, `startup_node.sh` and the PKI subsystem (`/opt/olg/tools/pki2_client --mode verify-factory`) must verify:
@@ -167,7 +168,7 @@ The reference PKI 2.0 implementation in OpenWiFi was written for monolithic embe
          - Supports both RSA (2048/4096-bit) and ECDSA (NIST P-256 / secp256r1) key algorithms.
          - Any key mismatch, unsupported algorithm, or parsing error causes immediate verification failure.
     2. **Authoritative Pinned Root Verification:**
-       - Chain validation is evaluated using native Go `x509.Certificate.Verify` with `VerifyOptions.Roots` loaded strictly from the pre-provisioned, pinned manufacturing root bundle in `/etc/olg/ca-bundle/insta.pem` (or `openlan.pem`).
+       - Chain validation is evaluated using native Go `x509.Certificate.Verify` with `VerifyOptions.Roots` loaded strictly from the manually provisioned trust bundle in `/etc/olg/factory/birth.ca`.
        - Enforces strict trust isolation: production birth certificates must resolve strictly to the production root; demo/QA certificates must resolve strictly to the isolated QA root.
     3. **Validity Window:** `notBefore <= current_time < notAfter`.
     4. **Key Usage & Extended Key Usage:**
@@ -214,7 +215,7 @@ The reference PKI 2.0 implementation in OpenWiFi was written for monolithic embe
     |---|---|---|---|---|---|
     | **Partition 1: ESP** (`/dev/disk-p1`) | 512 MB | FAT32 | `/boot/efi` | Re-formatted on ISO install & reinstall (`preserve: false`) | UEFI System Partition (ESP), boot flag, GRUB bootloader |
     | **Partition 2: Ubuntu RootFS** (`/dev/disk-p2`) | ~64 GB (explicit) | ext4 | `/` | Re-formatted on ISO install & reinstall (`preserve: false`) | Ubuntu host OS, Docker engine, VyOS VM image, and runtime services |
-    | **Partition 3: `OLG_CERTS`** (`/dev/disk-p3`) | 32 MB | ext4 | `/etc/olg/factory` | **PRESERVED** across ISO reinstall & factory reset (`preserve: true`) | Factory cryptographic identity (`birth.crt`, `birth.key`, authenticated manifest) |
+    | **Partition 3: `OLG_CERTS`** (`/dev/disk-p3`) | 32 MB | ext4 | `/etc/olg/factory` | **PRESERVED** across ISO reinstall & factory reset (`preserve: true`) | Factory cryptographic identity (`birth.crt`, `birth.key`, `birth.ca`, authenticated manifest) |
     | **Unallocated Space** | ~63.5 GB (remaining) | None | None | **PRESERVED** (unpartitioned block device region untouched) | Unallocated disk capacity reserved for future application persistent data |
 
   * **Geometry & Sizing Policy:**
@@ -274,7 +275,7 @@ The reference PKI 2.0 implementation in OpenWiFi was written for monolithic embe
          - *Reviewer Confirmation on Legacy Deployments:* No field-deployed OLG appliances require legacy full-disk (`size: -1`) or multi-partition migration support. If any unexpected, non-canonical, reordered, corrupted, or ambiguous partition layout is detected, the installer **halts immediately (`sys.exit(1)`)** before Curtin executes, logging `NONCANONICAL_PARTITION_LAYOUT_HALT`. No automatic resizing, moving, or legacy migration mechanisms are implemented.
        - **Cryptographic Credential Verification:**
          - Mounts `certs_dev` read-only at a temporary mountpoint (`mount -o ro`) and verifies:
-           - `birth.crt` and `birth.key` exist and form an algorithm-neutral cryptographically matched keypair (`pubkey(cert) == pubkey(key)` for RSA or ECDSA P-256).
+           - `birth.crt`, `birth.key`, and `birth.ca` exist and form an algorithm-neutral cryptographically matched keypair (`pubkey(cert) == pubkey(key)` for RSA or ECDSA P-256).
            - The cryptographically authenticated factory manifest (`manifest.json` and `manifest.sig`), if present, matches the appliance hardware identity.
        - **Preservation Contract & Authorization Scoping:**
          - Validating an authentic, pre-existing `OLG_CERTS` partition on a canonical layout permits preservation reinstallation without a separate fresh-install authorization token. The physical presence and cryptographic validity of factory identity establishes device provenance.
@@ -863,7 +864,7 @@ The reference PKI 2.0 implementation in OpenWiFi was written for monolithic embe
     - `GET /.well-known/est/cacerts`.
     - Accept: `application/pkcs7-mime; smime-type=certs-only`.
     - Decode Base64 payload and unpack PKCS#7 bundle.
-    - **Trust-Anchor Invariant (Authoritative Roots vs. Intermediates):** Downloaded CA certificates from `/cacerts` must **never** be automatically promoted to trusted root anchors. They are treated strictly as **candidate intermediate certificates** (`VerifyOptions.Intermediates`). The authoritative trust anchors remain the pre-provisioned, pinned root certificates in `/etc/olg/ca-bundle/insta.pem` (or `openlan.pem`). The candidate intermediate certificates are appended with `/etc/olg/ca-bundle/openlan.pem` into `operational.ca` only after validating the certificate path back to the pinned root anchors.
+    - **Trust-Anchor Invariant (Authoritative Roots vs. Intermediates):** Downloaded CA certificates from `/cacerts` must **never** be automatically promoted to trusted root anchors. They are treated strictly as **candidate intermediate certificates** (`VerifyOptions.Intermediates`). The authoritative trust anchors remain the manually provisioned root certificates in `/etc/olg/factory/birth.ca` (or an explicitly provisioned operational root bundle). The candidate intermediate certificates are persisted into `operational.ca` only after validating the certificate path back to the manually provisioned trust anchors.
 * **REQ-OLG-EST-04.5 (Enrollment Authentication Contract):**
   * **`simpleenroll` (Initial Enrollment):** mTLS authenticated strictly using the **Birth Certificate** (`birth.crt`) and private key.
   * **`simplereenroll` (Renewal):** mTLS authenticated strictly using the **current, active Operational Certificate** (`operational.pem`) and private key.
@@ -964,11 +965,11 @@ The reference PKI 2.0 implementation in OpenWiFi was written for monolithic embe
 ├── factory/                    # Mode 0700 root:root (Mounted from LABEL=OLG_CERTS, ro)
 │   ├── birth.key               # Factory Private Key (0400 root:root, permanent)
 │   ├── birth.crt               # Factory Birth Certificate (0444 root:root, permanent)
+│   ├── birth.ca                # Manually provisioned CA trust bundle (0444 root:root, permanent)
+│   ├── serial.txt              # Authoritative device serial (0444 root:root)
 │   ├── manifest.json           # Authoritative Hardware Manifest (0444 root:root)
 │   └── manifest.sig            # Detached signature from Manufacturing Root (0444 root:root)
-├── ca-bundle/                  # Mode 0755 root:root (Root CA anchors)
-│   ├── insta.pem               # OpenLAN Root CA bundle (0644 root:root)
-│   ├── openlan.pem             # Legacy TIP CA bundle (0644 root:root)
+├── ca-bundle/                  # Mode 0755 root:root (Manufacturing verification key only; no provider CA certs in ISO)
 │   └── manufacturing_root.pub  # Manufacturing manifest public key (0644 root:root)
 ├── device-certs/               # Mode 0755 root:root (VirtIO-FS & Docker Export Directory, RO to guests)
 │   ├── operational.pem         # Actively provisioned operational cert (0644 root:root)
@@ -1028,7 +1029,7 @@ The reference PKI 2.0 implementation in OpenWiFi was written for monolithic embe
        `operational.pem.tmp`, `operational.ca.tmp`, `key.pem.tmp`.
      - **Mandatory Pre-Installation Cryptographic & Attribute Validation:** Prior to modifying the transaction journal or active certificates, the lifecycle manager performs strict validation on candidate files using native Go `crypto` and `crypto/x509`:
        1. **Algorithm-Independent Keypair Matching:** Derives the expected public key from `key.pem.tmp` via `crypto.Signer.Public()` and compares against candidate certificate `PublicKey` via standard public-key equality (`*rsa.PublicKey.Equal()` / `*ecdsa.PublicKey.Equal()` or DER-encoded `SubjectPublicKeyInfo` equality via `x509.MarshalPKIXPublicKey`). Supports both RSA (2048/4096-bit) and ECDSA (NIST P-256 / secp256r1). RSA-only modulus matching (`openssl rsa -modulus`) is prohibited.
-       2. **Authoritative Pinned Root Verification:** Evaluates certificate path validation using native Go `x509.Certificate.Verify` with `VerifyOptions.Roots` loaded strictly from the pre-provisioned, pinned trust root `/etc/olg/ca-bundle/insta.pem` (or `openlan.pem`). Material in `operational.ca.tmp` is treated strictly as candidate intermediates in `VerifyOptions.Intermediates`. Verification must establish a cryptographically valid path back to the pinned root; untrusted CAs delivered via EST `/cacerts` are rejected immediately.
+       2. **Authoritative Pinned Root Verification:** Evaluates certificate path validation using native Go `x509.Certificate.Verify` with `VerifyOptions.Roots` loaded strictly from the manually provisioned trust root `/etc/olg/factory/birth.ca` (or an explicitly provisioned operational root bundle). Material in `operational.ca.tmp` is treated strictly as candidate intermediates in `VerifyOptions.Intermediates`. Verification must establish a cryptographically valid path back to the pinned root; untrusted CAs delivered via EST `/cacerts` are rejected immediately.
        3. **Key Usage & EKU check:** Verifies `KeyUsage` contains `digitalSignature` (and `keyEncipherment` if RSA), and `ExtendedKeyUsage` contains `clientAuth` (`x509.ExtKeyUsageClientAuth`).
        4. **Validity window check:** `notBefore <= current_time < notAfter`.
        5. **Subject CN check:** Subject `CN` matches authoritative device serial from `manifest.json`.
@@ -1078,9 +1079,10 @@ The reference PKI 2.0 implementation in OpenWiFi was written for monolithic embe
   ```yaml
   pki2:
     enabled: true
-    trust_bundles:
-      insta_ca: "config/ca-bundle/insta.pem"
-      openlan_ca: "config/ca-bundle/openlan.pem"
+    factory:
+      provisioning_mode: manual
+      mount_path: "/etc/olg/factory"
+      birth_ca_file: "/etc/olg/factory/birth.ca"
     est:
       default_prod_server: "est.certificates.open-lan.org:443"
       default_qa_server: "qaest.certificates.open-lan.org:8001"
@@ -1114,9 +1116,6 @@ olg-ubuntu-orchestrator/
 │   ├── pki2_client.go              # [NEW] RFC 7030 EST client (simpleenroll, simplereenroll, cacerts)
 │   └── pki2_discovery.go           # [NEW] Multi-source cloud discovery daemon & FSM
 ├── config/
-│   ├── ca-bundle/                  # [NEW] Root trust bundles
-│   │   ├── insta.pem               # TIP / Insta Root CA
-│   │   └── openlan.pem             # OpenLAN Interop CA
 │   ├── ucentral_client_template.json # [Existing] Dynamic /etc/olg/device-certs/ consumer
 │   └── docker-compose.yml          # [Existing] ucentral-client mounting device-certs:ro
 ├── scripts/

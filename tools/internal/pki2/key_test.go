@@ -90,6 +90,7 @@ func TestParseAndLoadPrivateKeySupportedAndRejected(t *testing.T) {
 		[]byte(""),
 		[]byte("not pem"),
 		append(append([]byte{}, rsa2048PKCS1...), []byte("extra")...),
+		append([]byte("leading garbage\n"), rsa2048PKCS1...),
 		rsa1024PEM,
 		ec384PEM,
 		edPEM,

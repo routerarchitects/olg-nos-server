@@ -43,6 +43,13 @@ func TestLoadAndParseCertificatePEM(t *testing.T) {
 	if _, _, err := ParseCertificatePEM(append(leafPEM, []byte("trailing")...)); err == nil {
 		t.Fatal("expected error for trailing non-PEM bytes")
 	}
+	if _, _, err := ParseCertificatePEM(append([]byte("leading garbage\n"), leafPEM...)); err == nil {
+		t.Fatal("expected error for leading non-PEM bytes")
+	}
+	interBlockGarbage := bytes.Join([][]byte{leafPEM, []byte("inter-block garbage"), inter.PEM}, []byte("\n"))
+	if _, _, err := ParseCertificatePEM(interBlockGarbage); err == nil {
+		t.Fatal("expected error for inter-block non-PEM bytes")
+	}
 }
 
 func TestVerifyCertificateExpiry(t *testing.T) {
