@@ -42,11 +42,22 @@ func TestValidateCertificateProfilesRSAAndECDSA(t *testing.T) {
 		Profile:        ProfileBirth,
 		Leaf:           birthRSA,
 		Trust:          bundle,
-		PrivateKey:     rsaKey,
 		ExpectedSerial: "08:97:98:EE:B4:50",
 		Now:            now,
 	}); err != nil {
-		t.Fatalf("valid RSA Birth certificate rejected: %v", err)
+		t.Fatalf("certificate-only RSA Birth validation rejected: %v", err)
+	}
+	if err := ValidateCredentials(CredentialValidationOptions{
+		ValidationOptions: ValidationOptions{
+			Profile:        ProfileBirth,
+			Leaf:           birthRSA,
+			Trust:          bundle,
+			ExpectedSerial: "08:97:98:EE:B4:50",
+			Now:            now,
+		},
+		PrivateKey: rsaKey,
+	}); err != nil {
+		t.Fatalf("valid RSA Birth credentials rejected: %v", err)
 	}
 
 	ecKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -67,11 +78,23 @@ func TestValidateCertificateProfilesRSAAndECDSA(t *testing.T) {
 		Leaf:           opEC,
 		Intermediates:  []*x509.Certificate{caEC.Cert},
 		Trust:          bundle,
-		PrivateKey:     ecKey,
 		ExpectedSerial: "089798eeb450",
 		Now:            now,
 	}); err != nil {
-		t.Fatalf("valid ECDSA Operational certificate rejected: %v", err)
+		t.Fatalf("certificate-only ECDSA Operational validation rejected: %v", err)
+	}
+	if err := ValidateCredentials(CredentialValidationOptions{
+		ValidationOptions: ValidationOptions{
+			Profile:        ProfileOperational,
+			Leaf:           opEC,
+			Intermediates:  []*x509.Certificate{caEC.Cert},
+			Trust:          bundle,
+			ExpectedSerial: "089798eeb450",
+			Now:            now,
+		},
+		PrivateKey: ecKey,
+	}); err != nil {
+		t.Fatalf("valid ECDSA Operational credentials rejected: %v", err)
 	}
 
 	opECQA, _, _ := newTestLeaf(t, leafSpec{
@@ -90,7 +113,6 @@ func TestValidateCertificateProfilesRSAAndECDSA(t *testing.T) {
 		Leaf:           opECQA,
 		Intermediates:  []*x509.Certificate{caEC.Cert},
 		Trust:          qaBundle,
-		PrivateKey:     ecKey,
 		ExpectedSerial: "9602497672",
 		Now:            now,
 	}); err != nil {
@@ -150,7 +172,6 @@ func TestValidateCertificateLifetimeBoundaries(t *testing.T) {
 			Profile:        tc.profile,
 			Leaf:           cert,
 			Trust:          tc.bundle,
-			PrivateKey:     rsaKey,
 			ExpectedSerial: "089798eeb450",
 			Now:            now,
 		})
@@ -170,7 +191,6 @@ func TestValidateCertificateRejectsPolicyViolations(t *testing.T) {
 	}
 
 	rsaKey, _ := rsa.GenerateKey(rand.Reader, 2048)
-	otherKey, _ := rsa.GenerateKey(rand.Reader, 2048)
 	birthNB := now.Add(-time.Hour)
 	birthNA := birthNB.AddDate(15, 0, 0)
 	opNB := now.Add(-time.Hour)
@@ -291,10 +311,6 @@ func TestValidateCertificateRejectsPolicyViolations(t *testing.T) {
 			opts: ValidationOptions{Profile: ProfileBirth, Leaf: emptyOrgCert, Trust: bundle, ExpectedSerial: "089798eeb450", Now: now},
 		},
 		{
-			name: "mismatched private key",
-			opts: ValidationOptions{Profile: ProfileBirth, Leaf: validCert, Trust: bundle, PrivateKey: otherKey, ExpectedSerial: "089798eeb450", Now: now},
-		},
-		{
 			name: "CN mismatch",
 			opts: ValidationOptions{Profile: ProfileBirth, Leaf: validCert, Trust: bundle, ExpectedSerial: "aabbccddeeff", Now: now},
 		},
@@ -310,6 +326,92 @@ func TestValidateCertificateRejectsPolicyViolations(t *testing.T) {
 
 	for _, tc := range cases {
 		if err := ValidateCertificate(tc.opts); err == nil {
+			t.Fatalf("case %q unexpectedly succeeded", tc.name)
+		}
+	}
+}
+
+func TestValidateCredentialsRejections(t *testing.T) {
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	ca := newTestCA(t, "OpenLAN Prod Root CA", false, nil, now)
+	bundle, err := ParseCABundlePEM(ca.PEM, EnvProduction)
+	if err != nil {
+		t.Fatalf("ParseCABundlePEM: %v", err)
+	}
+
+	rsaKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+	otherKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+
+	nb := now.Add(-time.Hour)
+	na := nb.AddDate(15, 0, 0)
+	validCert, _, _ := newTestLeaf(t, leafSpec{
+		CN:        "089798eeb450",
+		NotBefore: nb,
+		NotAfter:  na,
+		KeyUsage:  x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKU:     []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		SigAlg:    x509.SHA256WithRSA,
+		SignerKey: rsaKey,
+		Parent:    ca,
+	})
+	badOrgCert, _, _ := newTestLeaf(t, leafSpec{
+		CN:           "089798eeb450",
+		Organization: []string{"Rogue Org"},
+		NotBefore:    nb,
+		NotAfter:     na,
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKU:        []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		SigAlg:       x509.SHA256WithRSA,
+		SignerKey:    rsaKey,
+		Parent:       ca,
+	})
+
+	cases := []struct {
+		name string
+		opts CredentialValidationOptions
+	}{
+		{
+			name: "missing private key",
+			opts: CredentialValidationOptions{
+				ValidationOptions: ValidationOptions{
+					Profile:        ProfileBirth,
+					Leaf:           validCert,
+					Trust:          bundle,
+					ExpectedSerial: "089798eeb450",
+					Now:            now,
+				},
+			},
+		},
+		{
+			name: "mismatched private key",
+			opts: CredentialValidationOptions{
+				ValidationOptions: ValidationOptions{
+					Profile:        ProfileBirth,
+					Leaf:           validCert,
+					Trust:          bundle,
+					ExpectedSerial: "089798eeb450",
+					Now:            now,
+				},
+				PrivateKey: otherKey,
+			},
+		},
+		{
+			name: "invalid certificate with matching key",
+			opts: CredentialValidationOptions{
+				ValidationOptions: ValidationOptions{
+					Profile:        ProfileBirth,
+					Leaf:           badOrgCert,
+					Trust:          bundle,
+					ExpectedSerial: "089798eeb450",
+					Now:            now,
+				},
+				PrivateKey: rsaKey,
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		if err := ValidateCredentials(tc.opts); err == nil {
 			t.Fatalf("case %q unexpectedly succeeded", tc.name)
 		}
 	}

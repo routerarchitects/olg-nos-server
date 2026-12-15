@@ -132,7 +132,14 @@ func VerifyCertificateExpiry(cert *x509.Certificate, now time.Time) error {
 	return nil
 }
 
-// VerifyCertificateChain validates the leaf certificate against roots using optional intermediates at time now.
+// VerifyCertificateChain validates the leaf certificate chain against roots using optional intermediates at time now.
+//
+// This performs X.509 path validation for client authentication (which per Go's x509.Verify
+// permits leaves with no EKU extension or anyExtendedKeyUsage) rather than complete OLG
+// device certificate profile validation. Callers validating OLG Birth or Operational
+// device certificates must use ValidateCertificate() or, for complete local credentials,
+// ValidateCredentials(), which additionally enforce explicit clientAuth EKU, KeyUsage,
+// Organization, lifetime bounds, and serial identity binding.
 func VerifyCertificateChain(leaf *x509.Certificate, intermediates []*x509.Certificate, roots *x509.CertPool, now time.Time) ([][]*x509.Certificate, error) {
 	if leaf == nil {
 		return nil, errors.New("pki2: leaf certificate is nil")

@@ -26,16 +26,22 @@ var DefaultAllowedOrganizations = []string{
 	"Telecom Infra Project",
 }
 
-// ValidationOptions configures end-to-end device certificate profile validation.
+// ValidationOptions configures certificate-only REQ-OLG-PKI-01 profile validation.
 type ValidationOptions struct {
 	Profile              CertificateProfile
 	Leaf                 *x509.Certificate
 	Intermediates        []*x509.Certificate
 	Trust                *TrustBundle
-	PrivateKey           crypto.Signer // Optional; verified for correspondence if provided
-	ExpectedSerial       string        // Required; verified against Subject CN
-	AllowedOrganizations []string      // Optional override; defaults to DefaultAllowedOrganizations
-	Now                  time.Time     // Optional; defaults to time.Now().UTC()
+	ExpectedSerial       string    // Required; verified against Subject CN
+	AllowedOrganizations []string  // Optional override; defaults to DefaultAllowedOrganizations
+	Now                  time.Time // Optional; defaults to time.Now().UTC()
+}
+
+// CredentialValidationOptions configures complete local credential validation,
+// requiring both certificate profile validation and private-key correspondence.
+type CredentialValidationOptions struct {
+	ValidationOptions
+	PrivateKey crypto.Signer // Required; verified against Leaf.PublicKey
 }
 
 // ValidateSignatureAlgorithm verifies that cert uses SHA-256 or SHA-384 with RSA or ECDSA.
@@ -153,7 +159,9 @@ func ValidateCertificateLifetime(cert *x509.Certificate, profile CertificateProf
 	}
 }
 
-// ValidateCertificate performs complete REQ-OLG-PKI-01 validation for Birth or Operational certificates.
+// ValidateCertificate performs certificate-only REQ-OLG-PKI-01 validation
+// (trust chain, validity, profile, identity, key usage) without checking private-key correspondence.
+// Callers verifying local credentials must use ValidateCredentials.
 func ValidateCertificate(opts ValidationOptions) error {
 	if opts.Profile != ProfileBirth && opts.Profile != ProfileOperational {
 		return fmt.Errorf("pki2: unsupported certificate profile %q", opts.Profile)
@@ -191,11 +199,6 @@ func ValidateCertificate(opts ValidationOptions) error {
 	if err := VerifyCertificateSerial(opts.Leaf, opts.ExpectedSerial); err != nil {
 		return err
 	}
-	if opts.PrivateKey != nil {
-		if err := VerifyKeyPairMatch(opts.Leaf, opts.PrivateKey); err != nil {
-			return err
-		}
-	}
 	now := opts.Now
 	if now.IsZero() {
 		now = time.Now().UTC()
@@ -204,4 +207,16 @@ func ValidateCertificate(opts ValidationOptions) error {
 		return err
 	}
 	return nil
+}
+
+// ValidateCredentials performs complete credential validation: it requires a non-nil
+// PrivateKey, validates the certificate via ValidateCertificate, and verifies keypair correspondence.
+func ValidateCredentials(opts CredentialValidationOptions) error {
+	if opts.PrivateKey == nil {
+		return errors.New("pki2: private key is required for credential validation")
+	}
+	if err := ValidateCertificate(opts.ValidationOptions); err != nil {
+		return err
+	}
+	return VerifyKeyPairMatch(opts.Leaf, opts.PrivateKey)
 }

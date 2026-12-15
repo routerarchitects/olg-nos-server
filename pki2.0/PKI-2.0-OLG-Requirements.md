@@ -128,8 +128,8 @@ The reference PKI 2.0 implementation in OpenWiFi was written for monolithic embe
   * Production and QA/Demo/Staging environments must remain strictly isolated: certificates issued under QA/Demo/Staging CAs must be rejected in Production trust contexts and vice versa.
   * Manufacturing manifest verification relies on an independent manufacturing authority verification key rather than device Birth/Operational CA chains.
 * **REQ-OLG-PKI-01.2 (Key & Signature Algorithms):** 
-  * Support RSA 2048/4096-bit and ECC NIST P-256 (secp256r1) keypairs.
-  * Hashing: SHA-256 or SHA-384. Default for factory key generation: RSA 2048 with SHA-256.
+  * For **Birth and Operational device certificates**, support RSA 2048/4096-bit and ECC NIST P-256 (secp256r1) keypairs, and SHA-256 or SHA-384 signatures (default for device key generation: RSA 2048 with SHA-256).
+  * Root and issuing CA certificates participating in the selected certificate path are validated under standard Go X.509 chain verification and the authorized trust-anchor policy without imposing device-specific key size, curve, or signature restrictions on the CA hierarchy (e.g., an otherwise valid RSA 3072 or ECDSA P-384 issuing CA is accepted).
 * **REQ-OLG-PKI-01.3 (Certificate Profiles & Key Usage):**
   * **Birth Certificate (`birth.crt`):**
     * `KeyUsage`: `digitalSignature, keyEncipherment` for RSA certificates; `digitalSignature` for ECDSA certificates.
