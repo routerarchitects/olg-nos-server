@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 )
@@ -23,13 +24,15 @@ type HardwareInspector interface {
 	Inspect(wanPCI string) (HardwareIdentity, error)
 }
 
-// SysfsHardwareInspector reads real hardware identity from Linux /sys and /proc.
+// SysfsHardwareInspector reads real hardware identity from Linux /sys, /proc,
+// and ethtool -P (permanent burned-in MAC).
 type SysfsHardwareInspector struct {
-	SysRoot  string // defaults to "/sys"
-	ProcRoot string // defaults to "/proc"
+	SysRoot       string                               // defaults to "/sys"
+	ProcRoot      string                               // defaults to "/proc"
+	PermMACLookup func(ifname string) (string, error) // defaults to ethtool -P
 }
 
-// Inspect reads the WAN PCI driver, live permanent/sysfs MAC (when not on vfio-pci),
+// Inspect reads the WAN PCI driver, permanent burned-in WAN MAC (when not on vfio-pci),
 // DMI chassis UUID/serial, and Linux boot_id.
 func (s SysfsHardwareInspector) Inspect(wanPCI string) (HardwareIdentity, error) {
 	sysRoot := s.SysRoot
@@ -39,6 +42,10 @@ func (s SysfsHardwareInspector) Inspect(wanPCI string) (HardwareIdentity, error)
 	procRoot := s.ProcRoot
 	if procRoot == "" {
 		procRoot = "/proc"
+	}
+	permLookup := s.PermMACLookup
+	if permLookup == nil {
+		permLookup = ethtoolPermMAC
 	}
 
 	var hw HardwareIdentity
@@ -62,15 +69,40 @@ func (s SysfsHardwareInspector) Inspect(wanPCI string) (HardwareIdentity, error)
 		if hw.WANDriver != "vfio-pci" {
 			netDir := filepath.Join(devDir, "net")
 			if entries, err := os.ReadDir(netDir); err == nil && len(entries) > 0 {
-				addrPath := filepath.Join(netDir, entries[0].Name(), "address")
-				if macBytes, err := os.ReadFile(addrPath); err == nil {
-					hw.WANMAC = strings.TrimSpace(string(macBytes))
+				ifname := entries[0].Name()
+				permMAC, err := permLookup(ifname)
+				if err != nil {
+					return hw, fmt.Errorf("pki2: read permanent WAN MAC for %q: %w", ifname, err)
 				}
+				hw.WANMAC = permMAC
 			}
 		}
 	}
 
 	return hw, nil
+}
+
+func ethtoolPermMAC(ifname string) (string, error) {
+	out, err := exec.Command("ethtool", "-P", ifname).Output()
+	if err != nil {
+		return "", fmt.Errorf("ethtool -P %s: %w", ifname, err)
+	}
+	return parseEthtoolPermMAC(string(out))
+}
+
+func parseEthtoolPermMAC(output string) (string, error) {
+	for _, line := range strings.Split(output, "\n") {
+		trimmed := strings.TrimSpace(line)
+		const prefix = "Permanent address:"
+		if strings.HasPrefix(trimmed, prefix) {
+			raw := strings.TrimSpace(strings.TrimPrefix(trimmed, prefix))
+			if raw == "" || strings.EqualFold(raw, "not set") {
+				return "", errors.New("permanent MAC address is not set")
+			}
+			return NormalizeMAC(raw)
+		}
+	}
+	return "", fmt.Errorf("unexpected ethtool -P output %q", strings.TrimSpace(output))
 }
 
 // NormalizeMAC validates a MAC address (12 hex digits or 6 two-hex octets with ':' or '-')

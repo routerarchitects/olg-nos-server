@@ -850,6 +850,10 @@ if [ "$PKI2_ENABLED" != "true" ]; then
   fi
 else
   log_info "PKI 2.0 enabled: skipping legacy cloud certificate migration."
+  # Ensure ucentral-client is not running prior to PKI 2.0 factory identity verification
+  if [ -f "$OPT_OLG_DIR/docker-compose.yml" ]; then
+    docker compose -f "$OPT_OLG_DIR/docker-compose.yml" stop ucentral-client 2>/dev/null || true
+  fi
 fi
 
 # Ensure device-certs directory is accessible (0755 root:root)
@@ -980,7 +984,10 @@ if [ -n "${HARDWARE_PROFILE:-}" ] && [ -f "$HARDWARE_PROFILE" ]; then
   fi
 fi
 
-cat <<EOF > /etc/ucentral/interface_map.json.tmp
+if [ "$PKI2_ENABLED" = "true" ] && [ "$PKI2_FACTORY_VERIFIED" != "true" ]; then
+  log_error "PKI 2.0 factory verification failed: preserving existing $INTERFACE_MAP_FILE untouched (tamper/diagnostic evidence retained)."
+else
+  cat <<EOF > /etc/ucentral/interface_map.json.tmp
 {
   "serial": "${SYS_SERIAL}",
   "allow_inferred_fallback": ${ALLOW_INF_FALLBACK},
@@ -989,14 +996,15 @@ cat <<EOF > /etc/ucentral/interface_map.json.tmp
   ]
 }
 EOF
-chmod 0644 /etc/ucentral/interface_map.json.tmp 2>/dev/null || true
-mv -f /etc/ucentral/interface_map.json.tmp "$INTERFACE_MAP_FILE"
-log_info "Reconciled interface map at $INTERFACE_MAP_FILE (serial: $SYS_SERIAL) [OK]."
+  chmod 0644 /etc/ucentral/interface_map.json.tmp 2>/dev/null || true
+  mv -f /etc/ucentral/interface_map.json.tmp "$INTERFACE_MAP_FILE"
+  log_info "Reconciled interface map at $INTERFACE_MAP_FILE (serial: $SYS_SERIAL) [OK]."
 
-# Synchronize interface map to guest secrets for VyOS interface reconciliation
-cp -f "$INTERFACE_MAP_FILE" "$GUEST_SECRETS_DIR/interface_map.json"
-chmod 0644 "$GUEST_SECRETS_DIR/interface_map.json" 2>/dev/null || true
-log_info "Synchronized interface map to guest secrets at $GUEST_SECRETS_DIR/interface_map.json [OK]."
+  # Synchronize interface map to guest secrets for VyOS interface reconciliation
+  cp -f "$INTERFACE_MAP_FILE" "$GUEST_SECRETS_DIR/interface_map.json"
+  chmod 0644 "$GUEST_SECRETS_DIR/interface_map.json" 2>/dev/null || true
+  log_info "Synchronized interface map to guest secrets at $GUEST_SECRETS_DIR/interface_map.json [OK]."
+fi
 
 cat <<EOF > "$GUEST_SECRETS_DIR/agent.env"
 NATS_SERVER=tls://192.168.254.2:4222
