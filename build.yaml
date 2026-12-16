@@ -12,13 +12,6 @@ appliance:
   # Can be overridden via CLI flags '--dev' or '--production'.
   build_mode: "dev"
 
-# PKI 2.0 Lifecycle & Factory Identity Configuration (Phase 2+)
-# No Birth Certificate, private key, or provider CA bundle may be embedded here.
-pki2:
-  enabled: false # Set true to enforce PKI 2.0 factory identity verification on boot
-  environment: "development" # Allowed: production | qa | development
-  est_url: "https://est.lab.example.com:8001"
-
 # ------------------------------------------------------------------------------
 # VyOS Router VM Components
 # Each binary is built (with optional patches) and injected into vyos-golden.qcow2

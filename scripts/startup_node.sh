@@ -809,9 +809,24 @@ cp -f "$CERTS_DIR/ca.crt" "$GUEST_SECRETS_DIR/ca.crt" 2>/dev/null || true
 # Sync cloud TLS certs only when PKI 2.0 gating is disabled (legacy mode)
 PKI2_CONFIG_FILE="${PKI2_CONFIG_FILE:-$ETC_OLG_DIR/pki2.json}"
 PKI2_ENABLED="false"
+PKI2_CONFIG_CORRUPT="false"
+if [ -f "$PKI2_CONFIG_FILE" ]; then
+  if ! jq empty "$PKI2_CONFIG_FILE" >/dev/null 2>&1; then
+    log_error "PKI 2.0 config '$PKI2_CONFIG_FILE' contains invalid JSON; failing closed and blocking cloud onboarding."
+    PKI2_ENABLED="true"
+    PKI2_CONFIG_CORRUPT="true"
+  else
+    pki2_cfg_enabled=$(jq -r 'if has("enabled") then (.enabled | tostring) else "false" end' "$PKI2_CONFIG_FILE" 2>/dev/null || echo "invalid")
+    if [ "$pki2_cfg_enabled" = "true" ]; then
+      PKI2_ENABLED="true"
+    elif [ "$pki2_cfg_enabled" != "false" ]; then
+      log_error "PKI 2.0 config '$PKI2_CONFIG_FILE' has invalid .enabled value '$pki2_cfg_enabled'; failing closed and blocking cloud onboarding."
+      PKI2_ENABLED="true"
+      PKI2_CONFIG_CORRUPT="true"
+    fi
+  fi
+fi
 if [ "${OLG_PKI2_ENABLED:-}" = "true" ]; then
-  PKI2_ENABLED="true"
-elif [ -f "$PKI2_CONFIG_FILE" ] && [ "$(jq -r '.enabled // false' "$PKI2_CONFIG_FILE" 2>/dev/null || echo false)" = "true" ]; then
   PKI2_ENABLED="true"
 fi
 PKI2_FACTORY_VERIFIED="false"
