@@ -4,7 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
-log_info() { :; }
+log_info() { echo "[INFO] $*"; }
 log_error() { echo "ERR: $*" >&2; }
 
 # shellcheck source=../lib/pki2.sh
@@ -65,6 +65,10 @@ done
 
 if pki2_should_write_interface_map "corrupt" "false"; then
   echo "FAIL: corrupt PKI2 config must preserve interface_map.json" >&2
+  exit 1
+fi
+if pki2_should_write_interface_map "corrupt" "true"; then
+  echo "FAIL: corrupt PKI2 mode must fail closed even if factory_verified=true" >&2
   exit 1
 fi
 

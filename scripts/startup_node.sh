@@ -875,12 +875,14 @@ mkdir -p /etc/ucentral
 INTERFACE_MAP_FILE="/etc/ucentral/interface_map.json"
 
 SYS_SERIAL=""
-if [ "$PKI2_MODE" != "disabled" ]; then
+if [ "$PKI2_MODE" = "enabled" ]; then
   if SYS_SERIAL=$(pki2_verify_factory "$PKI2_BIN" "$PKI2_CONFIG_FILE" "${WAN_PCI:-}" "$INTERFACE_MAP_FILE"); then
     PKI2_VERIFIED="true"
   else
     SYS_SERIAL=""
   fi
+elif [ "$PKI2_MODE" != "disabled" ]; then
+  log_error "PKI 2.0 config state is '$PKI2_MODE': skipping factory verification and blocking cloud onboarding."
 else
   if [ -f "$INTERFACE_MAP_FILE" ] && jq empty "$INTERFACE_MAP_FILE" 2>/dev/null && [ -n "$(jq -r '.serial // empty' "$INTERFACE_MAP_FILE" 2>/dev/null)" ]; then
     SYS_SERIAL=$(jq -r '.serial' "$INTERFACE_MAP_FILE")

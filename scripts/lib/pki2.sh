@@ -83,14 +83,14 @@ pki2_verify_factory() {
     return 1
   fi
 
-  log_info "Running PKI 2.0 factory identity verification via $bin_path..."
+  log_info "Running PKI 2.0 factory identity verification via $bin_path..." >&2
   local err_file out_json err_msg serial
   err_file=$(mktemp)
   if out_json=$("$bin_path" --mode verify-factory --host-config "$cfg_file" --wan-pci "$wan_pci" --interface-map "$iface_map" --output json 2>"$err_file"); then
     rm -f "$err_file"
     serial=$(jq -r '.serial // empty' <<< "$out_json" 2>/dev/null || true)
     if [ -n "$serial" ]; then
-      log_info "PKI 2.0 factory identity verified (serial: $serial) [OK]."
+      log_info "PKI 2.0 factory identity verified (serial: $serial) [OK]." >&2
       printf '%s\n' "$serial"
       return 0
     fi
@@ -106,15 +106,23 @@ pki2_verify_factory() {
 }
 
 # pki2_should_write_interface_map <pki2_mode> <factory_verified>
-# Returns 0 if interface_map.json may be written, 1 if existing file must be preserved.
+# Returns 0 only for disabled (legacy) or enabled+verified; 1 otherwise.
 pki2_should_write_interface_map() {
   local pki2_mode="${1:-disabled}"
   local factory_verified="${2:-false}"
 
-  if [ "$pki2_mode" != "disabled" ] && [ "$factory_verified" != "true" ]; then
-    return 1
-  fi
-  return 0
+  case "$pki2_mode" in
+    disabled)
+      return 0
+      ;;
+    enabled)
+      [ "$factory_verified" = "true" ]
+      return $?
+      ;;
+    *)
+      return 1
+      ;;
+  esac
 }
 
 # pki2_apply_ucentral_lifecycle <compose_file> <pki2_mode> <factory_verified>
@@ -123,11 +131,11 @@ pki2_apply_ucentral_lifecycle() {
   local pki2_mode="${2:-disabled}"
   local factory_verified="${3:-false}"
 
-  if [ "$pki2_mode" != "disabled" ] && [ "$factory_verified" != "true" ]; then
-    log_error "PKI 2.0 factory verification failed: ucentral-client will NOT be started (cloud onboarding blocked)."
-    pki2_stop_ucentral_client "$compose_file"
-    return 0
+  if pki2_should_write_interface_map "$pki2_mode" "$factory_verified"; then
+    docker compose -f "$compose_file" up -d ucentral-client
+    return $?
   fi
 
-  docker compose -f "$compose_file" up -d ucentral-client
+  log_error "PKI 2.0 factory verification failed ($pki2_mode): ucentral-client will NOT be started (cloud onboarding blocked)."
+  pki2_stop_ucentral_client "$compose_file"
 }
