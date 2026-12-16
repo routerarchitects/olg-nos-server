@@ -153,7 +153,7 @@ func VerifyFactory(opts FactoryVerificationOptions) (*FactoryVerificationResult,
 		return nil, err
 	}
 
-	vfioRestart, pendingRecord, err := verifyFactoryHardware(manifest, manifestSHA, opts.WANPCI, paths.bootRecord, inspector)
+	vfioRestart, pendingRecord, err := verifyFactoryHardware(manifest, manifestSHA, opts.WANPCI, paths.bootRecord, opts.CheckOwnership, inspector)
 	if err != nil {
 		return nil, err
 	}
@@ -267,7 +267,7 @@ func verifyBirthCredentials(paths factoryPaths, manifest *FactoryManifest, hostE
 		},
 		PrivateKey: birthKey,
 	}); err != nil {
-		if err := VerifyKeyPairMatch(leaf, birthKey); err != nil {
+		if errors.Is(err, ErrKeyPairMismatch) {
 			return newFactoryError(ErrCodeKeyMismatch, err)
 		}
 		return newFactoryError(ErrCodeCertInvalid, err)
@@ -286,14 +286,14 @@ func verifyBirthCredentials(paths factoryPaths, manifest *FactoryManifest, hostE
 	return nil
 }
 
-func verifyFactoryHardware(manifest *FactoryManifest, manifestSHA, wanPCI, bootRecordPath string, inspector HardwareInspector) (bool, *BootVerificationRecord, error) {
+func verifyFactoryHardware(manifest *FactoryManifest, manifestSHA, wanPCI, bootRecordPath string, checkOwnership bool, inspector HardwareInspector) (bool, *BootVerificationRecord, error) {
 	hw, err := inspector.Inspect(wanPCI)
 	if err != nil {
 		return false, nil, newFactoryError(ErrCodeHardwareMismatch, err)
 	}
 
 	if hw.WANDriver == "vfio-pci" {
-		rec, err := LoadBootVerificationRecord(bootRecordPath)
+		rec, err := LoadBootVerificationRecord(bootRecordPath, checkOwnership)
 		if err != nil {
 			return true, nil, newFactoryError(ErrCodeBootRecordInvalid, err)
 		}

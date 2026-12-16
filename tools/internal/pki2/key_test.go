@@ -9,6 +9,7 @@ import (
 	"crypto/rsa"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"testing"
 	"time"
 )
@@ -150,6 +151,11 @@ func TestVerifyKeyPairMatch(t *testing.T) {
 		err := VerifyKeyPairMatch(tc.cert, tc.key)
 		if (err != nil) != tc.wantErr {
 			t.Fatalf("%s: err=%v, wantErr=%v", tc.name, err, tc.wantErr)
+		}
+		if tc.name == "mismatched RSA" || tc.name == "mismatched ECDSA" || tc.name == "cross algorithm" {
+			if !errors.Is(err, ErrKeyPairMismatch) {
+				t.Fatalf("%s: expected errors.Is(err, ErrKeyPairMismatch), got %v", tc.name, err)
+			}
 		}
 	}
 }

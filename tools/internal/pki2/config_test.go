@@ -52,6 +52,7 @@ func TestLoadPKI2Config(t *testing.T) {
 		{name: "null environment when enabled", body: `{"enabled":true,"environment":null}`},
 		{name: "invalid environment", body: `{"enabled":true,"environment":"bogus"}`},
 		{name: "duplicate key", body: `{"enabled":true,"enabled":false,"environment":"production"}`},
+		{name: "case-conflicting duplicate key", body: `{"enabled":true,"Enabled":false,"environment":"production"}`},
 		{name: "unknown field", body: `{"enabled":true,"environment":"production","extra":1}`},
 		{name: "trailing json", body: `{"enabled":false}{}`},
 		{name: "non-https est_url", body: `{"enabled":true,"environment":"production","est_url":"http://est.example.com"}`},

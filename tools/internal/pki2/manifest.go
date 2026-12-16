@@ -223,7 +223,7 @@ func checkJSONValueNoDupes(dec *json.Decoder, tok json.Token) error {
 	}
 	switch delim {
 	case '{':
-		seen := make(map[string]struct{})
+		seen := make(map[string]string)
 		for dec.More() {
 			kTok, err := dec.Token()
 			if err != nil {
@@ -233,10 +233,11 @@ func checkJSONValueNoDupes(dec *json.Decoder, tok json.Token) error {
 			if !ok {
 				return errors.New("expected JSON object key")
 			}
-			if _, dup := seen[key]; dup {
-				return fmt.Errorf("duplicate JSON key %q", key)
+			lowerKey := strings.ToLower(key)
+			if prev, dup := seen[lowerKey]; dup {
+				return fmt.Errorf("duplicate or case-conflicting JSON key %q (conflicts with %q)", key, prev)
 			}
-			seen[key] = struct{}{}
+			seen[lowerKey] = key
 			vTok, err := dec.Token()
 			if err != nil {
 				return err

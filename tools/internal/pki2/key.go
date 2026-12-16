@@ -13,6 +13,9 @@ import (
 	"strings"
 )
 
+// ErrKeyPairMismatch indicates a certificate's public key does not correspond to the private key.
+var ErrKeyPairMismatch = errors.New("pki2: certificate public key does not match private key")
+
 // LoadPrivateKeyFile reads and parses a PEM-encoded RSA or ECDSA private key from disk.
 func LoadPrivateKeyFile(path string) (crypto.Signer, error) {
 	if strings.TrimSpace(path) == "" {
@@ -115,7 +118,7 @@ func VerifyKeyPairMatch(cert *x509.Certificate, key crypto.Signer) error {
 		return fmt.Errorf("pki2: marshal private key public key: %w", err)
 	}
 	if !bytes.Equal(certSPKI, keySPKI) {
-		return errors.New("pki2: certificate public key does not match private key")
+		return ErrKeyPairMismatch
 	}
 	return nil
 }

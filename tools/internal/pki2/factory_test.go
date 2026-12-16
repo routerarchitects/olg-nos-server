@@ -318,6 +318,67 @@ func TestVerifyFactoryFailureCases(t *testing.T) {
 		_, err := VerifyFactory(fx.opts(EnvProduction))
 		assertFactoryCode(t, err, ErrCodeManifestInvalid)
 	})
+
+	t.Run("mismatched private key with valid cert returns FACTORY_KEY_MISMATCH", func(t *testing.T) {
+		fx := newFactoryFixture(t, false, "production")
+		otherKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+		otherPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(otherKey)})
+		kPath := filepath.Join(fx.factoryDir, "birth.key")
+		_ = os.Chmod(kPath, 0o600)
+		writeRO(t, kPath, otherPEM, 0o400)
+		_, err := VerifyFactory(fx.opts(EnvProduction))
+		assertFactoryCode(t, err, ErrCodeKeyMismatch)
+	})
+
+	t.Run("invalid cert with matching key returns FACTORY_CERT_INVALID", func(t *testing.T) {
+		fx := newFactoryFixture(t, false, "production")
+		rsaKey := fx.leafKey.(*rsa.PrivateKey)
+		badOrgLeaf, _, badOrgPEM := newTestLeaf(t, leafSpec{
+			CN:           "089798eeb450",
+			Organization: []string{"Rogue Org"},
+			NotBefore:    fx.now.Add(-time.Hour),
+			NotAfter:     fx.now.Add(-time.Hour).AddDate(15, 0, 0),
+			KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+			ExtKU:        []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+			SigAlg:       x509.SHA256WithRSA,
+			SignerKey:    rsaKey,
+			Parent:       fx.ca,
+		})
+		pubFP, _ := PublicKeyFingerprint(badOrgLeaf)
+		fx.manifest.BirthPublicKeyFingerprint = pubFP
+		fx.writeSignedManifest(t, fx.manifest)
+		cPath := filepath.Join(fx.factoryDir, "birth.crt")
+		_ = os.Chmod(cPath, 0o644)
+		writeRO(t, cPath, badOrgPEM, 0o444)
+		_, err := VerifyFactory(fx.opts(EnvProduction))
+		assertFactoryCode(t, err, ErrCodeCertInvalid)
+	})
+
+	t.Run("invalid cert AND mismatched key preserves FACTORY_CERT_INVALID without masking", func(t *testing.T) {
+		fx := newFactoryFixture(t, false, "production")
+		rsaKey := fx.leafKey.(*rsa.PrivateKey)
+		_, _, badOrgPEM := newTestLeaf(t, leafSpec{
+			CN:           "089798eeb450",
+			Organization: []string{"Rogue Org"},
+			NotBefore:    fx.now.Add(-time.Hour),
+			NotAfter:     fx.now.Add(-time.Hour).AddDate(15, 0, 0),
+			KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+			ExtKU:        []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+			SigAlg:       x509.SHA256WithRSA,
+			SignerKey:    rsaKey,
+			Parent:       fx.ca,
+		})
+		otherKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+		otherPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(otherKey)})
+		cPath := filepath.Join(fx.factoryDir, "birth.crt")
+		kPath := filepath.Join(fx.factoryDir, "birth.key")
+		_ = os.Chmod(cPath, 0o644)
+		_ = os.Chmod(kPath, 0o600)
+		writeRO(t, cPath, badOrgPEM, 0o444)
+		writeRO(t, kPath, otherPEM, 0o400)
+		_, err := VerifyFactory(fx.opts(EnvProduction))
+		assertFactoryCode(t, err, ErrCodeCertInvalid)
+	})
 }
 
 func TestFactoryVerificationHelpers(t *testing.T) {
@@ -342,7 +403,7 @@ func TestFactoryVerificationHelpers(t *testing.T) {
 		t.Fatalf("verifyBirthCredentials: %v", err)
 	}
 
-	vfioRestart, pending, err := verifyFactoryHardware(manifest, manifestSHA, "0000:02:00.0", paths.bootRecord, fx.inspector)
+	vfioRestart, pending, err := verifyFactoryHardware(manifest, manifestSHA, "0000:02:00.0", paths.bootRecord, false, fx.inspector)
 	if err != nil || vfioRestart || pending == nil {
 		t.Fatalf("verifyFactoryHardware cold boot: vfio=%v pending=%v err=%v", vfioRestart, pending, err)
 	}
