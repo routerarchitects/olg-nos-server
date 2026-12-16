@@ -143,6 +143,17 @@ func NormalizeMAC(raw string) (string, error) {
 		hex12[0:2], hex12[2:4], hex12[4:6], hex12[6:8], hex12[8:10], hex12[10:12]), nil
 }
 
+// SerialFromMAC converts a MAC address into the canonical OLG appliance serial:
+// 12 lowercase hexadecimal characters without separators (e.g. "08:97:98:EE:B4:50" -> "089798eeb450").
+// Rejects invalid, all-zero, broadcast, and non-MAC serial strings.
+func SerialFromMAC(mac string) (string, error) {
+	norm, err := NormalizeMAC(mac)
+	if err != nil {
+		return "", err
+	}
+	return strings.ReplaceAll(norm, ":", ""), nil
+}
+
 // IsPlaceholderDMI returns true when a DMI serial or UUID is empty or a generic OEM placeholder.
 func IsPlaceholderDMI(val string) bool {
 	trimmed := strings.TrimSpace(val)
@@ -193,11 +204,17 @@ func VerifyHardwareIdentity(manifest *FactoryManifest, hw HardwareIdentity) erro
 		return fmt.Errorf("pki2: WAN MAC mismatch: hardware %q, manifest %q", gotMAC, wantMAC)
 	}
 
-	// Ensure manifest.Serial matches WAN MAC when manifest.Serial is a MAC identity.
-	if macHex, err := NormalizeSerial(gotMAC); err == nil {
-		if isHex12(manifest.Serial) && manifest.Serial != macHex {
-			return fmt.Errorf("pki2: manifest serial %q does not match WAN MAC %q", manifest.Serial, macHex)
-		}
+	// Unconditionally require the authenticated manifest serial to match the verified permanent WAN MAC.
+	macSerial, err := SerialFromMAC(gotMAC)
+	if err != nil {
+		return fmt.Errorf("pki2: invalid hardware WAN MAC serial: %w", err)
+	}
+	wantSerial, err := SerialFromMAC(manifest.Serial)
+	if err != nil {
+		return fmt.Errorf("pki2: invalid manifest serial: %w", err)
+	}
+	if wantSerial != macSerial {
+		return fmt.Errorf("pki2: manifest serial %q does not match WAN MAC %q", manifest.Serial, macSerial)
 	}
 
 	if IsPlaceholderDMI(hw.ChassisUUID) {

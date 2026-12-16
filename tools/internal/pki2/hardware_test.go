@@ -116,3 +116,37 @@ func TestParseEthtoolPermMAC(t *testing.T) {
 		t.Fatal("expected unexpected output to fail")
 	}
 }
+
+func TestSerialFromMAC(t *testing.T) {
+	valid := []string{
+		"08:97:98:EE:B4:50",
+		"08-97-98-ee-b4-50",
+		" 089798EEB450 ",
+		"089798eeb450",
+	}
+	for _, in := range valid {
+		got, err := SerialFromMAC(in)
+		if err != nil {
+			t.Fatalf("SerialFromMAC(%q) failed: %v", in, err)
+		}
+		if got != "089798eeb450" {
+			t.Fatalf("SerialFromMAC(%q) = %q, want 089798eeb450", in, got)
+		}
+	}
+
+	invalid := []string{
+		"",
+		"00:00:00:00:00:00",
+		"ff:ff:ff:ff:ff:ff",
+		"FF:FF:FF:FF:FF:FF",
+		"9602497672",
+		"OLG-AP-00123",
+		"08:97:98:gg:b4:50",
+		"08:97-98:ee:b4:50",
+	}
+	for _, in := range invalid {
+		if got, err := SerialFromMAC(in); err == nil {
+			t.Fatalf("SerialFromMAC(%q) unexpectedly succeeded with %q", in, got)
+		}
+	}
+}

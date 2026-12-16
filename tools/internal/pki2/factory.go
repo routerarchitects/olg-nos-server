@@ -2,8 +2,6 @@ package pki2
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -86,8 +84,19 @@ type FactoryVerificationResult struct {
 	VFIORestart         bool   `json:"vfio_restart"`
 }
 
-// VerifyFactory executes the full Phase 2 REQ-OLG-MFG-02 verification pipeline.
-func VerifyFactory(opts FactoryVerificationOptions) (*FactoryVerificationResult, error) {
+type factoryPaths struct {
+	birthCrt    string
+	birthKey    string
+	birthCA     string
+	serial      string
+	manifest    string
+	manifestSig string
+	pubKey      string
+	bootRecord  string
+	ifaceMap    string
+}
+
+func resolveFactoryPaths(opts FactoryVerificationOptions) factoryPaths {
 	factoryDir := opts.FactoryDir
 	if strings.TrimSpace(factoryDir) == "" {
 		factoryDir = DefaultFactoryDir
@@ -104,178 +113,59 @@ func VerifyFactory(opts FactoryVerificationOptions) (*FactoryVerificationResult,
 	if strings.TrimSpace(ifaceMapPath) == "" {
 		ifaceMapPath = DefaultInterfaceMapPath
 	}
+
+	return factoryPaths{
+		birthCrt:    filepath.Join(factoryDir, "birth.crt"),
+		birthKey:    filepath.Join(factoryDir, "birth.key"),
+		birthCA:     filepath.Join(factoryDir, "birth.ca"),
+		serial:      filepath.Join(factoryDir, "serial.txt"),
+		manifest:    filepath.Join(factoryDir, "manifest.json"),
+		manifestSig: filepath.Join(factoryDir, "manifest.sig"),
+		pubKey:      pubKeyPath,
+		bootRecord:  bootRecordPath,
+		ifaceMap:    ifaceMapPath,
+	}
+}
+
+// VerifyFactory executes the full Phase 2 REQ-OLG-MFG-02 verification pipeline.
+func VerifyFactory(opts FactoryVerificationOptions) (*FactoryVerificationResult, error) {
+	paths := resolveFactoryPaths(opts)
 	inspector := opts.Inspector
 	if inspector == nil {
 		inspector = SysfsHardwareInspector{}
 	}
 
-	birthCrtPath := filepath.Join(factoryDir, "birth.crt")
-	birthKeyPath := filepath.Join(factoryDir, "birth.key")
-	birthCAPath := filepath.Join(factoryDir, "birth.ca")
-	serialPath := filepath.Join(factoryDir, "serial.txt")
-	manifestPath := filepath.Join(factoryDir, "manifest.json")
-	manifestSigPath := filepath.Join(factoryDir, "manifest.sig")
-
-	// 1. Validate factory paths, file types, permissions, and optional root ownership.
-	requiredFiles := []struct {
-		path      string
-		isPrivate bool
-	}{
-		{path: birthCrtPath},
-		{path: birthKeyPath, isPrivate: true},
-		{path: birthCAPath},
-		{path: serialPath},
-		{path: manifestPath},
-		{path: manifestSigPath},
-		{path: pubKeyPath},
-	}
-	for _, f := range requiredFiles {
-		if err := validateFactoryFile(f.path, f.isPrivate, opts.CheckOwnership); err != nil {
-			return nil, err
-		}
-	}
-
-	// 2. Authenticate manifest using trusted manufacturing public key.
-	pubKey, err := LoadManufacturingPublicKey(pubKeyPath)
-	if err != nil {
-		return nil, newFactoryError(ErrCodeSignatureInvalid, err)
-	}
-	manifestBytes, err := os.ReadFile(manifestPath)
-	if err != nil {
-		return nil, newFactoryError(ErrCodeManifestInvalid, err)
-	}
-	sigBytes, err := os.ReadFile(manifestSigPath)
-	if err != nil {
-		return nil, newFactoryError(ErrCodeSignatureInvalid, err)
-	}
-	if err := VerifyManifestSignature(manifestBytes, sigBytes, pubKey); err != nil {
-		return nil, newFactoryError(ErrCodeSignatureInvalid, err)
-	}
-	manifest, err := ParseFactoryManifest(manifestBytes)
-	if err != nil {
-		return nil, newFactoryError(ErrCodeManifestInvalid, err)
-	}
-	manifestSum := sha256.Sum256(manifestBytes)
-	manifestSHA := hex.EncodeToString(manifestSum[:])
-
-	// 3. Validate host environment against signed manifest environment.
-	hostEnv, err := ParseEnvironment(string(opts.HostEnvironment))
-	if err != nil {
-		return nil, newFactoryError(ErrCodeEnvironmentMismatch, err)
-	}
-	manifestEnv, err := ParseEnvironment(manifest.Environment)
-	if err != nil {
-		return nil, newFactoryError(ErrCodeEnvironmentMismatch, err)
-	}
-	if hostEnv != manifestEnv {
-		return nil, newFactoryError(
-			ErrCodeEnvironmentMismatch,
-			fmt.Errorf("host environment %q does not match signed manifest environment %q", hostEnv, manifestEnv),
-		)
-	}
-
-	// 4. Verify serial.txt matches authenticated manifest serial.
-	serialBytes, err := os.ReadFile(serialPath)
-	if err != nil {
-		return nil, newFactoryError(ErrCodeFileInvalid, err)
-	}
-	fileSerial, err := NormalizeSerial(string(serialBytes))
-	if err != nil {
-		return nil, newFactoryError(ErrCodeManifestInvalid, fmt.Errorf("invalid serial.txt: %w", err))
-	}
-	if fileSerial != manifest.Serial {
-		return nil, newFactoryError(
-			ErrCodeIdentityTamperDetected,
-			fmt.Errorf("serial.txt %q does not match signed manifest serial %q", fileSerial, manifest.Serial),
-		)
-	}
-
-	// 5. Load manually provisioned birth.ca for the verified host environment.
-	trust, err := LoadCABundle(birthCAPath, hostEnv)
-	if err != nil {
-		return nil, newFactoryError(ErrCodeTrustMismatch, err)
-	}
-
-	// 6. Load Birth Certificate and private key.
-	leaf, intermediates, err := LoadCertificateFile(birthCrtPath)
-	if err != nil {
-		return nil, newFactoryError(ErrCodeCertInvalid, err)
-	}
-	birthKey, err := LoadPrivateKeyFile(birthKeyPath)
-	if err != nil {
-		return nil, newFactoryError(ErrCodeKeyMismatch, err)
-	}
-
-	// 7. Validate complete Birth credentials using Phase 1 ValidateCredentials.
-	if err := ValidateCredentials(CredentialValidationOptions{
-		ValidationOptions: ValidationOptions{
-			Profile:        ProfileBirth,
-			Leaf:           leaf,
-			Intermediates:  intermediates,
-			Trust:          trust,
-			ExpectedSerial: manifest.Serial,
-			Now:            opts.Now,
-		},
-		PrivateKey: birthKey,
-	}); err != nil {
-		if err := VerifyKeyPairMatch(leaf, birthKey); err != nil {
-			return nil, newFactoryError(ErrCodeKeyMismatch, err)
-		}
-		return nil, newFactoryError(ErrCodeCertInvalid, err)
-	}
-
-	// 8. Validate Birth public key fingerprint matches signed manifest.
-	pubFP, err := PublicKeyFingerprint(leaf)
-	if err != nil {
-		return nil, newFactoryError(ErrCodeFingerprintMismatch, err)
-	}
-	if pubFP != manifest.BirthPublicKeyFingerprint {
-		return nil, newFactoryError(
-			ErrCodeFingerprintMismatch,
-			fmt.Errorf("birth certificate public key fingerprint %q does not match manifest %q", pubFP, manifest.BirthPublicKeyFingerprint),
-		)
-	}
-
-	// 9. Verify physical hardware identity or same-boot VFIO record.
-	hw, err := inspector.Inspect(opts.WANPCI)
-	if err != nil {
-		return nil, newFactoryError(ErrCodeHardwareMismatch, err)
-	}
-
-	vfioRestart := false
-	if hw.WANDriver == "vfio-pci" {
-		vfioRestart = true
-		rec, err := LoadBootVerificationRecord(bootRecordPath)
-		if err != nil {
-			return nil, newFactoryError(ErrCodeBootRecordInvalid, err)
-		}
-		if err := VerifyBootRecord(rec, hw, manifestSHA, manifest.Serial); err != nil {
-			return nil, newFactoryError(ErrCodeBootRecordInvalid, err)
-		}
-		hw.WANMAC = rec.WANMAC
-		if err := VerifyHardwareIdentity(manifest, hw); err != nil {
-			return nil, newFactoryError(ErrCodeHardwareMismatch, err)
-		}
-	} else {
-		if err := VerifyHardwareIdentity(manifest, hw); err != nil {
-			return nil, newFactoryError(ErrCodeHardwareMismatch, err)
-		}
-		normMAC, _ := NormalizeMAC(hw.WANMAC)
-		if err := SaveBootVerificationRecord(bootRecordPath, BootVerificationRecord{
-			Version:        BootVerificationRecordVersion,
-			BootID:         hw.BootID,
-			WANPCI:         hw.WANPCI,
-			WANMAC:         normMAC,
-			ManifestSHA256: manifestSHA,
-			Serial:         manifest.Serial,
-		}); err != nil {
-			return nil, newFactoryError(ErrCodeBootRecordInvalid, err)
-		}
-	}
-
-	// 10. Check existing runtime interface_map.json does not contradict factory identity.
-	if err := verifyInterfaceMapConsistency(ifaceMapPath, manifest.Serial); err != nil {
+	if err := validateFactoryFiles(paths, opts.CheckOwnership); err != nil {
 		return nil, err
+	}
+
+	manifest, manifestSHA, err := authenticateManifest(paths.manifest, paths.manifestSig, paths.pubKey)
+	if err != nil {
+		return nil, err
+	}
+
+	hostEnv, err := verifyFactoryIdentity(manifest, opts.HostEnvironment, paths.serial)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := verifyBirthCredentials(paths, manifest, hostEnv, opts.Now); err != nil {
+		return nil, err
+	}
+
+	vfioRestart, pendingRecord, err := verifyFactoryHardware(manifest, manifestSHA, opts.WANPCI, paths.bootRecord, inspector)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := verifyInterfaceMapConsistency(paths.ifaceMap, manifest.Serial); err != nil {
+		return nil, err
+	}
+
+	if pendingRecord != nil {
+		if err := SaveBootVerificationRecord(paths.bootRecord, *pendingRecord); err != nil {
+			return nil, newFactoryError(ErrCodeBootRecordInvalid, err)
+		}
 	}
 
 	return &FactoryVerificationResult{
@@ -284,6 +174,150 @@ func VerifyFactory(opts FactoryVerificationOptions) (*FactoryVerificationResult,
 		ManifestFingerprint: manifestSHA,
 		HardwareVerified:    true,
 		VFIORestart:         vfioRestart,
+	}, nil
+}
+
+func validateFactoryFiles(paths factoryPaths, checkOwnership bool) error {
+	requiredFiles := []struct {
+		path      string
+		isPrivate bool
+	}{
+		{path: paths.birthCrt},
+		{path: paths.birthKey, isPrivate: true},
+		{path: paths.birthCA},
+		{path: paths.serial},
+		{path: paths.manifest},
+		{path: paths.manifestSig},
+		{path: paths.pubKey},
+	}
+	for _, f := range requiredFiles {
+		if err := validateFactoryFile(f.path, f.isPrivate, checkOwnership); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func authenticateManifest(manifestPath, sigPath, pubKeyPath string) (*FactoryManifest, string, error) {
+	manifest, manifestSHA, err := LoadFactoryManifest(manifestPath, sigPath, pubKeyPath)
+	if err != nil {
+		if errors.Is(err, ErrManifestSignature) {
+			return nil, "", newFactoryError(ErrCodeSignatureInvalid, err)
+		}
+		return nil, "", newFactoryError(ErrCodeManifestInvalid, err)
+	}
+	return manifest, manifestSHA, nil
+}
+
+func verifyFactoryIdentity(manifest *FactoryManifest, rawHostEnv Environment, serialPath string) (Environment, error) {
+	hostEnv, err := ParseEnvironment(string(rawHostEnv))
+	if err != nil {
+		return "", newFactoryError(ErrCodeEnvironmentMismatch, err)
+	}
+	manifestEnv, err := ParseEnvironment(manifest.Environment)
+	if err != nil {
+		return "", newFactoryError(ErrCodeEnvironmentMismatch, err)
+	}
+	if hostEnv != manifestEnv {
+		return "", newFactoryError(
+			ErrCodeEnvironmentMismatch,
+			fmt.Errorf("host environment %q does not match signed manifest environment %q", hostEnv, manifestEnv),
+		)
+	}
+
+	serialBytes, err := os.ReadFile(serialPath)
+	if err != nil {
+		return "", newFactoryError(ErrCodeFileInvalid, err)
+	}
+	fileSerial, err := SerialFromMAC(string(serialBytes))
+	if err != nil {
+		return "", newFactoryError(ErrCodeManifestInvalid, fmt.Errorf("invalid serial.txt: %w", err))
+	}
+	if fileSerial != manifest.Serial {
+		return "", newFactoryError(
+			ErrCodeIdentityTamperDetected,
+			fmt.Errorf("serial.txt %q does not match signed manifest serial %q", fileSerial, manifest.Serial),
+		)
+	}
+	return hostEnv, nil
+}
+
+func verifyBirthCredentials(paths factoryPaths, manifest *FactoryManifest, hostEnv Environment, now time.Time) error {
+	trust, err := LoadCABundle(paths.birthCA, hostEnv)
+	if err != nil {
+		return newFactoryError(ErrCodeTrustMismatch, err)
+	}
+	leaf, intermediates, err := LoadCertificateFile(paths.birthCrt)
+	if err != nil {
+		return newFactoryError(ErrCodeCertInvalid, err)
+	}
+	birthKey, err := LoadPrivateKeyFile(paths.birthKey)
+	if err != nil {
+		return newFactoryError(ErrCodeKeyMismatch, err)
+	}
+
+	if err := ValidateCredentials(CredentialValidationOptions{
+		ValidationOptions: ValidationOptions{
+			Profile:        ProfileBirth,
+			Leaf:           leaf,
+			Intermediates:  intermediates,
+			Trust:          trust,
+			ExpectedSerial: manifest.Serial,
+			Now:            now,
+		},
+		PrivateKey: birthKey,
+	}); err != nil {
+		if err := VerifyKeyPairMatch(leaf, birthKey); err != nil {
+			return newFactoryError(ErrCodeKeyMismatch, err)
+		}
+		return newFactoryError(ErrCodeCertInvalid, err)
+	}
+
+	pubFP, err := PublicKeyFingerprint(leaf)
+	if err != nil {
+		return newFactoryError(ErrCodeFingerprintMismatch, err)
+	}
+	if pubFP != manifest.BirthPublicKeyFingerprint {
+		return newFactoryError(
+			ErrCodeFingerprintMismatch,
+			fmt.Errorf("birth certificate public key fingerprint %q does not match manifest %q", pubFP, manifest.BirthPublicKeyFingerprint),
+		)
+	}
+	return nil
+}
+
+func verifyFactoryHardware(manifest *FactoryManifest, manifestSHA, wanPCI, bootRecordPath string, inspector HardwareInspector) (bool, *BootVerificationRecord, error) {
+	hw, err := inspector.Inspect(wanPCI)
+	if err != nil {
+		return false, nil, newFactoryError(ErrCodeHardwareMismatch, err)
+	}
+
+	if hw.WANDriver == "vfio-pci" {
+		rec, err := LoadBootVerificationRecord(bootRecordPath)
+		if err != nil {
+			return true, nil, newFactoryError(ErrCodeBootRecordInvalid, err)
+		}
+		if err := VerifyBootRecord(rec, hw, manifestSHA, manifest.Serial); err != nil {
+			return true, nil, newFactoryError(ErrCodeBootRecordInvalid, err)
+		}
+		hw.WANMAC = rec.WANMAC
+		if err := VerifyHardwareIdentity(manifest, hw); err != nil {
+			return true, nil, newFactoryError(ErrCodeHardwareMismatch, err)
+		}
+		return true, nil, nil
+	}
+
+	if err := VerifyHardwareIdentity(manifest, hw); err != nil {
+		return false, nil, newFactoryError(ErrCodeHardwareMismatch, err)
+	}
+	normMAC, _ := NormalizeMAC(hw.WANMAC)
+	return false, &BootVerificationRecord{
+		Version:        BootVerificationRecordVersion,
+		BootID:         hw.BootID,
+		WANPCI:         hw.WANPCI,
+		WANMAC:         normMAC,
+		ManifestSHA256: manifestSHA,
+		Serial:         manifest.Serial,
 	}, nil
 }
 
@@ -349,7 +383,7 @@ func verifyInterfaceMapConsistency(path, expectedSerial string) error {
 	if strings.TrimSpace(parsed.Serial) == "" {
 		return nil
 	}
-	norm, err := NormalizeSerial(parsed.Serial)
+	norm, err := SerialFromMAC(parsed.Serial)
 	if err != nil || norm != expectedSerial {
 		return newFactoryError(
 			ErrCodeIdentityTamperDetected,

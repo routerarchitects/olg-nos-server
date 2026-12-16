@@ -14,12 +14,6 @@ import (
 
 const defaultHostConfigPath = "/etc/olg/pki2.json"
 
-type hostPKI2Config struct {
-	Enabled     bool   `json:"enabled"`
-	Environment string `json:"environment"`
-	ESTURL      string `json:"est_url,omitempty"`
-}
-
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr, pki2.SysfsHardwareInspector{}))
 }
@@ -28,7 +22,7 @@ func run(args []string, stdout, stderr io.Writer, inspector pki2.HardwareInspect
 	fs := flag.NewFlagSet("pki2_client", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
-	mode := fs.String("mode", "", "Operation mode (supported: verify-factory)")
+	mode := fs.String("mode", "", "Operation mode (supported: verify-factory, validate-config)")
 	factoryDir := fs.String("factory-dir", pki2.DefaultFactoryDir, "Factory credentials directory")
 	mfgPubKey := fs.String("manufacturing-pubkey", pki2.DefaultManufacturingPubKey, "Trusted manufacturing public key PEM path")
 	bootRecord := fs.String("boot-record", pki2.DefaultBootVerificationRecord, "Same-boot VFIO verification record path")
@@ -44,12 +38,14 @@ func run(args []string, stdout, stderr io.Writer, inspector pki2.HardwareInspect
 	}
 
 	switch strings.TrimSpace(*mode) {
+	case "validate-config":
+		return runValidateConfig(*hostCfgPath, *output, stdout, stderr)
 	case "verify-factory":
 	case "":
-		fmt.Fprintln(stderr, "pki2_client: --mode is required (supported: verify-factory)")
+		fmt.Fprintln(stderr, "pki2_client: --mode is required (supported: verify-factory, validate-config)")
 		return 2
 	default:
-		fmt.Fprintf(stderr, "pki2_client: unsupported mode %q (Phase 2 supports verify-factory)\n", *mode)
+		fmt.Fprintf(stderr, "pki2_client: unsupported mode %q (Phase 2 supports verify-factory, validate-config)\n", *mode)
 		return 2
 	}
 
@@ -92,7 +88,6 @@ func run(args []string, stdout, stderr io.Writer, inspector pki2.HardwareInspect
 	case "text", "":
 		fmt.Fprintln(stdout, "Factory manifest signature verified")
 		fmt.Fprintln(stdout, "Factory environment verified")
-		fmt.Fprintln(stdout, "Authorized CA fingerprints verified")
 		fmt.Fprintln(stdout, "Birth Certificate chain verified")
 		fmt.Fprintln(stdout, "Birth Certificate profile verified")
 		fmt.Fprintln(stdout, "Birth Certificate keypair verified")
@@ -107,27 +102,35 @@ func run(args []string, stdout, stderr io.Writer, inspector pki2.HardwareInspect
 	return 0
 }
 
-// resolveEffectiveEnvironment loads the host PKI 2.0 configuration if present and ensures
-// a CLI --env flag cannot downgrade or bypass a configured host environment.
-func resolveEffectiveEnvironment(hostCfgPath, cliEnv string) (pki2.Environment, error) {
-	var hostEnv pki2.Environment
-	if strings.TrimSpace(hostCfgPath) != "" {
-		data, err := os.ReadFile(hostCfgPath)
-		if err == nil {
-			var cfg hostPKI2Config
-			if err := json.Unmarshal(data, &cfg); err != nil {
-				return "", fmt.Errorf("invalid host PKI2 config %q: %w", hostCfgPath, err)
-			}
-			if strings.TrimSpace(cfg.Environment) != "" {
-				parsed, err := pki2.ParseEnvironment(cfg.Environment)
-				if err != nil {
-					return "", err
-				}
-				hostEnv = parsed
-			}
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return "", fmt.Errorf("read host PKI2 config %q: %w", hostCfgPath, err)
+func runValidateConfig(hostCfgPath, output string, stdout, stderr io.Writer) int {
+	cfg, err := pki2.LoadPKI2Config(hostCfgPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "PKI2_CONFIG_INVALID: %v\n", err)
+		return 1
+	}
+
+	switch strings.ToLower(strings.TrimSpace(output)) {
+	case "json":
+		enc := json.NewEncoder(stdout)
+		if err := enc.Encode(cfg); err != nil {
+			fmt.Fprintf(stderr, "pki2_client: encode config JSON: %v\n", err)
+			return 1
 		}
+	case "text", "":
+		fmt.Fprintf(stdout, "present=%t enabled=%t environment=%s\n", cfg.Present, cfg.Enabled, cfg.Environment)
+	default:
+		fmt.Fprintf(stderr, "pki2_client: unsupported --output format %q\n", output)
+		return 2
+	}
+	return 0
+}
+
+// resolveEffectiveEnvironment loads the host PKI 2.0 configuration via LoadPKI2Config
+// and ensures a CLI --env flag cannot downgrade or bypass a configured host environment.
+func resolveEffectiveEnvironment(hostCfgPath, cliEnv string) (pki2.Environment, error) {
+	cfg, err := pki2.LoadPKI2Config(hostCfgPath)
+	if err != nil {
+		return "", err
 	}
 
 	if strings.TrimSpace(cliEnv) != "" {
@@ -135,14 +138,14 @@ func resolveEffectiveEnvironment(hostCfgPath, cliEnv string) (pki2.Environment, 
 		if err != nil {
 			return "", err
 		}
-		if hostEnv != "" && parsedCLI != hostEnv {
-			return "", fmt.Errorf("CLI --env %q conflicts with host-configured environment %q", parsedCLI, hostEnv)
+		if cfg.Present && cfg.Environment != "" && parsedCLI != cfg.Environment {
+			return "", fmt.Errorf("CLI --env %q conflicts with host-configured environment %q", parsedCLI, cfg.Environment)
 		}
 		return parsedCLI, nil
 	}
 
-	if hostEnv != "" {
-		return hostEnv, nil
+	if cfg.Present && cfg.Environment != "" {
+		return cfg.Environment, nil
 	}
 	return pki2.EnvProduction, nil
 }

@@ -269,6 +269,29 @@ func TestVerifyFactoryFailureCases(t *testing.T) {
 		assertFactoryCode(t, err, ErrCodeFingerprintMismatch)
 	})
 
+	t.Run("invalid manifest signature returns FACTORY_SIGNATURE_INVALID", func(t *testing.T) {
+		fx := newFactoryFixture(t, false, "production")
+		sigPath := filepath.Join(fx.factoryDir, "manifest.sig")
+		_ = os.Chmod(sigPath, 0o644)
+		writeRO(t, sigPath, []byte("bad-signature"), 0o444)
+		_, err := VerifyFactory(fx.opts(EnvProduction))
+		assertFactoryCode(t, err, ErrCodeSignatureInvalid)
+	})
+
+	t.Run("signed malformed manifest returns FACTORY_MANIFEST_INVALID", func(t *testing.T) {
+		fx := newFactoryFixture(t, false, "production")
+		raw := []byte(`{"version":99}`)
+		sig := signManifestBytes(t, fx.mfgPriv, raw)
+		mPath := filepath.Join(fx.factoryDir, "manifest.json")
+		sPath := filepath.Join(fx.factoryDir, "manifest.sig")
+		_ = os.Chmod(mPath, 0o644)
+		_ = os.Chmod(sPath, 0o644)
+		writeRO(t, mPath, raw, 0o444)
+		writeRO(t, sPath, sig, 0o444)
+		_, err := VerifyFactory(fx.opts(EnvProduction))
+		assertFactoryCode(t, err, ErrCodeManifestInvalid)
+	})
+
 	t.Run("VFIO bound without boot record rejected", func(t *testing.T) {
 		fx := newFactoryFixture(t, false, "production")
 		fx.inspector.hw.WANDriver = "vfio-pci"
@@ -277,10 +300,50 @@ func TestVerifyFactoryFailureCases(t *testing.T) {
 		assertFactoryCode(t, err, ErrCodeBootRecordInvalid)
 	})
 
-	t.Run("runtime interface_map.json conflict triggers IDENTITY_TAMPER_DETECTED", func(t *testing.T) {
+	t.Run("runtime interface_map.json conflict triggers IDENTITY_TAMPER_DETECTED and writes no boot record", func(t *testing.T) {
 		fx := newFactoryFixture(t, false, "production")
 		writeRO(t, fx.ifaceMapPath, []byte(`{"serial":"aabbccddeeff"}`), 0o644)
 		_, err := VerifyFactory(fx.opts(EnvProduction))
 		assertFactoryCode(t, err, ErrCodeIdentityTamperDetected)
+		if _, statErr := os.Stat(fx.bootRecordPath); !os.IsNotExist(statErr) {
+			t.Fatalf("expected no boot verification record to be written on failure (statErr=%v)", statErr)
+		}
 	})
+
+	t.Run("non-MAC serial.txt rejected", func(t *testing.T) {
+		fx := newFactoryFixture(t, false, "production")
+		sPath := filepath.Join(fx.factoryDir, "serial.txt")
+		_ = os.Chmod(sPath, 0o644)
+		writeRO(t, sPath, []byte("9602497672\n"), 0o444)
+		_, err := VerifyFactory(fx.opts(EnvProduction))
+		assertFactoryCode(t, err, ErrCodeManifestInvalid)
+	})
+}
+
+func TestFactoryVerificationHelpers(t *testing.T) {
+	fx := newFactoryFixture(t, true, "production")
+	paths := resolveFactoryPaths(fx.opts(EnvProduction))
+
+	if err := validateFactoryFiles(paths, false); err != nil {
+		t.Fatalf("validateFactoryFiles: %v", err)
+	}
+
+	manifest, manifestSHA, err := authenticateManifest(paths.manifest, paths.manifestSig, paths.pubKey)
+	if err != nil {
+		t.Fatalf("authenticateManifest: %v", err)
+	}
+
+	hostEnv, err := verifyFactoryIdentity(manifest, EnvProduction, paths.serial)
+	if err != nil || hostEnv != EnvProduction {
+		t.Fatalf("verifyFactoryIdentity: env=%q err=%v", hostEnv, err)
+	}
+
+	if err := verifyBirthCredentials(paths, manifest, hostEnv, fx.now); err != nil {
+		t.Fatalf("verifyBirthCredentials: %v", err)
+	}
+
+	vfioRestart, pending, err := verifyFactoryHardware(manifest, manifestSHA, "0000:02:00.0", paths.bootRecord, fx.inspector)
+	if err != nil || vfioRestart || pending == nil {
+		t.Fatalf("verifyFactoryHardware cold boot: vfio=%v pending=%v err=%v", vfioRestart, pending, err)
+	}
 }

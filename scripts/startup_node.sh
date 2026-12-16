@@ -30,6 +30,13 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BASE_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
+if [ ! -f "$SCRIPT_DIR/lib/pki2.sh" ]; then
+  log_error "Missing required PKI 2.0 helper library '$SCRIPT_DIR/lib/pki2.sh'."
+  exit 1
+fi
+# shellcheck source=lib/pki2.sh
+source "$SCRIPT_DIR/lib/pki2.sh"
+
 # Global Paths
 OPT_OLG_DIR="/opt/olg"
 IMAGES_DIR="$OPT_OLG_DIR/images"
@@ -808,30 +815,20 @@ cp -f "$CERTS_DIR/ca.crt" "$GUEST_SECRETS_DIR/ca.crt" 2>/dev/null || true
 
 # Sync cloud TLS certs only when PKI 2.0 gating is disabled (legacy mode)
 PKI2_CONFIG_FILE="${PKI2_CONFIG_FILE:-$ETC_OLG_DIR/pki2.json}"
-PKI2_ENABLED="false"
-PKI2_CONFIG_CORRUPT="false"
-if [ -f "$PKI2_CONFIG_FILE" ]; then
-  if ! jq empty "$PKI2_CONFIG_FILE" >/dev/null 2>&1; then
-    log_error "PKI 2.0 config '$PKI2_CONFIG_FILE' contains invalid JSON; failing closed and blocking cloud onboarding."
-    PKI2_ENABLED="true"
-    PKI2_CONFIG_CORRUPT="true"
-  else
-    pki2_cfg_enabled=$(jq -r 'if has("enabled") then (.enabled | tostring) else "false" end' "$PKI2_CONFIG_FILE" 2>/dev/null || echo "invalid")
-    if [ "$pki2_cfg_enabled" = "true" ]; then
-      PKI2_ENABLED="true"
-    elif [ "$pki2_cfg_enabled" != "false" ]; then
-      log_error "PKI 2.0 config '$PKI2_CONFIG_FILE' has invalid .enabled value '$pki2_cfg_enabled'; failing closed and blocking cloud onboarding."
-      PKI2_ENABLED="true"
-      PKI2_CONFIG_CORRUPT="true"
-    fi
-  fi
-fi
-if [ "${OLG_PKI2_ENABLED:-}" = "true" ]; then
-  PKI2_ENABLED="true"
-fi
-PKI2_FACTORY_VERIFIED="false"
+PKI2_BIN=$(pki2_find_client_bin "$TOOLS_DIR/pki2_client" "$BASE_DIR/tools/pki2_client" || true)
+PKI2_MODE="disabled"
+set +e
+pki2_is_enabled "$PKI2_BIN" "$PKI2_CONFIG_FILE" "${OLG_PKI2_ENABLED:-}"
+pki2_rc=$?
+set -e
+case "$pki2_rc" in
+  0) PKI2_MODE="enabled" ;;
+  1) PKI2_MODE="disabled" ;;
+  *) PKI2_MODE="corrupt" ;;
+esac
+PKI2_VERIFIED="false"
 
-if [ "$PKI2_ENABLED" != "true" ]; then
+if [ "$PKI2_MODE" = "disabled" ]; then
   if [ -d "$BASE_DIR/../TIP-olg-ucentral-client/certs" ]; then
     cp -f "$BASE_DIR/../TIP-olg-ucentral-client/certs"/* "$DEVICE_CERTS_DIR/" 2>/dev/null || true
   fi
@@ -849,11 +846,9 @@ if [ "$PKI2_ENABLED" != "true" ]; then
     cp -f "$CLIENT_DIR/cas.pem" "$DEVICE_CERTS_DIR/ca.pem" 2>/dev/null || true
   fi
 else
-  log_info "PKI 2.0 enabled: skipping legacy cloud certificate migration."
+  log_info "PKI 2.0 enabled ($PKI2_MODE): skipping legacy cloud certificate migration."
   # Ensure ucentral-client is not running prior to PKI 2.0 factory identity verification
-  if [ -f "$OPT_OLG_DIR/docker-compose.yml" ]; then
-    docker compose -f "$OPT_OLG_DIR/docker-compose.yml" stop ucentral-client 2>/dev/null || true
-  fi
+  pki2_stop_ucentral_client "$OPT_OLG_DIR/docker-compose.yml"
 fi
 
 # Ensure device-certs directory is accessible (0755 root:root)
@@ -880,34 +875,11 @@ mkdir -p /etc/ucentral
 INTERFACE_MAP_FILE="/etc/ucentral/interface_map.json"
 
 SYS_SERIAL=""
-if [ "$PKI2_ENABLED" = "true" ]; then
-  PKI2_BIN=""
-  for candidate in "$TOOLS_DIR/pki2_client" "$BASE_DIR/tools/pki2_client"; do
-    if [ -x "$candidate" ]; then
-      PKI2_BIN="$candidate"
-      break
-    fi
-  done
-
-  if [ -z "$PKI2_BIN" ]; then
-    log_error "PKI 2.0 enabled, but pki2_client binary was not found; blocking cloud onboarding."
+if [ "$PKI2_MODE" != "disabled" ]; then
+  if SYS_SERIAL=$(pki2_verify_factory "$PKI2_BIN" "$PKI2_CONFIG_FILE" "${WAN_PCI:-}" "$INTERFACE_MAP_FILE"); then
+    PKI2_VERIFIED="true"
   else
-    log_info "Running PKI 2.0 factory identity verification via $PKI2_BIN..."
-    PKI2_ERR_FILE=$(mktemp)
-    if PKI2_OUT=$("$PKI2_BIN" --mode verify-factory --host-config "$PKI2_CONFIG_FILE" --wan-pci "${WAN_PCI:-}" --interface-map "$INTERFACE_MAP_FILE" --output json 2>"$PKI2_ERR_FILE"); then
-      SYS_SERIAL=$(jq -r '.serial // empty' <<< "$PKI2_OUT" 2>/dev/null || true)
-      if [ -n "$SYS_SERIAL" ]; then
-        PKI2_FACTORY_VERIFIED="true"
-        log_info "PKI 2.0 factory identity verified (serial: $SYS_SERIAL) [OK]."
-      else
-        log_error "PKI 2.0 factory verification returned empty serial; blocking cloud onboarding."
-      fi
-    else
-      PKI2_ERR_MSG=$(cat "$PKI2_ERR_FILE" 2>/dev/null || true)
-      log_error "PKI 2.0 factory identity verification failed: ${PKI2_ERR_MSG:-unknown error}"
-      log_error "Blocking cloud onboarding while preserving local routing functionality."
-    fi
-    rm -f "$PKI2_ERR_FILE"
+    SYS_SERIAL=""
   fi
 else
   if [ -f "$INTERFACE_MAP_FILE" ] && jq empty "$INTERFACE_MAP_FILE" 2>/dev/null && [ -n "$(jq -r '.serial // empty' "$INTERFACE_MAP_FILE" 2>/dev/null)" ]; then
@@ -984,7 +956,7 @@ if [ -n "${HARDWARE_PROFILE:-}" ] && [ -f "$HARDWARE_PROFILE" ]; then
   fi
 fi
 
-if [ "$PKI2_ENABLED" = "true" ] && [ "$PKI2_FACTORY_VERIFIED" != "true" ]; then
+if ! pki2_should_write_interface_map "$PKI2_MODE" "$PKI2_VERIFIED"; then
   log_error "PKI 2.0 factory verification failed: preserving existing $INTERFACE_MAP_FILE untouched (tamper/diagnostic evidence retained)."
 else
   cat <<EOF > /etc/ucentral/interface_map.json.tmp
@@ -1121,12 +1093,7 @@ if ! "$KV_INIT_BIN" \
 fi
 log_info "VyOS declarative state seeded into NATS KV [OK]."
 
-if [ "$PKI2_ENABLED" = "true" ] && [ "$PKI2_FACTORY_VERIFIED" != "true" ]; then
-  log_error "PKI 2.0 factory verification failed: ucentral-client will NOT be started (cloud onboarding blocked)."
-  docker compose -f "$OPT_OLG_DIR/docker-compose.yml" stop ucentral-client 2>/dev/null || true
-else
-  docker compose -f "$OPT_OLG_DIR/docker-compose.yml" up -d ucentral-client
-fi
+pki2_apply_ucentral_lifecycle "$OPT_OLG_DIR/docker-compose.yml" "$PKI2_MODE" "$PKI2_VERIFIED"
 
 # ------------------------------------------------------------------------------
 # Phase 8: Idempotent VFIO PCI Driver Binding for WAN Controller

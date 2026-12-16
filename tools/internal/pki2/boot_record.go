@@ -103,12 +103,16 @@ func VerifyBootRecord(rec *BootVerificationRecord, hw HardwareIdentity, manifest
 	if strings.TrimSpace(rec.ManifestSHA256) != strings.TrimSpace(manifestSHA256) {
 		return errors.New("pki2: boot record manifest_sha256 does not match current manifest")
 	}
-	gotSerial, err := NormalizeSerial(rec.Serial)
+	gotSerial, err := SerialFromMAC(rec.Serial)
 	if err != nil || gotSerial != serial {
 		return fmt.Errorf("pki2: boot record serial %q does not match manifest serial %q", rec.Serial, serial)
 	}
-	if _, err := NormalizeMAC(rec.WANMAC); err != nil {
+	macSerial, err := SerialFromMAC(rec.WANMAC)
+	if err != nil {
 		return fmt.Errorf("pki2: invalid boot record wan_mac: %w", err)
+	}
+	if macSerial != serial {
+		return fmt.Errorf("pki2: boot record wan_mac %q does not match serial %q", rec.WANMAC, serial)
 	}
 	return nil
 }

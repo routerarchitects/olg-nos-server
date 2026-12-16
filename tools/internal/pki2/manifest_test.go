@@ -8,6 +8,8 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -71,18 +73,32 @@ func TestLoadAndVerifyFactoryManifest(t *testing.T) {
 		t.Fatalf("manifest SHA-256 invalid: %v", err)
 	}
 
-	// Modified manifest after signing must fail.
+	// Modified manifest after signing must fail with ErrManifestSignature.
 	tampered := append(append([]byte{}, raw...), '\n')
 	tPath := writeTempFile(t, "tampered.json", tampered)
-	if _, _, err := LoadFactoryManifest(tPath, sPath, pPath); err == nil {
-		t.Fatal("expected modified manifest bytes to fail signature verification")
+	if _, _, err := LoadFactoryManifest(tPath, sPath, pPath); !errors.Is(err, ErrManifestSignature) {
+		t.Fatalf("expected ErrManifestSignature for modified manifest, got %v", err)
 	}
 
-	// Wrong verification key must fail.
+	// Wrong verification key must fail with ErrManifestSignature.
 	_, otherPubPEM := generateManufacturingKeyPair(t)
 	oPath := writeTempFile(t, "other.pub", otherPubPEM)
-	if _, _, err := LoadFactoryManifest(mPath, sPath, oPath); err == nil {
-		t.Fatal("expected wrong manufacturing verification key to fail")
+	if _, _, err := LoadFactoryManifest(mPath, sPath, oPath); !errors.Is(err, ErrManifestSignature) {
+		t.Fatalf("expected ErrManifestSignature for wrong key, got %v", err)
+	}
+
+	// Missing manifest file must fail with ErrManifestInvalid.
+	if _, _, err := LoadFactoryManifest(filepath.Join(t.TempDir(), "missing.json"), sPath, pPath); !errors.Is(err, ErrManifestInvalid) {
+		t.Fatalf("expected ErrManifestInvalid for missing manifest, got %v", err)
+	}
+
+	// Valid signature over malformed manifest JSON must fail with ErrManifestInvalid.
+	badJSON := []byte(`{"version":99}`)
+	badSig := signManifestBytes(t, priv, badJSON)
+	badMPath := writeTempFile(t, "bad.json", badJSON)
+	badSPath := writeTempFile(t, "bad.sig", badSig)
+	if _, _, err := LoadFactoryManifest(badMPath, badSPath, pPath); !errors.Is(err, ErrManifestInvalid) {
+		t.Fatalf("expected ErrManifestInvalid for malformed signed manifest, got %v", err)
 	}
 
 	// Non-P256 RSA key in manufacturing_root.pub must be rejected.
@@ -105,6 +121,8 @@ func TestParseFactoryManifestRejections(t *testing.T) {
 		{name: "unknown field", raw: `{"version":1,"extra":true,"serial":"089798eeb450","environment":"production","hardware":{"wan_mac":"08:97:98:ee:b4:50","chassis_uuid":"11111111-2222-3333-4444-555555555555"},"birth_public_key_fingerprint":"` + fp + `"}`},
 		{name: "duplicate key", raw: `{"version":1,"serial":"089798eeb450","serial":"089798eeb450","environment":"production","hardware":{"wan_mac":"08:97:98:ee:b4:50","chassis_uuid":"11111111-2222-3333-4444-555555555555"},"birth_public_key_fingerprint":"` + fp + `"}`},
 		{name: "placeholder uuid", raw: `{"version":1,"serial":"089798eeb450","environment":"production","hardware":{"wan_mac":"08:97:98:ee:b4:50","chassis_uuid":"Default string"},"birth_public_key_fingerprint":"` + fp + `"}`},
+		{name: "non-MAC serial rejected", raw: `{"version":1,"serial":"9602497672","environment":"production","hardware":{"wan_mac":"08:97:98:ee:b4:50","chassis_uuid":"11111111-2222-3333-4444-555555555555"},"birth_public_key_fingerprint":"` + fp + `"}`},
+		{name: "serial wan_mac mismatch rejected", raw: `{"version":1,"serial":"089798eeb451","environment":"production","hardware":{"wan_mac":"08:97:98:ee:b4:50","chassis_uuid":"11111111-2222-3333-4444-555555555555"},"birth_public_key_fingerprint":"` + fp + `"}`},
 		{name: "bad fingerprint", raw: `{"version":1,"serial":"089798eeb450","environment":"production","hardware":{"wan_mac":"08:97:98:ee:b4:50","chassis_uuid":"11111111-2222-3333-4444-555555555555"},"birth_public_key_fingerprint":"xyz"}`},
 		{name: "trailing json", raw: string(sampleManifestJSON(fp)) + `{}`},
 	}

@@ -50,4 +50,10 @@ func TestBootVerificationRecordLifecycle(t *testing.T) {
 	if err := VerifyBootRecord(loaded, hw, strings.Repeat("d", 64), "089798eeb450"); err == nil {
 		t.Fatal("expected changed manifest SHA-256 to fail")
 	}
+
+	mismatchMAC := *loaded
+	mismatchMAC.WANMAC = "08:97:98:ee:b4:51"
+	if err := VerifyBootRecord(&mismatchMAC, hw, sha, "089798eeb450"); err == nil {
+		t.Fatal("expected boot record wan_mac != serial to fail")
+	}
 }

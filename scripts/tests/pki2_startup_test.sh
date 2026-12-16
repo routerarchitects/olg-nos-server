@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+
+log_info() { :; }
+log_error() { echo "ERR: $*" >&2; }
+
+# shellcheck source=../lib/pki2.sh
+source "$REPO_ROOT/scripts/lib/pki2.sh"
+
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+assert_eq() {
+  local got="$1" want="$2" msg="$3"
+  if [ "$got" != "$want" ]; then
+    echo "FAIL ($msg): got=$got want=$want" >&2
+    exit 1
+  fi
+}
+
+# Build real pki2_client binary so validate-config is tested end-to-end with Go
+PKI2_BIN="$TMP_DIR/pki2_client"
+(cd "$REPO_ROOT/tools" && go build -o "$PKI2_BIN" ./cmd/pki2_client)
+
+# 1. Legacy mode (missing pki2.json, no env override)
+set +e
+pki2_is_enabled "$PKI2_BIN" "$TMP_DIR/nonexistent.json" ""
+rc=$?
+set -e
+assert_eq "$rc" "1" "missing config should disable PKI2 (legacy)"
+
+if ! pki2_should_write_interface_map "disabled" "false"; then
+  echo "FAIL: legacy mode should allow writing interface_map.json" >&2
+  exit 1
+fi
+
+# 2. Valid disabled pki2.json
+printf '{"enabled":false}\n' > "$TMP_DIR/disabled.json"
+set +e
+pki2_is_enabled "$PKI2_BIN" "$TMP_DIR/disabled.json" ""
+rc=$?
+set -e
+assert_eq "$rc" "1" "enabled=false should disable PKI2"
+
+# 3. Valid enabled pki2.json
+printf '{"enabled":true,"environment":"production"}\n' > "$TMP_DIR/pki2.json"
+set +e
+pki2_is_enabled "$PKI2_BIN" "$TMP_DIR/pki2.json" ""
+rc=$?
+set -e
+assert_eq "$rc" "0" "enabled=true should enable PKI2"
+
+# 4. Corrupt / invalid-type pki2.json fails closed (exit code 2)
+for bad_body in '{bad json' '{"enabled":null,"environment":"production"}' '{"enabled":"true","environment":"production"}' '{"enabled":true}'; do
+  printf '%s' "$bad_body" > "$TMP_DIR/corrupt.json"
+  set +e
+  pki2_is_enabled "$PKI2_BIN" "$TMP_DIR/corrupt.json" ""
+  rc=$?
+  set -e
+  assert_eq "$rc" "2" "invalid pki2.json ($bad_body) must return 2 (fail closed)"
+done
+
+if pki2_should_write_interface_map "corrupt" "false"; then
+  echo "FAIL: corrupt PKI2 config must preserve interface_map.json" >&2
+  exit 1
+fi
+
+# 5. Missing pki2_client binary when pki2.json exists must fail closed (exit code 2)
+set +e
+pki2_is_enabled "" "$TMP_DIR/pki2.json" ""
+rc=$?
+set -e
+assert_eq "$rc" "2" "present pki2.json without pki2_client binary must fail closed"
+
+# 6. Verify factory success and failure with mock pki2_client & mock docker
+MOCK_BIN_DIR="$TMP_DIR/bin"
+mkdir -p "$MOCK_BIN_DIR"
+DOCKER_LOG="$TMP_DIR/docker.log"
+COMPOSE_FILE="$TMP_DIR/docker-compose.yml"
+: > "$COMPOSE_FILE"
+
+cat <<EOF > "$MOCK_BIN_DIR/docker"
+#!/usr/bin/env bash
+echo "\$*" >> "$DOCKER_LOG"
+EOF
+chmod +x "$MOCK_BIN_DIR/docker"
+export PATH="$MOCK_BIN_DIR:$PATH"
+
+cat <<'EOF' > "$TMP_DIR/pki2_ok"
+#!/usr/bin/env bash
+echo '{"serial":"089798eeb450","hardware_verified":true}'
+EOF
+chmod +x "$TMP_DIR/pki2_ok"
+
+serial=$(pki2_verify_factory "$TMP_DIR/pki2_ok" "$TMP_DIR/pki2.json" "0000:02:00.0" "$TMP_DIR/iface.json")
+assert_eq "$serial" "089798eeb450" "pki2_verify_factory should return serial"
+
+if ! pki2_should_write_interface_map "enabled" "true"; then
+  echo "FAIL: verified PKI2 should allow writing interface_map.json" >&2
+  exit 1
+fi
+
+pki2_apply_ucentral_lifecycle "$COMPOSE_FILE" "enabled" "true"
+grep -q "up -d ucentral-client" "$DOCKER_LOG"
+
+cat <<'EOF' > "$TMP_DIR/pki2_fail"
+#!/usr/bin/env bash
+echo "IDENTITY_TAMPER_DETECTED: mismatch" >&2
+exit 1
+EOF
+chmod +x "$TMP_DIR/pki2_fail"
+
+: > "$DOCKER_LOG"
+if pki2_verify_factory "$TMP_DIR/pki2_fail" "$TMP_DIR/pki2.json" "0000:02:00.0" "$TMP_DIR/iface.json" >/dev/null 2>&1; then
+  echo "FAIL: pki2_verify_factory should fail on exit 1" >&2
+  exit 1
+fi
+
+if pki2_should_write_interface_map "enabled" "false"; then
+  echo "FAIL: failed PKI2 verification must not overwrite interface_map.json" >&2
+  exit 1
+fi
+
+pki2_apply_ucentral_lifecycle "$COMPOSE_FILE" "enabled" "false"
+grep -q "stop ucentral-client" "$DOCKER_LOG"
+if grep -q "up -d ucentral-client" "$DOCKER_LOG"; then
+  echo "FAIL: failed PKI2 verification must not start ucentral-client" >&2
+  exit 1
+fi
+
+echo "PASS: pki2_startup_test.sh"

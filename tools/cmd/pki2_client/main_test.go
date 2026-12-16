@@ -171,3 +171,46 @@ func TestPKI2ClientVerifyFactoryCLI(t *testing.T) {
 		t.Fatalf("expected exit 2 for missing --mode, got %d", code)
 	}
 }
+
+func TestPKI2ClientValidateConfigCLI(t *testing.T) {
+	dir := t.TempDir()
+	validPath := filepath.Join(dir, "pki2.json")
+	_ = os.WriteFile(validPath, []byte(`{"enabled":true,"environment":"qa"}`), 0o644)
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"--mode", "validate-config", "--host-config", validPath, "--output", "json"}, &stdout, &stderr, stubInspector{})
+	if code != 0 {
+		t.Fatalf("validate-config valid failed: code=%d stderr=%s", code, stderr.String())
+	}
+	var cfg pki2.PKI2Config
+	if err := json.Unmarshal(stdout.Bytes(), &cfg); err != nil {
+		t.Fatalf("decode validate-config JSON: %v", err)
+	}
+	if !cfg.Present || !cfg.Enabled || cfg.Environment != pki2.EnvQA {
+		t.Fatalf("unexpected validate-config result: %+v", cfg)
+	}
+
+	// Absent config -> exit 0 with Present=false Enabled=false
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{"--mode", "validate-config", "--host-config", filepath.Join(dir, "missing.json"), "--output", "json"}, &stdout, &stderr, stubInspector{})
+	if code != 0 {
+		t.Fatalf("validate-config missing failed: code=%d stderr=%s", code, stderr.String())
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &cfg); err != nil {
+		t.Fatalf("decode missing validate-config JSON: %v", err)
+	}
+	if cfg.Present || cfg.Enabled {
+		t.Fatalf("expected Present=false Enabled=false, got %+v", cfg)
+	}
+
+	// Invalid type / malformed JSON -> non-zero exit
+	badPath := filepath.Join(dir, "bad.json")
+	_ = os.WriteFile(badPath, []byte(`{"enabled":null}`), 0o644)
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{"--mode", "validate-config", "--host-config", badPath, "--output", "json"}, &stdout, &stderr, stubInspector{})
+	if code == 0 {
+		t.Fatal("expected validate-config to fail on invalid type")
+	}
+}

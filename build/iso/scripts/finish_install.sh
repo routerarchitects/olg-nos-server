@@ -79,8 +79,12 @@ if ! cp -a /cdrom/olg-payload/* /target/opt/olg/ >> "$INSTALL_LOG" 2>&1; then
   exit 1
 fi
 chmod 0755 /target/opt/olg/scripts/startup_node.sh 2>/dev/null || true
+if compgen -G "/target/opt/olg/scripts/lib/*.sh" >/dev/null; then
+  chmod 0644 /target/opt/olg/scripts/lib/*.sh
+fi
 [ -f /target/opt/olg/tools/pki_init ] && chmod 0755 /target/opt/olg/tools/pki_init 2>/dev/null || true
 [ -f /target/opt/olg/tools/kv_config_init ] && chmod 0755 /target/opt/olg/tools/kv_config_init 2>/dev/null || true
+[ -f /target/opt/olg/tools/pki2_client ] && chmod 0755 /target/opt/olg/tools/pki2_client 2>/dev/null || true
 
 # 4.5. Install custom files declared in manifest onto the root filesystem
 if [ -d /cdrom/olg-payload/custom-files/root ]; then

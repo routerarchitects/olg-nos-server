@@ -17,6 +17,13 @@ import (
 
 const FactoryManifestVersion = 1
 
+var (
+	// ErrManifestSignature indicates manufacturing key, signature read, or ECDSA verification failure.
+	ErrManifestSignature = errors.New("pki2: manifest signature verification failed")
+	// ErrManifestInvalid indicates manifest file read, JSON syntax, or schema validation failure.
+	ErrManifestInvalid = errors.New("pki2: invalid factory manifest")
+)
+
 // ManifestHardware describes the commissioned physical hardware bound to FactoryManifest.
 type ManifestHardware struct {
 	WANMAC       string   `json:"wan_mac"`
@@ -101,26 +108,26 @@ func VerifyManifestSignature(manifestBytes, signatureBytes []byte, publicKey *ec
 // the manifest schema. Returns the parsed manifest and the SHA-256 hex digest of the raw manifest.
 func LoadFactoryManifest(manifestPath, signaturePath, publicKeyPath string) (*FactoryManifest, string, error) {
 	if strings.TrimSpace(manifestPath) == "" || strings.TrimSpace(signaturePath) == "" {
-		return nil, "", errors.New("pki2: manifest and signature paths are required")
+		return nil, "", fmt.Errorf("%w: manifest and signature paths are required", ErrManifestInvalid)
 	}
 	pubKey, err := LoadManufacturingPublicKey(publicKeyPath)
 	if err != nil {
-		return nil, "", err
+		return nil, "", fmt.Errorf("%w: %w", ErrManifestSignature, err)
 	}
 	manifestBytes, err := os.ReadFile(manifestPath)
 	if err != nil {
-		return nil, "", fmt.Errorf("pki2: read manifest %q: %w", manifestPath, err)
+		return nil, "", fmt.Errorf("%w: read manifest %q: %w", ErrManifestInvalid, manifestPath, err)
 	}
 	sigBytes, err := os.ReadFile(signaturePath)
 	if err != nil {
-		return nil, "", fmt.Errorf("pki2: read manifest signature %q: %w", signaturePath, err)
+		return nil, "", fmt.Errorf("%w: read manifest signature %q: %w", ErrManifestSignature, signaturePath, err)
 	}
 	if err := VerifyManifestSignature(manifestBytes, sigBytes, pubKey); err != nil {
-		return nil, "", err
+		return nil, "", fmt.Errorf("%w: %w", ErrManifestSignature, err)
 	}
 	manifest, err := ParseFactoryManifest(manifestBytes)
 	if err != nil {
-		return nil, "", err
+		return nil, "", fmt.Errorf("%w: %w", ErrManifestInvalid, err)
 	}
 	sum := sha256.Sum256(manifestBytes)
 	return manifest, hex.EncodeToString(sum[:]), nil
@@ -157,9 +164,9 @@ func validateFactoryManifest(m *FactoryManifest) error {
 	if m.Version != FactoryManifestVersion {
 		return fmt.Errorf("pki2: unsupported factory manifest version %d (expected %d)", m.Version, FactoryManifestVersion)
 	}
-	serial, err := NormalizeSerial(m.Serial)
+	serial, err := SerialFromMAC(m.Serial)
 	if err != nil {
-		return fmt.Errorf("pki2: invalid manifest serial: %w", err)
+		return fmt.Errorf("pki2: invalid manifest serial (must be valid MAC identity): %w", err)
 	}
 	m.Serial = serial
 
@@ -174,6 +181,11 @@ func validateFactoryManifest(m *FactoryManifest) error {
 		return fmt.Errorf("pki2: invalid manifest hardware.wan_mac: %w", err)
 	}
 	m.Hardware.WANMAC = wanMAC
+
+	wanSerial, err := SerialFromMAC(wanMAC)
+	if err != nil || wanSerial != m.Serial {
+		return fmt.Errorf("pki2: manifest serial %q does not match hardware.wan_mac %q", m.Serial, wanMAC)
+	}
 
 	if IsPlaceholderDMI(m.Hardware.ChassisUUID) {
 		return fmt.Errorf("pki2: invalid or placeholder manifest hardware.chassis_uuid %q", m.Hardware.ChassisUUID)

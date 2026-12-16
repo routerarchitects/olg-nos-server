@@ -36,9 +36,10 @@ sudo ethtool -P <wan-interface>
 ```
 
 ### Step 2 — Derive the canonical appliance serial
-Strip colons and lowercase the permanent WAN MAC (`12` hex characters):
+All OLG appliance serials are derived exclusively from the permanent WAN MAC in canonical 12-character lowercase hexadecimal format (without `:` or `-` separators; all-zero, broadcast, and non-MAC serials are rejected):
 
 ```bash
+# Example: 08:97:98:EE:B4:50 -> 089798eeb450
 echo "089798eeb450" > serial.txt
 ```
 
