@@ -124,7 +124,7 @@ The reference PKI 2.0 implementation in OpenWiFi was written for monolithic embe
 
 ### Phase 1: Cryptographic Profiles & CA Hierarchy (REQ-OLG-PKI-01)
 
-* **REQ-OLG-PKI-01.1 (Trust Hierarchy & Environment Isolation):** Initial CA trust is **manually provisioned** into `/etc/olg/factory/birth.ca` (mode `0444 root:root` on `OLG_CERTS`) rather than embedding device-provider CA bundles inside the generic ISO. Operational CA trust obtained or staged during EST enrollment is persisted to `/etc/olg/device-certs/operational.ca` (and `ca.pem` symlink), anchored strictly against authorized trust bundles.
+* **REQ-OLG-PKI-01.1 (Trust Hierarchy & Environment Isolation):** Initial CA trust is **manually provisioned** into `/etc/olg/factory/birth.ca` (mode `0444 root:root` on `OLG_CERTS`) rather than embedding device-provider CA bundles inside the generic ISO. `birth.ca` must contain **authorized root trust anchors only**; intermediate CA certificates must be carried separately in the leaf chain (`birth.crt`) rather than promoted to trust anchors. Operational CA trust obtained or staged during EST enrollment is persisted to `/etc/olg/device-certs/operational.ca` (and `ca.pem` symlink), anchored strictly against authorized trust bundles.
   * Production and QA/Demo/Staging environments must remain strictly isolated: certificates issued under QA/Demo/Staging CAs must be rejected in Production trust contexts and vice versa.
   * Manufacturing manifest verification relies on an independent manufacturing authority verification key rather than device Birth/Operational CA chains.
 * **REQ-OLG-PKI-01.2 (Key & Signature Algorithms):** 
@@ -966,7 +966,7 @@ The reference PKI 2.0 implementation in OpenWiFi was written for monolithic embe
 │   ├── birth.key               # Factory Private Key (0400 root:root, permanent)
 │   ├── birth.crt               # Factory Birth Certificate (0444 root:root, permanent)
 │   ├── birth.ca                # Manually provisioned CA trust bundle (0444 root:root, permanent)
-│   ├── serial.txt              # Authoritative device serial (0444 root:root)
+│   ├── serial.txt              # Commissioned device serial (0444 root:root; must match signed manifest.json)
 │   ├── manifest.json           # Authoritative Hardware Manifest (0444 root:root)
 │   └── manifest.sig            # Detached signature from Manufacturing Root (0444 root:root)
 ├── ca-bundle/                  # Mode 0755 root:root (Manufacturing verification key only; no provider CA certs in ISO)

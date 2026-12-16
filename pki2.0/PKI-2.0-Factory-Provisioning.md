@@ -44,6 +44,8 @@ echo "089798eeb450" > serial.txt
 
 ### Step 3 — Obtain Birth Certificate credentials
 Provision `birth.crt`, `birth.key`, and `birth.ca` from the authorized PKI provider:
+- `birth.ca`: **authorized root trust anchors only** (every certificate in `birth.ca` is loaded as a trust anchor; any intermediate CA certificates must be appended inside `birth.crt`, not placed in `birth.ca`)
+- `birth.crt`: Birth leaf certificate (plus any intermediate CA certificates needed to chain to `birth.ca`)
 - `Subject CN`: `<serial>` (e.g. `089798eeb450`)
 - `Subject O`: `OpenLAN` or `Telecom Infra Project`
 - Validity: `10` to `20` years

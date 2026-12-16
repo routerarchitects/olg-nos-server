@@ -43,6 +43,10 @@ type TrustBundle struct {
 }
 
 // LoadCABundle reads and parses a PEM-encoded CA trust bundle from disk (e.g. /etc/olg/factory/birth.ca).
+//
+// Contract: birth.ca must contain authorized root trust anchors only. Intermediate CAs must be
+// carried separately in the leaf certificate chain (e.g. appended in birth.crt), because every
+// certificate in the loaded bundle is added to TrustBundle.Pool as an x509.CertPool trust anchor.
 func LoadCABundle(path string, env Environment) (*TrustBundle, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, errors.New("pki2: CA bundle path is required")
@@ -54,8 +58,10 @@ func LoadCABundle(path string, env Environment) (*TrustBundle, error) {
 	return ParseCABundlePEM(data, env)
 }
 
-// ParseCABundlePEM parses one or more PEM-encoded CA certificates into a TrustBundle.
-// All blocks must be valid CERTIFICATE blocks with BasicConstraints IsCA=true.
+// ParseCABundlePEM parses one or more PEM-encoded root CA trust anchors into a TrustBundle.
+// Every certificate in pemData must be a valid CERTIFICATE block with BasicConstraints IsCA=true
+// and is added directly to TrustBundle.Pool as a trust anchor; intermediate CAs must not be
+// placed here and should instead be supplied separately via VerifyCertificateChain intermediates.
 func ParseCABundlePEM(pemData []byte, env Environment) (*TrustBundle, error) {
 	if env != "" {
 		parsedEnv, err := ParseEnvironment(string(env))
