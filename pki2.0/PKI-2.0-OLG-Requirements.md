@@ -180,8 +180,8 @@ The reference PKI 2.0 implementation in OpenWiFi was written for monolithic embe
   * To establish authentic appliance identity, the system must maintain an authoritative, cryptographically authenticated identity hierarchy:
     1. **Primary Authority: Cryptographically Authenticated Factory Manifest (`/etc/olg/factory/manifest.json`):**
        - Stamped and stored on the dedicated, read-only `OLG_CERTS` partition during manufacturing commissioning.
-       - Contains the authoritative hardware serial, chassis UUID, MAC addresses, and `birth.crt` public key fingerprint.
-       - Must be cryptographically authenticated via a detached digital signature (`manifest.sig`) verified against the offline manufacturing root public key (`/etc/olg/ca-bundle/manufacturing_root.pub`), or write-protected on a hardware-enforced read-only medium. A manifest lacking a valid cryptographic signature or integrity seal is rejected as unauthenticated.
+       - Contains the authoritative hardware serial, `environment` (`production`, `qa`, or `development`), chassis UUID, MAC addresses, and `birth_public_key_fingerprint` (SHA-256 of DER `SubjectPublicKeyInfo`).
+       - Must be cryptographically authenticated via a detached ECDSA P-256 SHA-256 ASN.1 DER signature (`manifest.sig`) over the exact raw bytes of `manifest.json`, verified against the offline manufacturing root public key (`/etc/olg/ca-bundle/manufacturing_root.pub`), or write-protected on a hardware-enforced read-only medium. A manifest lacking a valid cryptographic signature or integrity seal is rejected as unauthenticated.
     2. **Hardware Root of Trust / TPM 2.0 (if present):** Hardware Endorsement Key (EK) certificate or platform identity.
     3. **Secondary Correlation Checks (Not Standalone Roots of Trust):**
        - **Validated DMI Chassis Serial:** Derived from `dmidecode -s system-serial-number` or `system-uuid`. Evaluated against an explicit blocklist of generic placeholder values. If it matches a placeholder ("Default string", "To be filled by O.E.M.", "System Serial Number", "0123456789", "None", or empty/whitespace), it is rejected as untrusted.
@@ -193,7 +193,7 @@ The reference PKI 2.0 implementation in OpenWiFi was written for monolithic embe
   * Demo deployments must either:
     - Use credentials officially issued by the OpenLAN Demo Birth Issuing CA, or
     - Deploy an isolated local test CA and private EST server explicitly configured to trust the local test CA.
-  * Enabling demo identity mode must be strictly prohibited on production builds (`build_mode: production`).
+  * Enabling demo/development identity mode must be strictly prohibited on production builds (`build_mode: production`).
 
 ---
 
@@ -276,7 +276,7 @@ The reference PKI 2.0 implementation in OpenWiFi was written for monolithic embe
        - **Cryptographic Credential Verification:**
          - Mounts `certs_dev` read-only at a temporary mountpoint (`mount -o ro`) and verifies:
            - `birth.crt`, `birth.key`, and `birth.ca` exist and form an algorithm-neutral cryptographically matched keypair (`pubkey(cert) == pubkey(key)` for RSA or ECDSA P-256).
-           - The cryptographically authenticated factory manifest (`manifest.json` and `manifest.sig`), if present, matches the appliance hardware identity.
+           - The cryptographically authenticated factory manifest (`manifest.json` and detached ECDSA signature `manifest.sig`, verified against `/etc/olg/ca-bundle/manufacturing_root.pub`) is **mandatory** and matches the appliance hardware identity.
        - **Preservation Contract & Authorization Scoping:**
          - Validating an authentic, pre-existing `OLG_CERTS` partition on a canonical layout permits preservation reinstallation without a separate fresh-install authorization token. The physical presence and cryptographic validity of factory identity establishes device provenance.
          - *Important Operator Invariant:* Omission of fresh-install authorization in preservation mode must never be confused with permission to initiate reinstallation without operator control; booting the controlled installer media remains an explicit operator action.
@@ -1079,22 +1079,8 @@ The reference PKI 2.0 implementation in OpenWiFi was written for monolithic embe
   ```yaml
   pki2:
     enabled: true
-    factory:
-      provisioning_mode: manual
-      mount_path: "/etc/olg/factory"
-      birth_ca_file: "/etc/olg/factory/birth.ca"
-    est:
-      default_prod_server: "est.certificates.open-lan.org:443"
-      default_qa_server: "qaest.certificates.open-lan.org:8001"
-      allow_admin_override: true
-    discovery:
-      cds_url: "https://discovery.open-lan.org/v1/devices"
-      fallback_gateway: "openwifi3.routerarchitects.com:15002"
-      allow_insecure_ip_discovery: false
-    storage:
-      partition_label: "OLG_CERTS"
-      partition_size_mb: 32
-      filesystem: "ext4"
+    environment: "production" # production | qa | development
+    est_url: "https://est.certificates.open-lan.org:443"
   ```
 * **REQ-OLG-BLD-08.2 (ISO Installer Integration):**
   * `build.sh` packages the compiled `pki2_client` and `pki2_discovery` Go binaries into `/opt/olg/tools/`.

@@ -18,8 +18,10 @@ func TestParseEnvironment(t *testing.T) {
 		{in: "qa", want: EnvQA},
 		{in: "demo", want: EnvQA},
 		{in: "staging", want: EnvQA},
+		{in: "development", want: EnvDevelopment},
+		{in: "dev", want: EnvDevelopment},
 		{in: "", wantErr: true},
-		{in: "dev", wantErr: true},
+		{in: "unknown", wantErr: true},
 	}
 	for _, tc := range tests {
 		got, err := ParseEnvironment(tc.in)

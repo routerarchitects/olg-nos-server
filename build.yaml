@@ -12,6 +12,13 @@ appliance:
   # Can be overridden via CLI flags '--dev' or '--production'.
   build_mode: "dev"
 
+# PKI 2.0 Lifecycle & Factory Identity Configuration (Phase 2+)
+# No Birth Certificate, private key, or provider CA bundle may be embedded here.
+pki2:
+  enabled: false # Set true to enforce PKI 2.0 factory identity verification on boot
+  environment: "development" # Allowed: production | qa | development
+  est_url: "https://est.lab.example.com:8001"
+
 # ------------------------------------------------------------------------------
 # VyOS Router VM Components
 # Each binary is built (with optional patches) and injected into vyos-golden.qcow2
@@ -71,6 +78,12 @@ host:
       local_path: "tools/cmd/kv_config_init"
       dest: "tools/kv_config_init"
       build_cmd: "CGO_ENABLED=0 go build -ldflags='-w -s' -o {output} ./cmd/kv_config_init"
+
+    - name: pki2_client
+      type: go
+      local_path: "tools/cmd/pki2_client"
+      dest: "tools/pki2_client"
+      build_cmd: "CGO_ENABLED=0 go build -ldflags='-w -s' -o {output} ./cmd/pki2_client"
 
   containers:
     - name: ucentral-client

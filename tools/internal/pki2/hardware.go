@@ -1,0 +1,179 @@
+package pki2
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+// HardwareIdentity holds inspected host hardware and boot identifiers.
+type HardwareIdentity struct {
+	WANMAC      string
+	WANPCI      string
+	WANDriver   string
+	ChassisUUID string
+	DMISerial   string
+	BootID      string
+}
+
+// HardwareInspector abstracts host sysfs/procfs reads for unit testability.
+type HardwareInspector interface {
+	Inspect(wanPCI string) (HardwareIdentity, error)
+}
+
+// SysfsHardwareInspector reads real hardware identity from Linux /sys and /proc.
+type SysfsHardwareInspector struct {
+	SysRoot  string // defaults to "/sys"
+	ProcRoot string // defaults to "/proc"
+}
+
+// Inspect reads the WAN PCI driver, live permanent/sysfs MAC (when not on vfio-pci),
+// DMI chassis UUID/serial, and Linux boot_id.
+func (s SysfsHardwareInspector) Inspect(wanPCI string) (HardwareIdentity, error) {
+	sysRoot := s.SysRoot
+	if sysRoot == "" {
+		sysRoot = "/sys"
+	}
+	procRoot := s.ProcRoot
+	if procRoot == "" {
+		procRoot = "/proc"
+	}
+
+	var hw HardwareIdentity
+	hw.WANPCI = strings.TrimSpace(wanPCI)
+
+	if bootBytes, err := os.ReadFile(filepath.Join(procRoot, "sys/kernel/random/boot_id")); err == nil {
+		hw.BootID = strings.TrimSpace(string(bootBytes))
+	}
+	if uuidBytes, err := os.ReadFile(filepath.Join(sysRoot, "class/dmi/id/product_uuid")); err == nil {
+		hw.ChassisUUID = strings.TrimSpace(string(uuidBytes))
+	}
+	if dmiBytes, err := os.ReadFile(filepath.Join(sysRoot, "class/dmi/id/product_serial")); err == nil {
+		hw.DMISerial = strings.TrimSpace(string(dmiBytes))
+	}
+
+	if hw.WANPCI != "" {
+		devDir := filepath.Join(sysRoot, "bus/pci/devices", hw.WANPCI)
+		if driverLink, err := os.Readlink(filepath.Join(devDir, "driver")); err == nil {
+			hw.WANDriver = filepath.Base(driverLink)
+		}
+		if hw.WANDriver != "vfio-pci" {
+			netDir := filepath.Join(devDir, "net")
+			if entries, err := os.ReadDir(netDir); err == nil && len(entries) > 0 {
+				addrPath := filepath.Join(netDir, entries[0].Name(), "address")
+				if macBytes, err := os.ReadFile(addrPath); err == nil {
+					hw.WANMAC = strings.TrimSpace(string(macBytes))
+				}
+			}
+		}
+	}
+
+	return hw, nil
+}
+
+// NormalizeMAC validates a MAC address (12 hex digits or 6 two-hex octets with ':' or '-')
+// and returns it in canonical colon-separated lowercase format ("08:97:98:ee:b4:50").
+func NormalizeMAC(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", errors.New("pki2: MAC address is empty")
+	}
+
+	var hex12 string
+	switch {
+	case strings.Contains(trimmed, ":"):
+		h, ok := parseSeparatedMAC(trimmed, ":")
+		if !ok {
+			return "", fmt.Errorf("pki2: invalid MAC address %q", raw)
+		}
+		hex12 = h
+	case strings.Contains(trimmed, "-"):
+		h, ok := parseSeparatedMAC(trimmed, "-")
+		if !ok {
+			return "", fmt.Errorf("pki2: invalid MAC address %q", raw)
+		}
+		hex12 = h
+	default:
+		lower := strings.ToLower(trimmed)
+		if !isHex12(lower) {
+			return "", fmt.Errorf("pki2: invalid MAC address %q", raw)
+		}
+		hex12 = lower
+	}
+
+	if hex12 == "000000000000" || hex12 == "ffffffffffff" {
+		return "", fmt.Errorf("pki2: invalid placeholder MAC address %q", raw)
+	}
+
+	return fmt.Sprintf("%s:%s:%s:%s:%s:%s",
+		hex12[0:2], hex12[2:4], hex12[4:6], hex12[6:8], hex12[8:10], hex12[10:12]), nil
+}
+
+// IsPlaceholderDMI returns true when a DMI serial or UUID is empty or a generic OEM placeholder.
+func IsPlaceholderDMI(val string) bool {
+	trimmed := strings.TrimSpace(val)
+	if trimmed == "" {
+		return true
+	}
+	lower := strings.ToLower(trimmed)
+	switch lower {
+	case "default string",
+		"to be filled by o.e.m.",
+		"system serial number",
+		"0123456789",
+		"none",
+		"n/a",
+		"na",
+		"unknown",
+		"not specified",
+		"chassis serial number",
+		"00000000-0000-0000-0000-000000000000",
+		"ffffffff-ffff-ffff-ffff-ffffffffffff":
+		return true
+	}
+	allZero := true
+	for i := 0; i < len(lower); i++ {
+		if lower[i] != '0' && lower[i] != '-' {
+			allZero = false
+			break
+		}
+	}
+	return allZero
+}
+
+// VerifyHardwareIdentity correlates live/verified hardware attributes against the signed manifest.
+func VerifyHardwareIdentity(manifest *FactoryManifest, hw HardwareIdentity) error {
+	if manifest == nil {
+		return errors.New("pki2: factory manifest is nil")
+	}
+
+	gotMAC, err := NormalizeMAC(hw.WANMAC)
+	if err != nil {
+		return fmt.Errorf("pki2: invalid hardware WAN MAC: %w", err)
+	}
+	wantMAC, err := NormalizeMAC(manifest.Hardware.WANMAC)
+	if err != nil {
+		return fmt.Errorf("pki2: invalid manifest WAN MAC: %w", err)
+	}
+	if gotMAC != wantMAC {
+		return fmt.Errorf("pki2: WAN MAC mismatch: hardware %q, manifest %q", gotMAC, wantMAC)
+	}
+
+	// Ensure manifest.Serial matches WAN MAC when manifest.Serial is a MAC identity.
+	if macHex, err := NormalizeSerial(gotMAC); err == nil {
+		if isHex12(manifest.Serial) && manifest.Serial != macHex {
+			return fmt.Errorf("pki2: manifest serial %q does not match WAN MAC %q", manifest.Serial, macHex)
+		}
+	}
+
+	if IsPlaceholderDMI(hw.ChassisUUID) {
+		return fmt.Errorf("pki2: hardware chassis UUID %q is missing or a generic placeholder", hw.ChassisUUID)
+	}
+	if !strings.EqualFold(strings.TrimSpace(hw.ChassisUUID), strings.TrimSpace(manifest.Hardware.ChassisUUID)) {
+		return fmt.Errorf("pki2: chassis UUID mismatch: hardware %q, manifest %q", strings.TrimSpace(hw.ChassisUUID), manifest.Hardware.ChassisUUID)
+	}
+
+	return nil
+}

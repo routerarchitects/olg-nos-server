@@ -15,8 +15,9 @@ import (
 type Environment string
 
 const (
-	EnvProduction Environment = "production"
-	EnvQA         Environment = "qa"
+	EnvProduction  Environment = "production"
+	EnvQA          Environment = "qa"
+	EnvDevelopment Environment = "development"
 )
 
 // ParseEnvironment validates and normalizes a trust environment name.
@@ -26,6 +27,8 @@ func ParseEnvironment(raw string) (Environment, error) {
 		return EnvProduction, nil
 	case EnvQA, "demo", "staging":
 		return EnvQA, nil
+	case EnvDevelopment, "dev":
+		return EnvDevelopment, nil
 	default:
 		return "", fmt.Errorf("pki2: unsupported trust environment %q", raw)
 	}

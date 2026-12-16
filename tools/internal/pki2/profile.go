@@ -146,11 +146,11 @@ func ValidateCertificateLifetime(cert *x509.Certificate, profile CertificateProf
 			if na.Before(minEnd) || na.After(maxEnd) {
 				return fmt.Errorf("pki2: production operational certificate lifetime (%s to %s) outside required 1 to 5 year range", nb.Format(time.RFC3339), na.Format(time.RFC3339))
 			}
-		case EnvQA:
+		case EnvQA, EnvDevelopment:
 			minEnd := nb.AddDate(0, 0, 30)
 			maxEnd := nb.AddDate(0, 0, 90)
 			if na.Before(minEnd) || na.After(maxEnd) {
-				return fmt.Errorf("pki2: qa operational certificate lifetime (%s to %s) outside required 30 to 90 day range", nb.Format(time.RFC3339), na.Format(time.RFC3339))
+				return fmt.Errorf("pki2: %s operational certificate lifetime (%s to %s) outside required 30 to 90 day range", parsedEnv, nb.Format(time.RFC3339), na.Format(time.RFC3339))
 			}
 		}
 		return nil

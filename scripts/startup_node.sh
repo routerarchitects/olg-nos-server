@@ -806,22 +806,35 @@ cp -f "$CERTS_DIR/ca.crt" "$GUEST_SECRETS_DIR/ca.crt" 2>/dev/null || true
 [ -f "$BASE_DIR/config/nats.conf" ] && [ "$BASE_DIR/config" != "$CONFIG_DIR" ] && cp -f "$BASE_DIR/config/nats.conf" "$CONFIG_DIR/nats.conf"
 [ -f "$BASE_DIR/config/docker-compose.yml" ] && [ "$BASE_DIR/config/docker-compose.yml" != "$OPT_OLG_DIR/docker-compose.yml" ] && cp -f "$BASE_DIR/config/docker-compose.yml" "$OPT_OLG_DIR/docker-compose.yml"
 
-# Sync cloud TLS certs if provisioned in client repository or custom path
-if [ -d "$BASE_DIR/../TIP-olg-ucentral-client/certs" ]; then
-  cp -f "$BASE_DIR/../TIP-olg-ucentral-client/certs"/* "$DEVICE_CERTS_DIR/" 2>/dev/null || true
+# Sync cloud TLS certs only when PKI 2.0 gating is disabled (legacy mode)
+PKI2_CONFIG_FILE="${PKI2_CONFIG_FILE:-$ETC_OLG_DIR/pki2.json}"
+PKI2_ENABLED="false"
+if [ "${OLG_PKI2_ENABLED:-}" = "true" ]; then
+  PKI2_ENABLED="true"
+elif [ -f "$PKI2_CONFIG_FILE" ] && [ "$(jq -r '.enabled // false' "$PKI2_CONFIG_FILE" 2>/dev/null || echo false)" = "true" ]; then
+  PKI2_ENABLED="true"
 fi
+PKI2_FACTORY_VERIFIED="false"
 
-# Migration/backward compatibility: If certs were placed in client/ or guest-secrets/, sync to device-certs/
-if [ ! -f "$DEVICE_CERTS_DIR/cert.pem" ] && [ -f "$CLIENT_DIR/cert.pem" ]; then
-  cp -f "$CLIENT_DIR/cert.pem" "$DEVICE_CERTS_DIR/cert.pem" 2>/dev/null || true
-fi
-if [ ! -f "$DEVICE_CERTS_DIR/key.pem" ] && [ -f "$CLIENT_DIR/key.pem" ]; then
-  cp -f "$CLIENT_DIR/key.pem" "$DEVICE_CERTS_DIR/key.pem" 2>/dev/null || true
-fi
-if [ ! -f "$DEVICE_CERTS_DIR/ca.pem" ] && [ -f "$CLIENT_DIR/ca.pem" ]; then
-  cp -f "$CLIENT_DIR/ca.pem" "$DEVICE_CERTS_DIR/ca.pem" 2>/dev/null || true
-elif [ ! -f "$DEVICE_CERTS_DIR/ca.pem" ] && [ -f "$CLIENT_DIR/cas.pem" ]; then
-  cp -f "$CLIENT_DIR/cas.pem" "$DEVICE_CERTS_DIR/ca.pem" 2>/dev/null || true
+if [ "$PKI2_ENABLED" != "true" ]; then
+  if [ -d "$BASE_DIR/../TIP-olg-ucentral-client/certs" ]; then
+    cp -f "$BASE_DIR/../TIP-olg-ucentral-client/certs"/* "$DEVICE_CERTS_DIR/" 2>/dev/null || true
+  fi
+
+  # Migration/backward compatibility: If certs were placed in client/ or guest-secrets/, sync to device-certs/
+  if [ ! -f "$DEVICE_CERTS_DIR/cert.pem" ] && [ -f "$CLIENT_DIR/cert.pem" ]; then
+    cp -f "$CLIENT_DIR/cert.pem" "$DEVICE_CERTS_DIR/cert.pem" 2>/dev/null || true
+  fi
+  if [ ! -f "$DEVICE_CERTS_DIR/key.pem" ] && [ -f "$CLIENT_DIR/key.pem" ]; then
+    cp -f "$CLIENT_DIR/key.pem" "$DEVICE_CERTS_DIR/key.pem" 2>/dev/null || true
+  fi
+  if [ ! -f "$DEVICE_CERTS_DIR/ca.pem" ] && [ -f "$CLIENT_DIR/ca.pem" ]; then
+    cp -f "$CLIENT_DIR/ca.pem" "$DEVICE_CERTS_DIR/ca.pem" 2>/dev/null || true
+  elif [ ! -f "$DEVICE_CERTS_DIR/ca.pem" ] && [ -f "$CLIENT_DIR/cas.pem" ]; then
+    cp -f "$CLIENT_DIR/cas.pem" "$DEVICE_CERTS_DIR/ca.pem" 2>/dev/null || true
+  fi
+else
+  log_info "PKI 2.0 enabled: skipping legacy cloud certificate migration."
 fi
 
 # Ensure device-certs directory is accessible (0755 root:root)
@@ -848,28 +861,59 @@ mkdir -p /etc/ucentral
 INTERFACE_MAP_FILE="/etc/ucentral/interface_map.json"
 
 SYS_SERIAL=""
-if [ -f "$INTERFACE_MAP_FILE" ] && jq empty "$INTERFACE_MAP_FILE" 2>/dev/null && [ -n "$(jq -r '.serial // empty' "$INTERFACE_MAP_FILE" 2>/dev/null)" ]; then
-  SYS_SERIAL=$(jq -r '.serial' "$INTERFACE_MAP_FILE")
-  log_info "Preserving existing appliance serial from $INTERFACE_MAP_FILE: $SYS_SERIAL"
-fi
+if [ "$PKI2_ENABLED" = "true" ]; then
+  PKI2_BIN=""
+  for candidate in "$TOOLS_DIR/pki2_client" "$BASE_DIR/tools/pki2_client"; do
+    if [ -x "$candidate" ]; then
+      PKI2_BIN="$candidate"
+      break
+    fi
+  done
 
-if [ -z "$SYS_SERIAL" ]; then
-  # Resolve authoritative 12-char lowercase MAC serial (WAN primary)
-  wan_raw_mac="${EXP_WAN_MAC:-$(get_pci_mac "$WAN_PCI" 2>/dev/null || true)}"
-  SYS_SERIAL=$(echo "$wan_raw_mac" | tr -d ':' | tr -d '-' | tr '[:upper:]' '[:lower:]')
+  if [ -z "$PKI2_BIN" ]; then
+    log_error "PKI 2.0 enabled, but pki2_client binary was not found; blocking cloud onboarding."
+  else
+    log_info "Running PKI 2.0 factory identity verification via $PKI2_BIN..."
+    PKI2_ERR_FILE=$(mktemp)
+    if PKI2_OUT=$("$PKI2_BIN" --mode verify-factory --host-config "$PKI2_CONFIG_FILE" --wan-pci "${WAN_PCI:-}" --interface-map "$INTERFACE_MAP_FILE" --output json 2>"$PKI2_ERR_FILE"); then
+      SYS_SERIAL=$(jq -r '.serial // empty' <<< "$PKI2_OUT" 2>/dev/null || true)
+      if [ -n "$SYS_SERIAL" ]; then
+        PKI2_FACTORY_VERIFIED="true"
+        log_info "PKI 2.0 factory identity verified (serial: $SYS_SERIAL) [OK]."
+      else
+        log_error "PKI 2.0 factory verification returned empty serial; blocking cloud onboarding."
+      fi
+    else
+      PKI2_ERR_MSG=$(cat "$PKI2_ERR_FILE" 2>/dev/null || true)
+      log_error "PKI 2.0 factory identity verification failed: ${PKI2_ERR_MSG:-unknown error}"
+      log_error "Blocking cloud onboarding while preserving local routing functionality."
+    fi
+    rm -f "$PKI2_ERR_FILE"
+  fi
+else
+  if [ -f "$INTERFACE_MAP_FILE" ] && jq empty "$INTERFACE_MAP_FILE" 2>/dev/null && [ -n "$(jq -r '.serial // empty' "$INTERFACE_MAP_FILE" 2>/dev/null)" ]; then
+    SYS_SERIAL=$(jq -r '.serial' "$INTERFACE_MAP_FILE")
+    log_info "Preserving existing appliance serial from $INTERFACE_MAP_FILE: $SYS_SERIAL"
+  fi
 
-  # Fallback to explicit serial in profile if WAN MAC is not available
-  [ -z "$SYS_SERIAL" ] && SYS_SERIAL=$(jq -r '.serial // empty' "$HARDWARE_PROFILE" 2>/dev/null || true)
-
-  # Fallback to Host Management or LAN USB MAC
-  [ -z "$SYS_SERIAL" ] && SYS_SERIAL=$(echo "${EXP_PROT_MAC:-${LAN_USB_MAC:-}}" | tr -d ':' | tr -d '-' | tr '[:upper:]' '[:lower:]')
-
-  # Fallback to DMI if no MAC available
   if [ -z "$SYS_SERIAL" ]; then
-    SYS_SERIAL=$(cat /sys/class/dmi/id/product_serial 2>/dev/null || true)
-    [ "$SYS_SERIAL" = "None" ] && SYS_SERIAL=""
-    [ -z "$SYS_SERIAL" ] && SYS_SERIAL=$(cat /sys/class/dmi/id/product_uuid 2>/dev/null || true)
-    [ -z "$SYS_SERIAL" ] && SYS_SERIAL="default-serial"
+    # Resolve authoritative 12-char lowercase MAC serial (WAN primary)
+    wan_raw_mac="${EXP_WAN_MAC:-$(get_pci_mac "$WAN_PCI" 2>/dev/null || true)}"
+    SYS_SERIAL=$(echo "$wan_raw_mac" | tr -d ':' | tr -d '-' | tr '[:upper:]' '[:lower:]')
+
+    # Fallback to explicit serial in profile if WAN MAC is not available
+    [ -z "$SYS_SERIAL" ] && SYS_SERIAL=$(jq -r '.serial // empty' "$HARDWARE_PROFILE" 2>/dev/null || true)
+
+    # Fallback to Host Management or LAN USB MAC
+    [ -z "$SYS_SERIAL" ] && SYS_SERIAL=$(echo "${EXP_PROT_MAC:-${LAN_USB_MAC:-}}" | tr -d ':' | tr -d '-' | tr '[:upper:]' '[:lower:]')
+
+    # Fallback to DMI if no MAC available
+    if [ -z "$SYS_SERIAL" ]; then
+      SYS_SERIAL=$(cat /sys/class/dmi/id/product_serial 2>/dev/null || true)
+      [ "$SYS_SERIAL" = "None" ] && SYS_SERIAL=""
+      [ -z "$SYS_SERIAL" ] && SYS_SERIAL=$(cat /sys/class/dmi/id/product_uuid 2>/dev/null || true)
+      [ -z "$SYS_SERIAL" ] && SYS_SERIAL="default-serial"
+    fi
   fi
 fi
 
@@ -1054,7 +1098,12 @@ if ! "$KV_INIT_BIN" \
 fi
 log_info "VyOS declarative state seeded into NATS KV [OK]."
 
-docker compose -f "$OPT_OLG_DIR/docker-compose.yml" up -d ucentral-client
+if [ "$PKI2_ENABLED" = "true" ] && [ "$PKI2_FACTORY_VERIFIED" != "true" ]; then
+  log_error "PKI 2.0 factory verification failed: ucentral-client will NOT be started (cloud onboarding blocked)."
+  docker compose -f "$OPT_OLG_DIR/docker-compose.yml" stop ucentral-client 2>/dev/null || true
+else
+  docker compose -f "$OPT_OLG_DIR/docker-compose.yml" up -d ucentral-client
+fi
 
 # ------------------------------------------------------------------------------
 # Phase 8: Idempotent VFIO PCI Driver Binding for WAN Controller

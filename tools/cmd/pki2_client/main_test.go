@@ -1,0 +1,173 @@
+package main
+
+import (
+	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/hex"
+	"encoding/json"
+	"encoding/pem"
+	"math/big"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/routerarchitects/olg-ubuntu-orchestrator/tools/internal/pki2"
+)
+
+type stubInspector struct {
+	hw pki2.HardwareIdentity
+}
+
+func (s stubInspector) Inspect(string) (pki2.HardwareIdentity, error) {
+	return s.hw, nil
+}
+
+func setupCLITestEnv(t *testing.T, env string) (factoryDir, pubKeyPath, bootRecordPath, ifaceMapPath, hostCfgPath string) {
+	t.Helper()
+	now := time.Now().UTC()
+	root := t.TempDir()
+	factoryDir = filepath.Join(root, "factory")
+	caDir := filepath.Join(root, "ca-bundle")
+	_ = os.MkdirAll(factoryDir, 0o755)
+	_ = os.MkdirAll(caDir, 0o755)
+
+	caKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "OpenLAN Root CA", Organization: []string{"OpenLAN"}},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.AddDate(25, 0, 0),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, _ := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	caCert, _ := x509.ParseCertificate(caDER)
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
+
+	leafKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	leafTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(2),
+		Subject:               pkix.Name{CommonName: "089798eeb450", Organization: []string{"OpenLAN"}},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.AddDate(15, 0, 0),
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		BasicConstraintsValid: true,
+	}
+	leafDER, _ := x509.CreateCertificate(rand.Reader, leafTmpl, caCert, &leafKey.PublicKey, caKey)
+	leafCert, _ := x509.ParseCertificate(leafDER)
+	leafPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER})
+	leafKeyDER, _ := x509.MarshalECPrivateKey(leafKey)
+	leafKeyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: leafKeyDER})
+
+	pubFP, _ := pki2.PublicKeyFingerprint(leafCert)
+
+	mfgPriv, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	mfgPubDER, _ := x509.MarshalPKIXPublicKey(&mfgPriv.PublicKey)
+	mfgPubPEM := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: mfgPubDER})
+
+	manifest := pki2.FactoryManifest{
+		Version:     1,
+		Serial:      "089798eeb450",
+		Environment: env,
+		Hardware: pki2.ManifestHardware{
+			WANMAC:      "08:97:98:ee:b4:50",
+			ChassisUUID: "11111111-2222-3333-4444-555555555555",
+		},
+		BirthPublicKeyFingerprint: pubFP,
+	}
+	rawManifest, _ := json.MarshalIndent(manifest, "", "  ")
+	sum := sha256.Sum256(rawManifest)
+	sig, _ := ecdsa.SignASN1(rand.Reader, mfgPriv, sum[:])
+
+	writeFile := func(p string, b []byte, mode os.FileMode) {
+		_ = os.WriteFile(p, b, mode)
+		_ = os.Chmod(p, mode)
+	}
+	writeFile(filepath.Join(factoryDir, "birth.crt"), leafPEM, 0o444)
+	writeFile(filepath.Join(factoryDir, "birth.key"), leafKeyPEM, 0o400)
+	writeFile(filepath.Join(factoryDir, "birth.ca"), caPEM, 0o444)
+	writeFile(filepath.Join(factoryDir, "serial.txt"), []byte("089798eeb450\n"), 0o444)
+	writeFile(filepath.Join(factoryDir, "manifest.json"), rawManifest, 0o444)
+	writeFile(filepath.Join(factoryDir, "manifest.sig"), sig, 0o444)
+
+	pubKeyPath = filepath.Join(caDir, "manufacturing_root.pub")
+	writeFile(pubKeyPath, mfgPubPEM, 0o444)
+
+	bootRecordPath = filepath.Join(root, "run/olg/factory-verification.json")
+	ifaceMapPath = filepath.Join(root, "etc/ucentral/interface_map.json")
+	hostCfgPath = filepath.Join(root, "etc/olg/pki2.json")
+	_ = os.MkdirAll(filepath.Dir(hostCfgPath), 0o755)
+	_ = os.WriteFile(hostCfgPath, []byte(`{"enabled":true,"environment":"`+env+`"}`), 0o644)
+	_ = hex.EncodeToString(sum[:])
+
+	return factoryDir, pubKeyPath, bootRecordPath, ifaceMapPath, hostCfgPath
+}
+
+func TestPKI2ClientVerifyFactoryCLI(t *testing.T) {
+	factoryDir, pubKeyPath, bootRecordPath, ifaceMapPath, hostCfgPath := setupCLITestEnv(t, "production")
+	insp := stubInspector{hw: pki2.HardwareIdentity{
+		WANMAC:      "08:97:98:ee:b4:50",
+		WANPCI:      "0000:02:00.0",
+		WANDriver:   "igc",
+		ChassisUUID: "11111111-2222-3333-4444-555555555555",
+		BootID:      "boot-1",
+	}}
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{
+		"--mode", "verify-factory",
+		"--factory-dir", factoryDir,
+		"--manufacturing-pubkey", pubKeyPath,
+		"--boot-record", bootRecordPath,
+		"--interface-map", ifaceMapPath,
+		"--host-config", hostCfgPath,
+		"--wan-pci", "0000:02:00.0",
+		"--skip-ownership-check",
+		"--output", "json",
+	}, &stdout, &stderr, insp)
+	if code != 0 {
+		t.Fatalf("expected exit 0, got %d (stderr=%s)", code, stderr.String())
+	}
+
+	var res pki2.FactoryVerificationResult
+	if err := json.Unmarshal(stdout.Bytes(), &res); err != nil {
+		t.Fatalf("decode json stdout: %v", err)
+	}
+	if res.Serial != "089798eeb450" || !res.HardwareVerified {
+		t.Fatalf("unexpected CLI result: %+v", res)
+	}
+
+	// Production host config cannot be bypassed via --env development.
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{
+		"--mode", "verify-factory",
+		"--factory-dir", factoryDir,
+		"--manufacturing-pubkey", pubKeyPath,
+		"--boot-record", bootRecordPath,
+		"--interface-map", ifaceMapPath,
+		"--host-config", hostCfgPath,
+		"--env", "development",
+		"--wan-pci", "0000:02:00.0",
+		"--skip-ownership-check",
+	}, &stdout, &stderr, insp)
+	if code == 0 || !strings.Contains(stderr.String(), pki2.ErrCodeEnvironmentMismatch) {
+		t.Fatalf("expected environment mismatch rejection, got code=%d stderr=%s", code, stderr.String())
+	}
+
+	// Missing mode fails with exit code 2.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run(nil, &stdout, &stderr, insp); code != 2 {
+		t.Fatalf("expected exit 2 for missing --mode, got %d", code)
+	}
+}
