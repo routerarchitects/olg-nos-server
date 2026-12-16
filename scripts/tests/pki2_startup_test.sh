@@ -135,4 +135,36 @@ if grep -q "up -d ucentral-client" "$DOCKER_LOG"; then
   exit 1
 fi
 
+# 7. Decoupled local hardware map vs cloud identity map on verification failure & success
+UCENTRAL_MAP="$TMP_DIR/ucentral_interface_map.json"
+GUEST_MAP="$TMP_DIR/guest_interface_map.json"
+SAMPLE_MAPPING='{"host_port":"eth0","pci_address":"0000:02:00.0","vyos_port":"wan","role":"wan"}'
+
+# 7a. Fresh uncommissioned cold boot (no pre-existing ucentral map) -> guest map written, ucentral map NOT created
+rm -f "$UCENTRAL_MAP" "$GUEST_MAP"
+pki2_sync_interface_maps "enabled" "false" "$UCENTRAL_MAP" "$GUEST_MAP" "" "false" "$SAMPLE_MAPPING"
+if [ -e "$UCENTRAL_MAP" ]; then
+  echo "FAIL: uncommissioned failed verification must not create ucentral interface_map.json" >&2
+  exit 1
+fi
+if [ ! -f "$GUEST_MAP" ] || ! jq -e '.mappings | length == 1' "$GUEST_MAP" >/dev/null; then
+  echo "FAIL: guest interface_map.json must be populated for VyOS local routing" >&2
+  exit 1
+fi
+assert_eq "$(jq -r '.serial' "$GUEST_MAP")" "" "guest map serial must be empty on failed verification"
+
+# 7b. Existing tampered ucentral map -> preserved untouched, guest map still updated
+printf '{"serial":"deadbeefcafe"}' > "$UCENTRAL_MAP"
+pki2_sync_interface_maps "enabled" "false" "$UCENTRAL_MAP" "$GUEST_MAP" "" "false" "$SAMPLE_MAPPING"
+assert_eq "$(jq -r '.serial' "$UCENTRAL_MAP")" "deadbeefcafe" "tampered ucentral map must be preserved"
+if ! jq -e '.mappings[0].vyos_port == "wan"' "$GUEST_MAP" >/dev/null; then
+  echo "FAIL: guest map must still be updated for local routing" >&2
+  exit 1
+fi
+
+# 7c. Successful verification -> both ucentral map and guest map carry verified serial
+pki2_sync_interface_maps "enabled" "true" "$UCENTRAL_MAP" "$GUEST_MAP" "089798eeb450" "false" "$SAMPLE_MAPPING"
+assert_eq "$(jq -r '.serial' "$UCENTRAL_MAP")" "089798eeb450" "verified ucentral map serial"
+assert_eq "$(jq -r '.serial' "$GUEST_MAP")" "089798eeb450" "verified guest map serial"
+
 echo "PASS: pki2_startup_test.sh"

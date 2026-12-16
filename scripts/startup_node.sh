@@ -958,27 +958,7 @@ if [ -n "${HARDWARE_PROFILE:-}" ] && [ -f "$HARDWARE_PROFILE" ]; then
   fi
 fi
 
-if ! pki2_should_write_interface_map "$PKI2_MODE" "$PKI2_VERIFIED"; then
-  log_error "PKI 2.0 factory verification failed: preserving existing $INTERFACE_MAP_FILE untouched (tamper/diagnostic evidence retained)."
-else
-  cat <<EOF > /etc/ucentral/interface_map.json.tmp
-{
-  "serial": "${SYS_SERIAL}",
-  "allow_inferred_fallback": ${ALLOW_INF_FALLBACK},
-  "mappings": [
-    ${MAPPINGS_JSON}
-  ]
-}
-EOF
-  chmod 0644 /etc/ucentral/interface_map.json.tmp 2>/dev/null || true
-  mv -f /etc/ucentral/interface_map.json.tmp "$INTERFACE_MAP_FILE"
-  log_info "Reconciled interface map at $INTERFACE_MAP_FILE (serial: $SYS_SERIAL) [OK]."
-
-  # Synchronize interface map to guest secrets for VyOS interface reconciliation
-  cp -f "$INTERFACE_MAP_FILE" "$GUEST_SECRETS_DIR/interface_map.json"
-  chmod 0644 "$GUEST_SECRETS_DIR/interface_map.json" 2>/dev/null || true
-  log_info "Synchronized interface map to guest secrets at $GUEST_SECRETS_DIR/interface_map.json [OK]."
-fi
+pki2_sync_interface_maps "$PKI2_MODE" "$PKI2_VERIFIED" "$INTERFACE_MAP_FILE" "$GUEST_SECRETS_DIR/interface_map.json" "$SYS_SERIAL" "$ALLOW_INF_FALLBACK" "$MAPPINGS_JSON"
 
 cat <<EOF > "$GUEST_SECRETS_DIR/agent.env"
 NATS_SERVER=tls://192.168.254.2:4222

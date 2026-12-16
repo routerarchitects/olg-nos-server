@@ -139,3 +139,53 @@ pki2_apply_ucentral_lifecycle() {
   log_error "PKI 2.0 factory verification failed ($pki2_mode): ucentral-client will NOT be started (cloud onboarding blocked)."
   pki2_stop_ucentral_client "$compose_file"
 }
+
+# pki2_sync_interface_maps <pki2_mode> <factory_verified> <iface_map_file> <guest_map_file> <sys_serial> <allow_fallback> <mappings_json>
+# Writes /etc/ucentral/interface_map.json only when allowed (legacy or verified PKI 2.0).
+# Always writes a local-only hardware map to guest_map_file so VyOS local routing works
+# even when factory identity verification fails (without writing an unverified serial).
+pki2_sync_interface_maps() {
+  local pki2_mode="${1:-disabled}"
+  local factory_verified="${2:-false}"
+  local iface_map_file="${3:?iface_map_file required}"
+  local guest_map_file="${4:?guest_map_file required}"
+  local sys_serial="${5:-}"
+  local allow_fallback="${6:-false}"
+  local mappings_json="${7:-}"
+
+  if pki2_should_write_interface_map "$pki2_mode" "$factory_verified"; then
+    local tmp_file="${iface_map_file}.tmp"
+    cat <<EOF > "$tmp_file"
+{
+  "serial": "${sys_serial}",
+  "allow_inferred_fallback": ${allow_fallback},
+  "mappings": [
+    ${mappings_json}
+  ]
+}
+EOF
+    chmod 0644 "$tmp_file" 2>/dev/null || true
+    mv -f "$tmp_file" "$iface_map_file"
+    log_info "Reconciled interface map at $iface_map_file (serial: $sys_serial) [OK]."
+
+    cp -f "$iface_map_file" "$guest_map_file"
+    chmod 0644 "$guest_map_file" 2>/dev/null || true
+    log_info "Synchronized interface map to guest secrets at $guest_map_file [OK]."
+    return 0
+  fi
+
+  log_error "PKI 2.0 factory verification failed: preserving existing $iface_map_file untouched (tamper/diagnostic evidence retained)."
+  local guest_tmp="${guest_map_file}.tmp"
+  cat <<EOF > "$guest_tmp"
+{
+  "serial": "",
+  "allow_inferred_fallback": ${allow_fallback},
+  "mappings": [
+    ${mappings_json}
+  ]
+}
+EOF
+  chmod 0644 "$guest_tmp" 2>/dev/null || true
+  mv -f "$guest_tmp" "$guest_map_file"
+  log_info "Synchronized local-only hardware interface map to $guest_map_file (cloud identity omitted) [OK]."
+}
