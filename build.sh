@@ -3205,6 +3205,10 @@ EOF_PERM
     sed -i "s|^TARGET_USER=.*|TARGET_USER=\"\${1:-${host_admin_username}}\"|" "$payload_dir/finish_install.sh"
     chmod 0755 "$payload_dir/finish_install.sh"
   fi
+  if [ -f "$BUILD_DIR/iso/scripts/install_storage_gate.py" ]; then
+    cp -f "$BUILD_DIR/iso/scripts/install_storage_gate.py" "$payload_dir/install_storage_gate.py"
+    chmod 0755 "$payload_dir/install_storage_gate.py"
+  fi
 
   # Copy GRUB bootloader and autoinstall files
   cp -f "$BUILD_DIR/iso/grub/grub.cfg" "$iso_extract/boot/grub/grub.cfg" 2>/dev/null || true
@@ -3216,6 +3220,8 @@ EOF_PERM
   mkdir -p "$iso_extract/autoinstall" "$iso_extract/nocloud"
   cp -f "$BUILD_DIR/iso/autoinstall/user-data" "$iso_extract/autoinstall/user-data"
   cp -f "$BUILD_DIR/iso/autoinstall/meta-data" "$iso_extract/autoinstall/meta-data"
+  cp -f "$BUILD_DIR/iso/autoinstall/curtin-storage-fresh.yaml" "$iso_extract/autoinstall/curtin-storage-fresh.yaml"
+  cp -f "$BUILD_DIR/iso/autoinstall/curtin-storage-preserve.yaml" "$iso_extract/autoinstall/curtin-storage-preserve.yaml"
   cp -f "$BUILD_DIR/iso/autoinstall/user-data" "$iso_extract/nocloud/user-data"
   cp -f "$BUILD_DIR/iso/autoinstall/meta-data" "$iso_extract/nocloud/meta-data"
   cp -f "$BUILD_DIR/iso/autoinstall/user-data" "$iso_extract/user-data"

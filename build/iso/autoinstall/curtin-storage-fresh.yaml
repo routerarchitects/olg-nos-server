@@ -1,0 +1,70 @@
+# Canonical GPT Storage Layout — Fresh Bare-Metal Installation (REQ-OLG-STR-03.1)
+# Creates:
+#   p1: 512M EFI System Partition (vfat) -> /boot/efi
+#   p2: {root_size} Ubuntu RootFS (ext4) -> /
+#   p3: 32M OLG_CERTS (ext4)             -> /etc/olg/factory (configured ro in /etc/fstab by finish_install.sh)
+#   remaining disk space left unallocated
+storage:
+  version: 2
+  swap:
+    size: 0
+  config:
+    - id: disk-target
+      type: disk
+      path: "{target_disk}"
+      ptable: gpt
+      wipe: superblock-recursive
+      preserve: false
+      grub_device: false
+
+    - id: part-esp
+      type: partition
+      device: disk-target
+      number: 1
+      size: 512M
+      flag: boot
+      grub_device: true
+      preserve: false
+
+    - id: part-root
+      type: partition
+      device: disk-target
+      number: 2
+      size: "{root_size}"
+      preserve: false
+
+    - id: part-certs
+      type: partition
+      device: disk-target
+      number: 3
+      size: 32M
+      preserve: false
+
+    - id: format-esp
+      type: format
+      volume: part-esp
+      fstype: fat32
+      preserve: false
+
+    - id: format-root
+      type: format
+      volume: part-root
+      fstype: ext4
+      preserve: false
+
+    - id: format-certs
+      type: format
+      volume: part-certs
+      fstype: ext4
+      label: OLG_CERTS
+      preserve: false
+
+    - id: mount-root
+      type: mount
+      device: format-root
+      path: /
+
+    - id: mount-esp
+      type: mount
+      device: format-esp
+      path: /boot/efi

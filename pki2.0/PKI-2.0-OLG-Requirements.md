@@ -252,67 +252,32 @@ The reference PKI 2.0 implementation in OpenWiFi was written for monolithic embe
     |---|---|---|
     | **Exactly one valid `OLG_CERTS` and verified canonical 3-partition layout** | **Preservation reinstall** | Resolve parent disk by stable ID, verify canonical 3-partition layout, verify algorithm-neutral keypair & manifest, inject Curtin preservation template (`preserve: true`). Re-format only ESP and RootFS. Preserves unallocated space. No fresh-install intent required. |
     | **Blank target disk with live profile specifying disk ID AND explicit fresh-install intent** | **Fresh installation** | Profile must be present in live installer with `storage.primary_disk_by_id` and `storage.factory_install_authorized: true`. Confirm target disk has zero partition tables/signatures (`wipefs -n`, `lsblk`, `blkid`), inject Curtin fresh template with explicit 64 GB RootFS. |
-    | **Blank target disk with disk identifier but missing explicit fresh-install intent** | **Abort (`sys.exit(1)`)** | Halt immediately (`MISSING_FRESH_INSTALL_INTENT`). Identifying `primary_disk_by_id` alone does not authorize erasure; explicit `factory_install_authorized: true` is strictly mandatory. |
-    | **Live installer profile or Curtin storage template missing** | **Abort (`sys.exit(1)`)** | Halt immediately (`LIVE_INSTALLER_INPUTS_MISSING`). Preflight must not depend on files copied into `/target` during `late-commands`; inputs must exist in the live environment prior to `early-commands`. |
-    | **Existing `OLG_CERTS` but non-canonical partition layout** | **Abort (`sys.exit(1)`)** | Halt immediately (`NONCANONICAL_PARTITION_LAYOUT_HALT`). Only canonical 3-partition layout is supported; no automatic partition shrinking, moving, or arbitrary legacy migration. |
-    | **No `OLG_CERTS`, but existing partitions or data** | **Abort (`sys.exit(1)`)** | Halt immediately (`NON_BLANK_DISK_UNAUTHORIZED_FRESH_INSTALL`). Prohibit unattended data destruction without explicit manual decommissioning. |
-    | **Duplicate `OLG_CERTS` partitions** | **Abort (`sys.exit(1)`)** | Halt immediately (`DUPLICATE_FACTORY_IDENTITY_VOLUMES`). Refuse to guess between competing identity volumes. |
-    | **Corrupted identity or mismatched keypair** | **Abort (`sys.exit(1)`)** | Halt immediately (`CORRUPTED_IDENTITY_PRESERVATION_HALT`). Never fall back to fresh installation when an identity partition is present. |
-    | **Incomplete or failed disk inspection** | **Abort (`sys.exit(1)`)** | Halt immediately (`STORAGE_PREFLIGHT_INSPECTION_FAILED`). Treat inconclusive probes as a fatal fail-closed boundary. |
+    | **Multiple `OLG_CERTS` partitions** | **Abort (`sys.exit(1)`)** | Halt immediately (`DUPLICATE_FACTORY_PARTITIONS`). Refuse to guess between competing identity volumes. |
+    | **No `OLG_CERTS`, zero or multiple eligible internal disks** | **Abort (`sys.exit(1)`)** | Halt immediately (`NO_ELIGIBLE_INSTALL_DISK` / `AMBIGUOUS_INSTALL_DISKS`). Never guess among multiple disks. |
+    | **No `OLG_CERTS`, but OLG-like 3-partition layout** | **Abort (`sys.exit(1)`)** | Halt immediately (`SUSPECTED_DAMAGED_FACTORY_PARTITION`). Refuse to wipe a partition 3 whose `OLG_CERTS` label was damaged. |
+    | **Existing `OLG_CERTS` with non-canonical partition layout** | **Abort (`sys.exit(1)`)** | Halt immediately (`NONCANONICAL_LAYOUT`). Only canonical 3-partition layout is supported; no automatic shrinking or migration. |
+    | **Incomplete or failed disk inspection** | **Abort (`sys.exit(1)`)** | Halt immediately (`STORAGE_INSPECTION_FAILED`). Treat inconclusive probes as a fatal fail-closed boundary. |
 
   * **Detailed Execution Flows:**
     1. **Preservation Reinstallation Flow (Canonical Three-Partition Layout Only):**
-       - The installer locates the persistent partition via `blkid -o device -t LABEL=OLG_CERTS`.
-       - From the single validated `certs_dev`, it resolves the parent block device via `lsblk -no PKNAME "$CERTS_DEV"` (e.g. `nvme0n1` or `sda`).
-       - It maps the parent device to its canonical, stable hardware path in `/dev/disk/by-id/` (matching `nvme-*` or `ata-*` and filtering out `-part*` slice links).
-       - **Canonical Partition Layout Verification:**
-         - The installer executes read-only inspection via `lsblk -J -b -o NAME,PARTN,KNAME,PATH,TYPE,FSTYPE,LABEL,SIZE,PARTTYPE` on the resolved parent disk, retrieving partitions from the target disk's `children` array to verify exact partition order, types, filesystems, boundaries, and identities:
-           1. **Partition Count & Order:** Exactly three partitions must exist in sequential order (`[1, 2, 3]`). Any missing, extra, or reordered partitions cause an immediate abort.
-           2. **Partition 1 (EFI System Partition):** Partition number 1, GPT partition type GUID `c12a7328-f81f-11d2-ba4b-00a0c93ec93b` (EFI System Partition), filesystem `vfat` or `fat32`, expected size 512 MB (tolerance: 480 MB to 550 MB).
-           3. **Partition 2 (Ubuntu RootFS):** Partition number 2, GPT partition type GUID `0fc63daf-8483-4772-8e79-3d69d8477de4` (Linux filesystem data), filesystem `ext4`, expected size $\ge 48$ GB (e.g. 64 GB per sizing policy).
-           4. **Partition 3 (`OLG_CERTS`):** Partition number 3, GPT partition type GUID `0fc63daf-8483-4772-8e79-3d69d8477de4` (Linux filesystem data), filesystem `ext4`, filesystem label `OLG_CERTS`, expected size 32 MB (tolerance: 28 MB to 40 MB).
-           5. **Identity Disk Binding:** The enumerated `OLG_CERTS` volume (`certs_dev`) must identically resolve to Partition 3 (`/dev/...p3`) on the target disk.
-         - *Reviewer Confirmation on Legacy Deployments:* No field-deployed OLG appliances require legacy full-disk (`size: -1`) or multi-partition migration support. If any unexpected, non-canonical, reordered, corrupted, or ambiguous partition layout is detected, the installer **halts immediately (`sys.exit(1)`)** before Curtin executes, logging `NONCANONICAL_PARTITION_LAYOUT_HALT`. No automatic resizing, moving, or legacy migration mechanisms are implemented.
-       - **Cryptographic Credential Verification:**
-         - Mounts `certs_dev` read-only at a temporary mountpoint (`mount -o ro`) and verifies:
-           - `birth.crt`, `birth.key`, and `birth.ca` exist and form an algorithm-neutral cryptographically matched keypair (`pubkey(cert) == pubkey(key)` for RSA or ECDSA P-256).
-           - The cryptographically authenticated factory manifest (`manifest.json` and detached ECDSA signature `manifest.sig`, verified against `/etc/olg/ca-bundle/manufacturing_root.pub`) is **mandatory** and matches the appliance hardware identity.
-       - **Preservation Contract & Authorization Scoping:**
-         - Validating an authentic, pre-existing `OLG_CERTS` partition on a canonical layout permits preservation reinstallation without a separate fresh-install authorization token. The physical presence and cryptographic validity of factory identity establishes device provenance.
-         - *Important Operator Invariant:* Omission of fresh-install authorization in preservation mode must never be confused with permission to initiate reinstallation without operator control; booting the controlled installer media remains an explicit operator action.
-         - The installer selects Curtin Preservation Layout B (`curtin-storage-preserve.yaml`), injects the resolved `target_disk` path, preserves `OLG_CERTS` completely unformatted (`preserve: true`), preserves remaining unallocated space, and reformats only ESP and Ubuntu RootFS.
-       - **Strict Fail-Closed Boundary:** If parent disk resolution, stable by-id mapping, canonical layout validation, or credential verification fails, **the installer must abort immediately (`sys.exit(1)`)**. Falling back to fresh bare-metal installation when `OLG_CERTS` is present is strictly prohibited under all circumstances.
-    2. **Fresh Bare-Metal Installation Flow (Certified Blank Disk with Explicit Controlled Authorization):**
-       - Fresh installation is evaluated **only if zero `OLG_CERTS` partitions exist on the appliance**.
-       - **Explicit Fresh-Install Authorization Contract (Controlled Manufacturing Workflow):**
-         - The controlled manufacturing workflow does **not** require digitally signed installation tokens, a dedicated authorization server, or additional PKI infrastructure.
-         - A factory technician, manufacturing workstation, or controlled installation profile explicitly authorizes a fresh OLG installation.
-         - The authorization identifies the target SSD using a stable `/dev/disk/by-id/` identifier (`storage.primary_disk_by_id`).
-         - **Crucial Authorization Invariant:** Specifying `storage.primary_disk_by_id` identifies the disk but **does not independently authorize erasure or installation**. A separate explicit fresh-install intent (`storage.factory_install_authorized: true`) must be present in the profile.
-         - If the profile is missing, lacks `primary_disk_by_id`, lacks `factory_install_authorized: true`, or if the specified disk path does not exist, the installer halts immediately (`sys.exit(1)`).
-         - No automatic disk selection, heuristic guessing, or destructive fallback is permitted.
-       - **Live Subiquity Installer Input Availability:**
-         - The preflight runs during `early-commands`, *before* disk partitioning.
-         - The preflight **must not depend on files copied into `/target` during `late-commands`** (which occurs after installation is already complete).
-         - The live installer environment must provide access to:
-           1. The factory authorization profile (e.g. `/run/autoinstall/hardware-profile.json` or `/etc/olg/hardware-profile.json` from controlled boot media or initramfs injection).
-           2. Both Curtin storage templates (`curtin-storage-fresh.yaml` and `curtin-storage-preserve.yaml`, located e.g. in `/run/autoinstall/storage/` or `/opt/olg/installer/` in the live environment).
-         - If any required live-installer input is missing, the installer halts immediately with `LIVE_INSTALLER_INPUTS_MISSING`.
-         - (Note: Final packaging and delivery mechanics for live media integration belong to the future installer implementation task.)
-       - **Condition 3 (Certified Blank Disk Preflight Verification with Fail-Closed Probes):** The installer executes non-destructive read-only inspection on the authorized target drive:
-         - `wipefs -n <target_disk>`: Probes for filesystem superblocks, partition tables (GPT/MBR), LVM physical volumes, or software RAID metadata. Exit code `0` with empty output confirms no signatures. If any signature is found, or if `wipefs` returns a non-zero exit code (inspection error), the installer aborts immediately. Probe failures are never treated as proof of a blank disk.
-         - `lsblk -n -o TYPE <target_disk>`: Probes for existing partition slices (`type == "part"`). Any partition slice or non-zero exit code causes an immediate abort.
-         - `blkid <target_disk>`: Confirms no raw filesystem signatures exist on the block device. Exit code `2` indicates no signatures; exit code `0` indicates signatures exist (abort); any other exit code is an inspection failure that causes an immediate abort.
-         - `lsblk -n -o MOUNTPOINT <target_disk>`: Confirms no active mount points. Any mounted volume or non-zero exit code causes an immediate abort.
-         - `lsblk -d -n -o RM,RO <target_disk>`: Filters out removable installer USB media (`RM=="1"`) and read-only devices (`RO=="1"`).
-         - If **any** partition, superblock, filesystem signature, or inspection error is detected, the installer halts immediately with `NON_BLANK_DISK_UNAUTHORIZED_FRESH_INSTALL` or `STORAGE_PREFLIGHT_INSPECTION_FAILED`. The unattended installer will not wipe an existing disk without an out-of-band decommissioning authorization.
-       - **Strict Capacity Verification (Zero Unsafe Fallbacks):**
-         - The installer queries raw disk capacity via `blockdev --getsize64 <target_disk>`.
-         - If the probe fails, returns non-zero, or fails to parse, the installer **halts immediately (`sys.exit(1)`)**. Falling back to a default capacity or guessing partition sizes when capacity is unknown is strictly prohibited.
-         - Verifies target disk capacity is at least 64 GB (`64 * 1024 * 1024 * 1024` bytes); aborts if below minimum supported capacity.
-         - Calculates root partition size using the documented sizing policy (~50% capacity, minimum 48 GB, maximum 96 GB; e.g. 64 GB on a 128 GB drive).
-         - Revalidates that the complete layout (`ESP 512MB + RootFS + OLG_CERTS 32MB + GPT/alignment overhead`) fits safely within the verified disk size, leaving remaining capacity unallocated.
-       - The installer selects Curtin Fresh Layout A (`curtin-storage-fresh.yaml`), injects the target disk path, configures the explicit 64 GB RootFS, and leaves remaining capacity unallocated.
+       - Booting the controlled OLG installer authorizes installation; no separate installer mode flag, `factory_install_authorized` flag, or preconfigured `primary_disk_by_id` is required.
+       - The installer locates the persistent partition via `blkid -o device -t LABEL=OLG_CERTS` (aborting on multiple devices or unexpected exit codes).
+       - From the single validated `certs_dev`, it resolves the parent block device via `lsblk -no PKNAME "$CERTS_DEV"` and maps it to a stable `/dev/disk/by-id/` path (`nvme-*`, `ata-*`, `virtio-*`, or `scsi-*`; rejecting `usb-*`, `-partN`, and installer media).
+       - **Canonical Partition Layout Verification (`NONCANONICAL_LAYOUT`):**
+         - Inspects `lsblk -J -b -o NAME,KNAME,PATH,TYPE,PARTN,PARTTYPE,FSTYPE,LABEL,SIZE,MOUNTPOINTS,RO` on the parent disk:
+           1. Exactly three sequential partitions (`[1, 2, 3]`), none mounted.
+           2. Partition 1: EFI GPT GUID, `vfat`/`fat32`, `480–550 MiB`.
+           3. Partition 2: Linux filesystem GPT GUID, `ext4`, `>= 48 GiB`.
+           4. Partition 3: Linux filesystem GPT GUID, `ext4`, label `OLG_CERTS`, `28–40 MiB`, matching `certs_dev`.
+       - **Storage-Only Preservation Boundary:**
+         - Phase 3 preserves partition 3 (`OLG_CERTS`) regardless of whether it is empty, unprovisioned, or holds invalid credentials. Factory credential validation happens **after boot** in Phase 2 (`startup_node.sh` / `pki2_client --mode verify-factory`), which blocks cloud onboarding if invalid.
+         - Selects `curtin-storage-preserve.yaml` (`preserve: true` on disk and all 3 partitions, no `wipe`, no `format-certs`, no `mount-certs`, reusing partition 2's geometry).
+         - `finish_install.sh` creates `/target/etc/olg/factory`, strips any prior `/etc/olg/factory` fstab lines, and writes `LABEL=OLG_CERTS /etc/olg/factory ext4 defaults,ro,nofail 0 2`. Manual commissioning temporarily remounts `rw` when provisioning.
+    2. **Fresh Bare-Metal Installation Flow (Zero `OLG_CERTS` Partitions):**
+       - Enumerates whole internal disks, excluding installer media (`/cdrom`/`/run/live`), removable (`RM!=0`), USB (`TRAN=usb`), read-only (`RO!=0`), loop/CD/DM devices, mounted disks, and disks `< 64 GiB`.
+       - Requires **exactly one** eligible internal disk (`NO_ELIGIBLE_INSTALL_DISK` if zero, `AMBIGUOUS_INSTALL_DISKS` if multiple).
+       - **Missing-Label Protection (`SUSPECTED_DAMAGED_FACTORY_PARTITION`):** If the selected disk has a 3-partition layout resembling OLG (ESP + `>= 48 GiB` ext4 + `28–40 MiB` ext4) lacking the `OLG_CERTS` label, aborts without wiping.
+       - Resolves the disk's stable `/dev/disk/by-id/` path, calculates `root_size = clamp(floor(disk_size / 2), 48 GiB, 96 GiB)`, renders `curtin-storage-fresh.yaml` (no `mount-certs`), and atomically replaces `autoinstall.storage` in `/autoinstall.yaml`.
 
   * **Dynamic Subiquity Integration (`early-commands` & `/autoinstall.yaml` Reload):**
     In Ubuntu Subiquity autoinstall, the installer loads `/autoinstall.yaml` and executes `early-commands` *before* evaluating storage. Crucially, **Subiquity automatically re-reads `/autoinstall.yaml` upon completion of `early-commands`**.

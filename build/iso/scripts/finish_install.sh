@@ -266,6 +266,14 @@ if [ -d /cdrom/olg-payload/docker-cache ]; then
   cp -f /cdrom/olg-payload/docker-cache/*.tar /target/opt/olg/docker-cache/ 2>/dev/null || true
 fi
 
+# 9.5. Configure persistent read-only OLG_CERTS factory mount (REQ-OLG-STR-03)
+mkdir -p /target/etc/olg/factory
+chmod 0700 /target/etc/olg/factory
+if [ -f /target/etc/fstab ]; then
+  sed -i '\|[[:space:]]/etc/olg/factory[[:space:]]|d' /target/etc/fstab
+  echo "LABEL=OLG_CERTS /etc/olg/factory ext4 defaults,ro,nofail 0 2" >> /target/etc/fstab
+fi
+
 # 9. Factory Sanitization (Sysprep) to guarantee unique per-device identity
 truncate -s 0 /target/etc/machine-id 2>/dev/null || true
 rm -f /target/var/lib/dbus/machine-id 2>/dev/null || true

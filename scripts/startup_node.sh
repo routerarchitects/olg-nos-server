@@ -876,7 +876,10 @@ INTERFACE_MAP_FILE="/etc/ucentral/interface_map.json"
 
 SYS_SERIAL=""
 if [ "$PKI2_MODE" = "enabled" ]; then
-  if SYS_SERIAL=$(pki2_verify_factory "$PKI2_BIN" "$PKI2_CONFIG_FILE" "${WAN_PCI:-}" "$INTERFACE_MAP_FILE"); then
+  if ! pki2_verify_factory_mount "${PKI2_FACTORY_DIR:-/etc/olg/factory}" "${PKI2_REQUIRE_FACTORY_MOUNT:-auto}"; then
+    log_error "PKI 2.0 OLG_CERTS mount verification failed; blocking cloud onboarding."
+    SYS_SERIAL=""
+  elif SYS_SERIAL=$(pki2_verify_factory "$PKI2_BIN" "$PKI2_CONFIG_FILE" "${WAN_PCI:-}" "$INTERFACE_MAP_FILE"); then
     PKI2_VERIFIED="true"
   else
     SYS_SERIAL=""

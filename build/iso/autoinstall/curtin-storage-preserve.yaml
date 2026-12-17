@@ -1,0 +1,60 @@
+# Canonical GPT Storage Layout — Preservation Reinstallation (REQ-OLG-STR-03.2)
+# Reformats:
+#   p1: EFI System Partition (vfat) -> /boot/efi
+#   p2: Existing Ubuntu RootFS (ext4, reused geometry) -> /
+# Preserves unformatted:
+#   p3: OLG_CERTS (ext4, preserve: true, no format-certs, no mount-certs)
+# Note: finish_install.sh configures /etc/fstab for LABEL=OLG_CERTS -> /etc/olg/factory (ro,nofail).
+storage:
+  version: 2
+  swap:
+    size: 0
+  config:
+    - id: disk-target
+      type: disk
+      path: "{target_disk}"
+      ptable: gpt
+      preserve: true
+      grub_device: false
+
+    - id: part-esp
+      type: partition
+      device: disk-target
+      number: 1
+      flag: boot
+      grub_device: true
+      preserve: true
+
+    - id: part-root
+      type: partition
+      device: disk-target
+      number: 2
+      preserve: true
+
+    - id: part-certs
+      type: partition
+      device: disk-target
+      number: 3
+      preserve: true
+
+    - id: format-esp
+      type: format
+      volume: part-esp
+      fstype: fat32
+      preserve: false
+
+    - id: format-root
+      type: format
+      volume: part-root
+      fstype: ext4
+      preserve: false
+
+    - id: mount-root
+      type: mount
+      device: format-root
+      path: /
+
+    - id: mount-esp
+      type: mount
+      device: format-esp
+      path: /boot/efi

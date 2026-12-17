@@ -167,4 +167,64 @@ pki2_sync_interface_maps "enabled" "true" "$UCENTRAL_MAP" "$GUEST_MAP" "089798ee
 assert_eq "$(jq -r '.serial' "$UCENTRAL_MAP")" "089798eeb450" "verified ucentral map serial"
 assert_eq "$(jq -r '.serial' "$GUEST_MAP")" "089798eeb450" "verified guest map serial"
 
+# 8. Runtime mount verification (blkid + findmnt)
+FACTORY_MNT="$TMP_DIR/factory_mnt"
+mkdir -p "$FACTORY_MNT"
+cat <<'EOF' > "$MOCK_BIN_DIR/blkid"
+#!/usr/bin/env bash
+if [ "$1" = "-o" ] && [ "$2" = "device" ]; then
+  echo "${MOCK_BLKID_DEVICE:-/dev/nvme0n1p3}"
+elif [ "$1" = "-s" ] && [ "$2" = "LABEL" ]; then
+  echo "${MOCK_BLKID_LABEL:-OLG_CERTS}"
+fi
+EOF
+cat <<'EOF' > "$MOCK_BIN_DIR/findmnt"
+#!/usr/bin/env bash
+if [ "$*" = "-n -o SOURCE --mountpoint /" ]; then
+  echo "/dev/nvme0n1p2"
+elif [[ "$*" == *"--mountpoint"* ]]; then
+  echo "${MOCK_FINDMNT_LINE:-/dev/nvme0n1p3 ext4 ro,nosuid,nodev,noexec}"
+fi
+EOF
+chmod +x "$MOCK_BIN_DIR/blkid" "$MOCK_BIN_DIR/findmnt"
+
+if ! pki2_verify_factory_mount "$FACTORY_MNT" "true"; then
+  echo "FAIL: valid read-only ext4 OLG_CERTS mount must pass" >&2
+  exit 1
+fi
+if MOCK_FINDMNT_LINE="/dev/nvme0n1p3 ext4 rw,relatime" pki2_verify_factory_mount "$FACTORY_MNT" "true" 2>/dev/null; then
+  echo "FAIL: rw factory mount must be rejected" >&2
+  exit 1
+fi
+if MOCK_FINDMNT_LINE="/dev/nvme0n1p3 xfs ro" pki2_verify_factory_mount "$FACTORY_MNT" "true" 2>/dev/null; then
+  echo "FAIL: non-ext4 factory mount must be rejected" >&2
+  exit 1
+fi
+if MOCK_FINDMNT_LINE="/dev/nvme0n1p2 ext4 ro" pki2_verify_factory_mount "$FACTORY_MNT" "true" 2>/dev/null; then
+  echo "FAIL: wrong source / rootfs factory mount must be rejected" >&2
+  exit 1
+fi
+if MOCK_BLKID_LABEL="WRONG_LABEL" pki2_verify_factory_mount "$FACTORY_MNT" "true" 2>/dev/null; then
+  echo "FAIL: wrong label factory mount must be rejected" >&2
+  exit 1
+fi
+
+# 9. reset_appliance.sh preserves /etc/olg/factory and manufacturing_root.pub while clearing operational state
+RESET_ROOT="$TMP_DIR/reset_root"
+mkdir -p "$RESET_ROOT/etc/olg/factory" "$RESET_ROOT/etc/olg/ca-bundle" "$RESET_ROOT/etc/olg/device-certs" "$RESET_ROOT/etc/olg/client" "$RESET_ROOT/etc/ucentral" "$RESET_ROOT/run/olg"
+printf 'birth-cert' > "$RESET_ROOT/etc/olg/factory/birth.crt"
+printf 'mfg-pub' > "$RESET_ROOT/etc/olg/ca-bundle/manufacturing_root.pub"
+printf 'op-cert' > "$RESET_ROOT/etc/olg/device-certs/operational.pem"
+printf 'client-cfg' > "$RESET_ROOT/etc/olg/client/config.json"
+printf '{}' > "$RESET_ROOT/etc/ucentral/interface_map.json"
+printf '{}' > "$RESET_ROOT/run/olg/factory-verification.json"
+
+bash "$REPO_ROOT/scripts/reset_appliance.sh" --target-root "$RESET_ROOT" >/dev/null
+assert_eq "$(cat "$RESET_ROOT/etc/olg/factory/birth.crt")" "birth-cert" "reset must preserve birth.crt"
+assert_eq "$(cat "$RESET_ROOT/etc/olg/ca-bundle/manufacturing_root.pub")" "mfg-pub" "reset must preserve manufacturing_root.pub"
+if [ -e "$RESET_ROOT/etc/olg/device-certs/operational.pem" ] || [ -e "$RESET_ROOT/etc/olg/client/config.json" ] || [ -e "$RESET_ROOT/etc/ucentral/interface_map.json" ]; then
+  echo "FAIL: reset_appliance.sh did not clear operational state" >&2
+  exit 1
+fi
+
 echo "PASS: pki2_startup_test.sh"

@@ -189,3 +189,69 @@ EOF
   mv -f "$guest_tmp" "$guest_map_file"
   log_info "Synchronized local-only hardware interface map to $guest_map_file (cloud identity omitted) [OK]."
 }
+
+# pki2_verify_factory_mount <factory_dir> <require_mode>
+# require_mode: "true" (always require), "false" (skip), "auto" (require if LABEL=OLG_CERTS exists)
+# Verifies that factory_dir is mounted read-only (ro) as ext4 from the unique OLG_CERTS device
+# (and not on the root filesystem).
+pki2_verify_factory_mount() {
+  local factory_dir="${1:-/etc/olg/factory}"
+  local require_mode="${2:-auto}"
+
+  if [ "$require_mode" = "false" ]; then
+    return 0
+  fi
+
+  local certs_devs certs_dev
+  certs_devs=$(blkid -o device -t LABEL=OLG_CERTS 2>/dev/null || true)
+  if [ "$require_mode" = "auto" ] && [ -z "$certs_devs" ]; then
+    return 0
+  fi
+
+  if [ -z "$certs_devs" ]; then
+    log_error "OLG_CERTS partition not found; cannot verify factory mount '$factory_dir'."
+    return 1
+  fi
+  if [ "$(printf '%s\n' "$certs_devs" | wc -l)" -ne 1 ]; then
+    log_error "Multiple OLG_CERTS partitions found ($certs_devs); refusing ambiguous factory mount."
+    return 1
+  fi
+  certs_dev="$certs_devs"
+
+  if [ ! -d "$factory_dir" ]; then
+    log_error "Factory mount directory '$factory_dir' does not exist."
+    return 1
+  fi
+
+  local mnt_info mnt_source mnt_fstype mnt_opts root_source actual_label
+  mnt_info=$(findmnt -n -o SOURCE,FSTYPE,OPTIONS --mountpoint "$factory_dir" 2>/dev/null || true)
+  if [ -z "$mnt_info" ]; then
+    log_error "OLG_CERTS is not mounted at '$factory_dir'; refusing to trust unmounted factory directory."
+    return 1
+  fi
+
+  read -r mnt_source mnt_fstype mnt_opts <<< "$mnt_info"
+  root_source=$(findmnt -n -o SOURCE --mountpoint / 2>/dev/null || true)
+  if [ -n "$root_source" ] && [ "$mnt_source" = "$root_source" ]; then
+    log_error "Factory directory '$factory_dir' is backed by root filesystem '$root_source'."
+    return 1
+  fi
+  if [ "$mnt_source" != "$certs_dev" ]; then
+    log_error "Factory mount source '$mnt_source' does not match OLG_CERTS device '$certs_dev'."
+    return 1
+  fi
+  if [ "$mnt_fstype" != "ext4" ]; then
+    log_error "Factory mount '$factory_dir' filesystem is '$mnt_fstype' (expected ext4)."
+    return 1
+  fi
+  actual_label=$(blkid -s LABEL -o value "$mnt_source" 2>/dev/null || true)
+  if [ "$actual_label" != "OLG_CERTS" ]; then
+    log_error "Factory mount source '$mnt_source' label is '$actual_label' (expected OLG_CERTS)."
+    return 1
+  fi
+  if [[ ",$mnt_opts," != *",ro,"* ]]; then
+    log_error "Factory mount '$factory_dir' is not mounted read-only (options: $mnt_opts)."
+    return 1
+  fi
+  return 0
+}
