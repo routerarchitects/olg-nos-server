@@ -42,5 +42,5 @@ autoinstall:
     # 1. Delegate all post-install commands to self-contained finish_install.sh script
     - /cdrom/olg-payload/finish_install.sh
   # Automatically reboot after installation completes so it boots directly into the new appliance
-  reboot: true
+  shutdown: reboot
 
