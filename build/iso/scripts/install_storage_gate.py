@@ -465,7 +465,8 @@ def run_storage_gate(
 
         target_by_id = resolve_stable_disk_by_id(parent_disk, by_id_dir=by_id_dir, realpath_fn=realpath_fn)
         validate_canonical_layout(parent_disk, certs_dev, runner=runner)
-        rendered = validate_and_render_template(preserve_template, "preserve", target_by_id, None)
+        # Subiquity's convert_autoinstall_config matches disk.path against probert's /dev/... path
+        rendered = validate_and_render_template(preserve_template, "preserve", parent_disk, None)
         plan = {
             "status": "ok",
             "installation": "preservation",
@@ -478,7 +479,7 @@ def run_storage_gate(
         parent_disk = disk["path"]
         target_by_id = resolve_stable_disk_by_id(parent_disk, by_id_dir=by_id_dir, realpath_fn=realpath_fn)
         root_size = calculate_root_size_bytes(int(disk.get("size") or 0))
-        rendered = validate_and_render_template(fresh_template, "fresh", target_by_id, root_size)
+        rendered = validate_and_render_template(fresh_template, "fresh", parent_disk, root_size)
         plan = {
             "status": "ok",
             "installation": "fresh",
