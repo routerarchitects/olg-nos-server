@@ -190,22 +190,47 @@ def _collect_all_mountpoints(node: dict[str, Any]) -> list[str]:
     return mounts
 
 
+def _run_lsblk_json(
+    args: list[str],
+    runner: Callable[[list[str]], subprocess.CompletedProcess[str]],
+) -> dict[str, Any]:
+    """Runs lsblk with JSON output and raises StorageGateError on failure."""
+    res = runner(["lsblk", "-J", "-b", *args])
+    if res.returncode != 0:
+        raise StorageGateError("STORAGE_INSPECTION_FAILED", f"lsblk failed: {res.stderr.strip()}")
+    try:
+        return json.loads(res.stdout)
+    except json.JSONDecodeError as exc:
+        raise StorageGateError("STORAGE_INSPECTION_FAILED", f"invalid lsblk JSON: {exc}") from exc
+
+
+def _write_atomic_text(target_path: Path, content: str, prefix: str = ".tmp-", suffix: str = ".tmp") -> None:
+    """Atomically writes text to target_path using mkstemp + fsync + os.replace."""
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=prefix, suffix=suffix, dir=str(target_path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, target_path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
 def validate_canonical_layout(
     disk_realpath: str,
     certs_dev_path: str,
     runner: Callable[[list[str]], subprocess.CompletedProcess[str]] = _run_cmd,
 ) -> int:
-    res = runner([
-        "lsblk", "-J", "-b",
-        "-o", "NAME,KNAME,PATH,TYPE,PARTN,PARTTYPE,FSTYPE,LABEL,SIZE,MOUNTPOINTS,RO",
-        disk_realpath,
-    ])
-    if res.returncode != 0:
-        raise StorageGateError("STORAGE_INSPECTION_FAILED", f"lsblk failed on {disk_realpath}: {res.stderr.strip()}")
-    try:
-        lsblk_data = json.loads(res.stdout)
-    except json.JSONDecodeError as exc:
-        raise StorageGateError("STORAGE_INSPECTION_FAILED", f"invalid lsblk JSON: {exc}") from exc
+    lsblk_data = _run_lsblk_json(
+        ["-o", "NAME,KNAME,PATH,TYPE,PARTN,PARTTYPE,FSTYPE,LABEL,SIZE,MOUNTPOINTS,RO", disk_realpath],
+        runner,
+    )
 
     disks = lsblk_data.get("blockdevices", [])
     if len(disks) != 1:
@@ -282,16 +307,10 @@ def select_fresh_target_disk(
     runner: Callable[[list[str]], subprocess.CompletedProcess[str]] = _run_cmd,
 ) -> dict[str, Any]:
     """Enumerates eligible internal disks and requires exactly one candidate."""
-    res = runner([
-        "lsblk", "-J", "-b",
-        "-o", "NAME,KNAME,PATH,TYPE,SIZE,RM,RO,TRAN,MOUNTPOINTS,PTTYPE,PARTTYPE,FSTYPE,LABEL,PARTN",
-    ])
-    if res.returncode != 0:
-        raise StorageGateError("STORAGE_INSPECTION_FAILED", f"lsblk failed: {res.stderr.strip()}")
-    try:
-        lsblk_data = json.loads(res.stdout)
-    except json.JSONDecodeError as exc:
-        raise StorageGateError("STORAGE_INSPECTION_FAILED", f"invalid lsblk JSON: {exc}") from exc
+    lsblk_data = _run_lsblk_json(
+        ["-o", "NAME,KNAME,PATH,TYPE,SIZE,RM,RO,TRAN,MOUNTPOINTS,PTTYPE,PARTTYPE,FSTYPE,LABEL,PARTN"],
+        runner,
+    )
 
     eligible: list[dict[str, Any]] = []
     saw_installer = False
@@ -388,30 +407,27 @@ def validate_and_render_template(template_path: Path, mode: str, target_disk: st
 def inject_autoinstall(autoinstall_path: Path, rendered_storage_yaml: str) -> None:
     try:
         import yaml
-        autoinstall_doc = yaml.safe_load(autoinstall_path.read_text(encoding="utf-8")) or {}
+        autoinstall_doc = yaml.safe_load(autoinstall_path.read_text(encoding="utf-8"))
         storage_doc = yaml.safe_load(rendered_storage_yaml) or {}
-        if not isinstance(autoinstall_doc.get("autoinstall"), dict) or "storage" not in storage_doc:
+        if not isinstance(autoinstall_doc, dict) or "storage" not in storage_doc:
             raise StorageGateError("AUTOINSTALL_INJECTION_FAILED", f"Invalid autoinstall/storage structure in {autoinstall_path}")
-        autoinstall_doc["autoinstall"]["storage"] = storage_doc["storage"]
-        serialized = yaml.safe_dump(autoinstall_doc, sort_keys=False)
 
-        autoinstall_path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp_name = tempfile.mkstemp(prefix=".autoinstall-", suffix=".yaml", dir=str(autoinstall_path.parent))
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(serialized)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp_name, autoinstall_path)
-        except Exception:
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
-            raise
+        if isinstance(autoinstall_doc.get("autoinstall"), dict):
+            autoinstall_doc["autoinstall"]["storage"] = storage_doc["storage"]
+            wrapped = True
+        elif any(k in autoinstall_doc for k in ("version", "storage", "early-commands")):
+            # Subiquity writes /autoinstall.yaml without the outer #cloud-config autoinstall: wrapper
+            autoinstall_doc["storage"] = storage_doc["storage"]
+            wrapped = False
+        else:
+            raise StorageGateError("AUTOINSTALL_INJECTION_FAILED", f"Invalid autoinstall/storage structure in {autoinstall_path}")
+
+        serialized = yaml.safe_dump(autoinstall_doc, sort_keys=False)
+        _write_atomic_text(autoinstall_path, serialized, prefix=".autoinstall-", suffix=".yaml")
 
         reread = yaml.safe_load(autoinstall_path.read_text(encoding="utf-8")) or {}
-        if reread.get("autoinstall", {}).get("storage") != storage_doc["storage"]:
+        actual_storage = reread.get("autoinstall", {}).get("storage") if wrapped else reread.get("storage")
+        if actual_storage != storage_doc["storage"]:
             raise StorageGateError("AUTOINSTALL_INJECTION_FAILED", "Post-write verification of /autoinstall.yaml failed")
     except StorageGateError:
         raise
@@ -473,9 +489,10 @@ def run_storage_gate(
 
     if not plan_only:
         if output_path is not None:
-            output_path.parent.mkdir(parents=True, exist_ok=True)
-            output_path.write_text(rendered, encoding="utf-8")
-        if autoinstall_path is not None and autoinstall_path.is_file():
+            _write_atomic_text(output_path, rendered, prefix=".olg-storage-", suffix=".yaml")
+        if autoinstall_path is not None:
+            if not autoinstall_path.is_file():
+                raise StorageGateError("AUTOINSTALL_INJECTION_FAILED", f"Missing autoinstall file: {autoinstall_path}")
             inject_autoinstall(autoinstall_path, rendered)
 
     return plan

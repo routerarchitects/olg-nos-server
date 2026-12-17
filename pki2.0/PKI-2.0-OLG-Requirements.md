@@ -231,9 +231,9 @@ The reference PKI 2.0 implementation in OpenWiFi was written for monolithic embe
   * Disks must never be selected by volatile kernel designations (e.g., `/dev/sda` or `/dev/nvme0n1`), which reorder across reboots, kernel updates, and USB installation media attachments. Installer USB media must be explicitly filtered out based on device properties (e.g., `RM=="1"`, read-only status, or active ISO mount paths).
 
 * **REQ-OLG-STR-03.3 (Subiquity / Curtin Storage Configuration & Safe Preservation Contract):**
-  * **Security Invariant — Absence of `OLG_CERTS` Is Not Authorization to Format:**
-    > **Absence of `OLG_CERTS` must never be treated as permission to erase a disk.**
-    A disk lacking an `OLG_CERTS` filesystem label may contain an existing Ubuntu installation, customer data, an unknown operating system, or a damaged factory partition. The unattended installer is strictly prohibited from inferring blank-disk status or format permission solely from the absence of `OLG_CERTS`.
+  * **Operational Authorization & Fail-Closed Storage Boundary:**
+    > **Booting the controlled OLG installation ISO authorizes fresh installation onto a single eligible internal disk when no `OLG_CERTS` partition exists; an existing `OLG_CERTS` partition must always be preserved (or the installer must abort).**
+    The installer must never silently guess between multiple `OLG_CERTS` volumes, multiple eligible internal disks, or a damaged OLG-like 3-partition layout missing the `OLG_CERTS` label.
 
   * **Accurate Device Enumeration for `OLG_CERTS` Detection:**
     - The installer enumerates all block devices matching the factory label using:
@@ -242,16 +242,16 @@ The reference PKI 2.0 implementation in OpenWiFi was written for monolithic embe
       ```
     - This command returns all matching block devices (one per line) or exits with code 2 if no match is found.
     - The installer parses this output to differentiate three mutually exclusive states:
-      1. **Multiple Matches (`> 1`):** More than one device reports label `OLG_CERTS`. The installer must abort immediately (`sys.exit(1)`).
-      2. **Exactly One Match (`== 1`):** A unique candidate factory partition exists. The installer enters **Strict Preservation Mode**.
-      3. **Zero Matches (`== 0`):** No `OLG_CERTS` label exists on the system. The installer enters **Fresh Installation Preflight**, which allows destructive formatting **only** if strict authorization and blank-disk conditions are met.
+      1. **Multiple Matches (`> 1`):** More than one device reports label `OLG_CERTS`. The installer must abort immediately (`DUPLICATE_FACTORY_PARTITIONS`).
+      2. **Exactly One Match (`== 1`):** A unique candidate factory partition exists. The installer enters **Preservation Mode** (validates canonical layout; never falls back to fresh installation).
+      3. **Zero Matches (`== 0`):** No `OLG_CERTS` label exists on the system. The installer enters **Fresh Installation Preflight**, selecting the sole eligible internal disk (`>= 64 GiB`, non-USB, non-removable, non-read-only, unmounted, not installer media) after verifying it does not resemble a damaged OLG 3-partition layout.
     - **Probe Error Handling:** Probe errors must never be suppressed with `|| true` in a manner that falls through to fresh installation. Any command execution error, unreadable partition table, or non-zero exit code (other than standard "token not found" exit code 2) must be treated as a fatal preflight failure that halts the installer.
 
   * **Formal Installer Decision Matrix:**
     | Storage Condition | Required Behavior | Action Taken by Early-Command Preflight |
     |---|---|---|
-    | **Exactly one valid `OLG_CERTS` and verified canonical 3-partition layout** | **Preservation reinstall** | Resolve parent disk by stable ID, verify canonical 3-partition layout, verify algorithm-neutral keypair & manifest, inject Curtin preservation template (`preserve: true`). Re-format only ESP and RootFS. Preserves unallocated space. No fresh-install intent required. |
-    | **Blank target disk with live profile specifying disk ID AND explicit fresh-install intent** | **Fresh installation** | Profile must be present in live installer with `storage.primary_disk_by_id` and `storage.factory_install_authorized: true`. Confirm target disk has zero partition tables/signatures (`wipefs -n`, `lsblk`, `blkid`), inject Curtin fresh template with explicit 64 GB RootFS. |
+    | **Exactly one `OLG_CERTS` and verified canonical 3-partition layout** | **Preservation reinstall** | Resolve parent disk by stable `/dev/disk/by-id/`, verify canonical 3-partition layout, inject Curtin preservation template (`preserve: true`, no `wipe`, no `format-certs`, no `mount-certs`). Re-format only ESP and RootFS (reusing partition 2 geometry). Preserves unallocated space and `OLG_CERTS` regardless of credential state. |
+    | **No `OLG_CERTS`, exactly one eligible internal disk, no damaged OLG layout** | **Fresh installation** | Exclude installer media, removable/USB/read-only/mounted disks, and `< 64 GiB` disks. Verify no damaged 3-partition OLG-like layout (`SUSPECTED_DAMAGED_FACTORY_PARTITION`), resolve stable `/dev/disk/by-id/`, compute `root_size = clamp(floor(disk_size / 2), 48 GiB, 96 GiB)`, and inject Curtin fresh template (no `mount-certs`). |
     | **Multiple `OLG_CERTS` partitions** | **Abort (`sys.exit(1)`)** | Halt immediately (`DUPLICATE_FACTORY_PARTITIONS`). Refuse to guess between competing identity volumes. |
     | **No `OLG_CERTS`, zero or multiple eligible internal disks** | **Abort (`sys.exit(1)`)** | Halt immediately (`NO_ELIGIBLE_INSTALL_DISK` / `AMBIGUOUS_INSTALL_DISKS`). Never guess among multiple disks. |
     | **No `OLG_CERTS`, but OLG-like 3-partition layout** | **Abort (`sys.exit(1)`)** | Halt immediately (`SUSPECTED_DAMAGED_FACTORY_PARTITION`). Refuse to wipe a partition 3 whose `OLG_CERTS` label was damaged. |
@@ -490,89 +490,13 @@ The reference PKI 2.0 implementation in OpenWiFi was written for monolithic embe
 
         else:
             # ONLY reached when len(certs_devs) == 0 (no OLG_CERTS partition exists anywhere)
-            print("No existing OLG_CERTS volume detected. Evaluating FRESH BARE-METAL installation requirements.", file=sys.stderr)
-
-            # Condition 1: Check explicit factory authorization profile in live installer environment
-            profile_path = None
-            for p in PROFILE_CANDIDATES:
-                if os.path.isfile(p):
-                    profile_path = p
-                    break
-
-            if not profile_path:
-                print(f"FATAL: Missing factory install authorization profile (checked {PROFILE_CANDIDATES}).", file=sys.stderr)
-                print("ABORTING: Absence of OLG_CERTS is not authorization to format.", file=sys.stderr)
-                sys.exit(1)
-
-            try:
-                with open(profile_path, "r") as pf:
-                    prof = json.load(pf)
-                storage_conf = prof.get("storage", {})
-                explicit_disk = storage_conf.get("primary_disk_by_id")
-                factory_authorized = storage_conf.get("factory_install_authorized")
-            except Exception as e:
-                print(f"FATAL: Failed to parse {profile_path}: {e}", file=sys.stderr)
-                sys.exit(1)
-
-            if not explicit_disk or not os.path.exists(explicit_disk):
-                print(f"FATAL: Hardware profile lacks valid primary_disk_by_id ({explicit_disk}); aborting.", file=sys.stderr)
-                sys.exit(1)
-
-            # Separate explicit fresh-install intent check
-            if factory_authorized is not True:
-                print(f"FATAL: primary_disk_by_id is configured ({explicit_disk}) but explicit fresh-install intent (storage.factory_install_authorized == true) is missing; aborting.", file=sys.stderr)
-                print("ABORTING: Specifying a target disk does not independently authorize erasure.", file=sys.stderr)
-                sys.exit(1)
-
-            target_disk = explicit_disk
-            target_real = os.path.realpath(target_disk)
-
-            # Condition 2: Read-only preflight inspection to confirm disk is certified blank
-            # Exclude installer media / mounted disks
-            code, mnt_out, mnt_err = run_cmd(f"lsblk -n -o MOUNTPOINT '{target_real}'")
-            if code != 0:
-                print(f"FATAL: Failed to probe mountpoints on {target_disk} (code {code}): {mnt_err}", file=sys.stderr)
-                sys.exit(1)
-            if any(m.strip() for m in mnt_out.splitlines() if m.strip()):
-                print(f"FATAL: Target disk {target_disk} has active mountpoints; aborting.", file=sys.stderr)
-                sys.exit(1)
-
-            # Exclude removable installer media or read-only disks
-            code, rm_out, rm_err = run_cmd(f"lsblk -d -n -o RM,RO '{target_real}'")
-            if code != 0:
-                print(f"FATAL: Failed to check device properties on {target_disk} (code {code}): {rm_err}", file=sys.stderr)
-                sys.exit(1)
-            parts = rm_out.split()
-            if len(parts) >= 2 and (parts[0] == "1" or parts[1] == "1"):
-                print(f"FATAL: Target disk {target_disk} is removable (RM={parts[0]}) or read-only (RO={parts[1]}); aborting.", file=sys.stderr)
-                sys.exit(1)
-
-            # Check for existing partition slices
-            code, type_out, type_err = run_cmd(f"lsblk -n -o TYPE '{target_real}'")
-            if code != 0:
-                print(f"FATAL: Failed to probe partition types on {target_disk} (code {code}): {type_err}", file=sys.stderr)
-                sys.exit(1)
-            if any(t.strip() == "part" for t in type_out.splitlines() if t.strip()):
-                print(f"FATAL: Target disk {target_disk} contains existing partition slices; aborting.", file=sys.stderr)
-                sys.exit(1)
-
-            # Check for signatures via wipefs (read-only probe)
-            code, wipe_out, wipe_err = run_cmd(f"wipefs -n '{target_real}'")
-            if code != 0:
-                print(f"FATAL: wipefs probe failed on {target_disk} with code {code}: {wipe_err}", file=sys.stderr)
-                sys.exit(1)
-            if bool(wipe_out.strip()):
-                print(f"FATAL: Target disk {target_disk} contains existing filesystem/partition signatures (wipefs); aborting.", file=sys.stderr)
-                sys.exit(1)
-
-            # Check for filesystem/RAID/LVM signatures via blkid
-            code, blk_out, blk_err = run_cmd(f"blkid '{target_real}'")
-            if code == 0 and bool(blk_out.strip()):
-                print(f"FATAL: Target disk {target_disk} contains existing signatures (blkid); aborting.", file=sys.stderr)
-                sys.exit(1)
-            elif code != 2:
-                # blkid exits 2 when no tokens are found; any other exit code is a probe failure
-                print(f"FATAL: blkid probe failed on {target_disk} with unexpected code {code}: {blk_err}", file=sys.stderr)
+            # Revised Phase 3: select the sole eligible internal disk (>= 64 GiB, non-USB,
+            # non-removable, non-read-only, unmounted, not installer media), verify it does
+            # not resemble a damaged OLG 3-partition layout missing OLG_CERTS, resolve its
+            # stable /dev/disk/by-id/ path, and compute root_size = clamp(floor(disk/2), 48 GiB, 96 GiB).
+            target_disk, disk_size_bytes = select_fresh_target_disk()
+            root_size = calculate_root_size_bytes(disk_size_bytes)
+            install_mode = "fresh"
                 sys.exit(1)
 
             # Strict disk capacity verification (zero fallback policy)
@@ -696,11 +620,6 @@ The reference PKI 2.0 implementation in OpenWiFi was written for monolithic embe
           type: mount
           device: format-esp
           path: /boot/efi
-        - id: mount-certs
-          type: mount
-          device: format-certs
-          path: /etc/olg/factory
-          options: "ro,defaults,nofail"
     ```
   * **Reference Curtin Storage Layout B (Design Specification for ISO Reinstallation with Partition Preservation):**
     ```yaml
@@ -737,10 +656,6 @@ The reference PKI 2.0 implementation in OpenWiFi was written for monolithic embe
           fstype: ext4
           volume: part-root
           preserve: false         # REFORMAT: Install clean Ubuntu rootfs
-        - id: format-certs
-          type: format
-          volume: part-certs
-          preserve: true          # PRESERVED: Prohibits mkfs; leaves existing filesystem & keys untouched
         - id: mount-root
           type: mount
           device: format-root
@@ -749,18 +664,13 @@ The reference PKI 2.0 implementation in OpenWiFi was written for monolithic embe
           type: mount
           device: format-esp
           path: /boot/efi
-        - id: mount-certs
-          type: mount
-          device: format-certs
-          path: /etc/olg/factory
-          options: "ro,defaults,nofail"
     ```
   * **Scope Boundaries (Included in PKI 2.0 vs. Deferred to Future Task):**
     - **Included in PKI 2.0 Scope:**
       - Dedicated factory identity storage and persistent GPT partition layout (`OLG_CERTS`).
-      - Safe whole-disk ISO reinstallation with verified factory identity preservation.
-      - Storage preflight decision logic enforcing strict deterministic target disk resolution.
-      - Fail-closed security boundaries: absence of `OLG_CERTS` never authorizes formatting; mandatory factory authorization and blank-disk verification for fresh installation.
+      - Safe whole-disk ISO reinstallation with partition preservation regardless of credential state (post-boot Phase 2 validates credentials).
+      - Storage preflight decision logic enforcing deterministic single-disk/stable-ID resolution, installer-media exclusion, and missing-label protection (`SUSPECTED_DAMAGED_FACTORY_PARTITION`).
+      - Fail-closed security boundaries: duplicate `OLG_CERTS`, multiple eligible disks, non-canonical preservation layouts, or failed storage probes halt installation.
       - 3-partition geometry leaving remaining capacity unallocated and reserved for future persistence.
       - Reinstallation preservation compatibility that leaves unallocated space untouched and avoids destructive resizing of legacy layouts.
     - **Deferred to Dedicated Future Persistent Data Task:**

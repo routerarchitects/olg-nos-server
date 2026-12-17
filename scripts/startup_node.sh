@@ -876,7 +876,7 @@ INTERFACE_MAP_FILE="/etc/ucentral/interface_map.json"
 
 SYS_SERIAL=""
 if [ "$PKI2_MODE" = "enabled" ]; then
-  if ! pki2_verify_factory_mount "${PKI2_FACTORY_DIR:-/etc/olg/factory}" "${PKI2_REQUIRE_FACTORY_MOUNT:-auto}"; then
+  if ! pki2_verify_factory_mount "${PKI2_FACTORY_DIR:-/etc/olg/factory}" "${PKI2_REQUIRE_FACTORY_MOUNT:-true}"; then
     log_error "PKI 2.0 OLG_CERTS mount verification failed; blocking cloud onboarding."
     SYS_SERIAL=""
   elif SYS_SERIAL=$(pki2_verify_factory "$PKI2_BIN" "$PKI2_CONFIG_FILE" "${WAN_PCI:-}" "$INTERFACE_MAP_FILE"); then
@@ -916,9 +916,9 @@ fi
 MAP_ENTRIES=()
 if [ -n "$WAN_PCI" ]; then
   wan_mac_fmt="${EXP_WAN_MAC:-$(get_pci_mac "$WAN_PCI" 2>/dev/null || true)}"
-  # If empty (e.g. WAN NIC already bound to vfio-pci on restart), preserve from existing interface map
-  if [ -z "$wan_mac_fmt" ] && [ -f "$INTERFACE_MAP_FILE" ]; then
-    wan_mac_fmt=$(jq -r '.mappings[]? | select(.role=="wan" or .vyos_port=="wan") | .mac_address // empty' "$INTERFACE_MAP_FILE" 2>/dev/null || true)
+  # If empty (e.g. WAN NIC already bound to vfio-pci on restart), preserve from existing interface maps
+  if [ -z "$wan_mac_fmt" ]; then
+    wan_mac_fmt=$(pki2_recover_mapping_mac "$WAN_PCI" "wan" "$INTERFACE_MAP_FILE" "$GUEST_SECRETS_DIR/interface_map.json" || true)
   fi
   wan_entry="{\"host_port\": \"eth0\", \"pci_address\": \"${WAN_PCI}\""
   [ -n "$wan_mac_fmt" ] && wan_entry+=", \"mac_address\": \"${wan_mac_fmt}\""
@@ -933,8 +933,8 @@ if [ "$LAN_TYPE" = "pci" ] && [ "${#LAN_PCI_LIST[@]}" -gt 0 ]; then
     ENTRY_JSON=$(jq -c "if .lan_ports and (.lan_ports | type == \"array\") and (.lan_ports | length > 0) then .lan_ports[$idx] else .lan end" "$HARDWARE_PROFILE" 2>/dev/null || echo "{}")
     lan_mac=$(jq -r '.mac // empty' <<< "$ENTRY_JSON" 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)
     [ -z "$lan_mac" ] && lan_mac=$(get_pci_mac "$lan_pci" 2>/dev/null || true)
-    if [ -z "$lan_mac" ] && [ -f "$INTERFACE_MAP_FILE" ]; then
-      lan_mac=$(jq -r --arg pci "$lan_pci" '.mappings[]? | select(.pci_address==$pci) | .mac_address // empty' "$INTERFACE_MAP_FILE" 2>/dev/null || true)
+    if [ -z "$lan_mac" ]; then
+      lan_mac=$(pki2_recover_mapping_mac "$lan_pci" "" "$INTERFACE_MAP_FILE" "$GUEST_SECRETS_DIR/interface_map.json" || true)
     fi
     lan_entry="{\"host_port\": \"eth${lan_idx}\", \"pci_address\": \"${lan_pci}\""
     [ -n "$lan_mac" ] && lan_entry+=", \"mac_address\": \"${lan_mac}\""

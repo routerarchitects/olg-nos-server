@@ -244,6 +244,23 @@ class RevisedPhase3StoragePreflightTests(unittest.TestCase):
                 )
             self.assertEqual(ctx_nc.exception.code, "NONCANONICAL_LAYOUT")
 
+    def test_inject_autoinstall_flat_and_wrapped_formats(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            rendered = "storage:\n  version: 2\n  config:\n    - id: disk-target\n      type: disk\n"
+
+            flat_path = tmp_path / "autoinstall-flat.yaml"
+            flat_path.write_text("version: 1\nstorage:\n  layout:\n    name: direct\n", encoding="utf-8")
+            gate.inject_autoinstall(flat_path, rendered)
+            flat_text = flat_path.read_text(encoding="utf-8")
+            self.assertIn("version: 2", flat_text)
+            self.assertNotIn("autoinstall:", flat_text)
+
+            wrapped_path = tmp_path / "autoinstall-wrapped.yaml"
+            wrapped_path.write_text("autoinstall:\n  version: 1\n  storage:\n    layout:\n      name: direct\n", encoding="utf-8")
+            gate.inject_autoinstall(wrapped_path, rendered)
+            self.assertIn("version: 2", wrapped_path.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -135,6 +135,35 @@ if grep -q "up -d ucentral-client" "$DOCKER_LOG"; then
   exit 1
 fi
 
+# 6b. Missing compose file or failing docker compose stop must fail closed
+if pki2_stop_ucentral_client "$TMP_DIR/missing-compose.yml" 2>/dev/null; then
+  echo "FAIL: pki2_stop_ucentral_client must fail when compose file is missing" >&2
+  exit 1
+fi
+if pki2_apply_ucentral_lifecycle "$TMP_DIR/missing-compose.yml" "enabled" "false" 2>/dev/null; then
+  echo "FAIL: pki2_apply_ucentral_lifecycle must fail when compose file is missing" >&2
+  exit 1
+fi
+
+cat <<'EOF' > "$MOCK_BIN_DIR/docker"
+#!/usr/bin/env bash
+exit 1
+EOF
+chmod +x "$MOCK_BIN_DIR/docker"
+if pki2_stop_ucentral_client "$COMPOSE_FILE" 2>/dev/null; then
+  echo "FAIL: pki2_stop_ucentral_client must fail when docker compose stop fails" >&2
+  exit 1
+fi
+if pki2_apply_ucentral_lifecycle "$COMPOSE_FILE" "enabled" "false" 2>/dev/null; then
+  echo "FAIL: pki2_apply_ucentral_lifecycle must fail when docker compose stop fails" >&2
+  exit 1
+fi
+cat <<EOF > "$MOCK_BIN_DIR/docker"
+#!/usr/bin/env bash
+echo "\$*" >> "$DOCKER_LOG"
+EOF
+chmod +x "$MOCK_BIN_DIR/docker"
+
 # 7. Decoupled local hardware map vs cloud identity map on verification failure & success
 UCENTRAL_MAP="$TMP_DIR/ucentral_interface_map.json"
 GUEST_MAP="$TMP_DIR/guest_interface_map.json"
@@ -152,6 +181,20 @@ if [ ! -f "$GUEST_MAP" ] || ! jq -e '.mappings | length == 1' "$GUEST_MAP" >/dev
   exit 1
 fi
 assert_eq "$(jq -r '.serial' "$GUEST_MAP")" "" "guest map serial must be empty on failed verification"
+
+# 7a-bis. When WAN is already bound to vfio-pci and ucentral map does not exist, recover MAC from guest map
+rm -f "$UCENTRAL_MAP"
+cat <<'EOF' > "$GUEST_MAP"
+{
+  "serial": "",
+  "allow_inferred_fallback": false,
+  "mappings": [
+    {"host_port": "eth0", "pci_address": "0000:02:00.0", "mac_address": "08:97:98:ee:b4:50", "vyos_port": "wan", "role": "wan"}
+  ]
+}
+EOF
+recovered_wan_mac=$(pki2_recover_mapping_mac "0000:02:00.0" "wan" "$UCENTRAL_MAP" "$GUEST_MAP")
+assert_eq "$recovered_wan_mac" "08:97:98:ee:b4:50" "must recover WAN MAC from guest map when cloud map is absent"
 
 # 7b. Existing tampered ucentral map -> preserved untouched, guest map still updated
 printf '{"serial":"deadbeefcafe"}' > "$UCENTRAL_MAP"
@@ -173,6 +216,9 @@ mkdir -p "$FACTORY_MNT"
 cat <<'EOF' > "$MOCK_BIN_DIR/blkid"
 #!/usr/bin/env bash
 if [ "$1" = "-o" ] && [ "$2" = "device" ]; then
+  if [ -n "${MOCK_BLKID_EXIT:-}" ]; then
+    exit "$MOCK_BLKID_EXIT"
+  fi
   echo "${MOCK_BLKID_DEVICE:-/dev/nvme0n1p3}"
 elif [ "$1" = "-s" ] && [ "$2" = "LABEL" ]; then
   echo "${MOCK_BLKID_LABEL:-OLG_CERTS}"
@@ -188,8 +234,20 @@ fi
 EOF
 chmod +x "$MOCK_BIN_DIR/blkid" "$MOCK_BIN_DIR/findmnt"
 
-if ! pki2_verify_factory_mount "$FACTORY_MNT" "true"; then
-  echo "FAIL: valid read-only ext4 OLG_CERTS mount must pass" >&2
+if ! pki2_verify_factory_mount "$FACTORY_MNT"; then
+  echo "FAIL: valid read-only ext4 OLG_CERTS mount must pass by default" >&2
+  exit 1
+fi
+if MOCK_BLKID_EXIT=2 pki2_verify_factory_mount "$FACTORY_MNT" 2>/dev/null; then
+  echo "FAIL: missing OLG_CERTS partition must fail closed by default" >&2
+  exit 1
+fi
+if MOCK_BLKID_EXIT=1 pki2_verify_factory_mount "$FACTORY_MNT" 2>/dev/null; then
+  echo "FAIL: blkid error must fail closed" >&2
+  exit 1
+fi
+if pki2_verify_factory_mount "$FACTORY_MNT" "auto" 2>/dev/null; then
+  echo "FAIL: auto mount mode must be rejected (fail closed)" >&2
   exit 1
 fi
 if MOCK_FINDMNT_LINE="/dev/nvme0n1p3 ext4 rw,relatime" pki2_verify_factory_mount "$FACTORY_MNT" "true" 2>/dev/null; then

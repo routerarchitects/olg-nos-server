@@ -52,8 +52,13 @@ pki2_is_enabled() {
 # pki2_stop_ucentral_client <compose_file>
 pki2_stop_ucentral_client() {
   local compose_file="${1:-}"
-  if [ -n "$compose_file" ] && [ -f "$compose_file" ]; then
-    docker compose -f "$compose_file" stop ucentral-client 2>/dev/null || true
+  if [ -z "$compose_file" ] || [ ! -f "$compose_file" ]; then
+    log_error "Cannot stop ucentral-client: compose file '${compose_file:-<empty>}' is missing; failing closed."
+    return 1
+  fi
+  if ! docker compose -f "$compose_file" stop ucentral-client; then
+    log_error "Failed to stop ucentral-client via '$compose_file'; failing closed."
+    return 1
   fi
 }
 
@@ -190,26 +195,56 @@ EOF
   log_info "Synchronized local-only hardware interface map to $guest_map_file (cloud identity omitted) [OK]."
 }
 
-# pki2_verify_factory_mount <factory_dir> <require_mode>
-# require_mode: "true" (always require), "false" (skip), "auto" (require if LABEL=OLG_CERTS exists)
+# pki2_recover_mapping_mac <pci_address> <role> <map_file...>
+# Recovers mac_address from existing interface_map.json files when sysfs MAC discovery
+# is unavailable (e.g., NIC already bound to vfio-pci).
+pki2_recover_mapping_mac() {
+  local pci_address="${1:-}"
+  local role="${2:-}"
+  shift 2
+  local map_file mac=""
+  for map_file in "$@"; do
+    [ -n "$map_file" ] && [ -f "$map_file" ] || continue
+    mac=$(jq -r --arg pci "$pci_address" --arg role "$role" '
+      .mappings[]? |
+      select((($pci != "") and (.pci_address == $pci)) or (($role != "") and (.role == $role or .vyos_port == $role))) |
+      .mac_address // empty
+    ' "$map_file" 2>/dev/null | head -n1 || true)
+    if [ -n "$mac" ]; then
+      printf '%s\n' "$mac"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# pki2_verify_factory_mount <factory_dir> [require_mode]
+# require_mode: "true" (default, always require) or "false" (explicit test/dev opt-out).
 # Verifies that factory_dir is mounted read-only (ro) as ext4 from the unique OLG_CERTS device
-# (and not on the root filesystem).
+# (and not on the root filesystem). Fails closed on missing OLG_CERTS, blkid errors, or unknown modes.
 pki2_verify_factory_mount() {
   local factory_dir="${1:-/etc/olg/factory}"
-  local require_mode="${2:-auto}"
+  local require_mode="${2:-true}"
 
-  if [ "$require_mode" = "false" ]; then
-    return 0
-  fi
+  case "$require_mode" in
+    false)
+      return 0
+      ;;
+    true)
+      ;;
+    *)
+      log_error "Invalid PKI2 factory mount mode '$require_mode' (expected true or false); failing closed."
+      return 1
+      ;;
+  esac
 
-  local certs_devs certs_dev
-  certs_devs=$(blkid -o device -t LABEL=OLG_CERTS 2>/dev/null || true)
-  if [ "$require_mode" = "auto" ] && [ -z "$certs_devs" ]; then
-    return 0
-  fi
-
-  if [ -z "$certs_devs" ]; then
+  local certs_devs certs_dev blkid_rc=0
+  certs_devs=$(blkid -o device -t LABEL=OLG_CERTS 2>/dev/null) || blkid_rc=$?
+  if [ "$blkid_rc" -eq 2 ] || { [ "$blkid_rc" -eq 0 ] && [ -z "$certs_devs" ]; }; then
     log_error "OLG_CERTS partition not found; cannot verify factory mount '$factory_dir'."
+    return 1
+  elif [ "$blkid_rc" -ne 0 ]; then
+    log_error "blkid inspection for OLG_CERTS failed (exit $blkid_rc); failing closed."
     return 1
   fi
   if [ "$(printf '%s\n' "$certs_devs" | wc -l)" -ne 1 ]; then
