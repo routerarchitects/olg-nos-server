@@ -913,12 +913,17 @@ else
   fi
 fi
 
+RECOVERY_MAPS=("$GUEST_SECRETS_DIR/interface_map.json")
+if pki2_should_write_interface_map "$PKI2_MODE" "$PKI2_VERIFIED"; then
+  RECOVERY_MAPS+=("$INTERFACE_MAP_FILE")
+fi
+
 MAP_ENTRIES=()
 if [ -n "$WAN_PCI" ]; then
   wan_mac_fmt="${EXP_WAN_MAC:-$(get_pci_mac "$WAN_PCI" 2>/dev/null || true)}"
-  # If empty (e.g. WAN NIC already bound to vfio-pci on restart), preserve from existing interface maps
+  # If empty (e.g. WAN NIC already bound to vfio-pci on restart), preserve from trusted maps
   if [ -z "$wan_mac_fmt" ]; then
-    wan_mac_fmt=$(pki2_recover_mapping_mac "$WAN_PCI" "wan" "$INTERFACE_MAP_FILE" "$GUEST_SECRETS_DIR/interface_map.json" || true)
+    wan_mac_fmt=$(pki2_recover_mapping_mac "$WAN_PCI" "wan" "${RECOVERY_MAPS[@]}" || true)
   fi
   wan_entry="{\"host_port\": \"eth0\", \"pci_address\": \"${WAN_PCI}\""
   [ -n "$wan_mac_fmt" ] && wan_entry+=", \"mac_address\": \"${wan_mac_fmt}\""
@@ -934,7 +939,7 @@ if [ "$LAN_TYPE" = "pci" ] && [ "${#LAN_PCI_LIST[@]}" -gt 0 ]; then
     lan_mac=$(jq -r '.mac // empty' <<< "$ENTRY_JSON" 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)
     [ -z "$lan_mac" ] && lan_mac=$(get_pci_mac "$lan_pci" 2>/dev/null || true)
     if [ -z "$lan_mac" ]; then
-      lan_mac=$(pki2_recover_mapping_mac "$lan_pci" "" "$INTERFACE_MAP_FILE" "$GUEST_SECRETS_DIR/interface_map.json" || true)
+      lan_mac=$(pki2_recover_mapping_mac "$lan_pci" "lan" "${RECOVERY_MAPS[@]}" || true)
     fi
     lan_entry="{\"host_port\": \"eth${lan_idx}\", \"pci_address\": \"${lan_pci}\""
     [ -n "$lan_mac" ] && lan_entry+=", \"mac_address\": \"${lan_mac}\""

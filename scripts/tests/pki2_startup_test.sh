@@ -182,19 +182,50 @@ if [ ! -f "$GUEST_MAP" ] || ! jq -e '.mappings | length == 1' "$GUEST_MAP" >/dev
 fi
 assert_eq "$(jq -r '.serial' "$GUEST_MAP")" "" "guest map serial must be empty on failed verification"
 
-# 7a-bis. When WAN is already bound to vfio-pci and ucentral map does not exist, recover MAC from guest map
-rm -f "$UCENTRAL_MAP"
+# 7a-bis. When WAN is already bound to vfio-pci, prefer guest map over stale/tampered cloud map,
+# require strict PCI match, and validate returned MACs.
+cat <<'EOF' > "$UCENTRAL_MAP"
+{
+  "serial": "deadbeefcafe",
+  "mappings": [
+    {"host_port": "eth0", "pci_address": "0000:02:00.0", "mac_address": "aa:bb:cc:dd:ee:ff", "vyos_port": "wan", "role": "wan"}
+  ]
+}
+EOF
 cat <<'EOF' > "$GUEST_MAP"
 {
   "serial": "",
   "allow_inferred_fallback": false,
   "mappings": [
-    {"host_port": "eth0", "pci_address": "0000:02:00.0", "mac_address": "08:97:98:ee:b4:50", "vyos_port": "wan", "role": "wan"}
+    {"host_port": "eth0", "pci_address": "0000:02:00.0", "mac_address": "08:97:98:EE:B4:50", "vyos_port": "wan", "role": "wan"}
   ]
 }
 EOF
-recovered_wan_mac=$(pki2_recover_mapping_mac "0000:02:00.0" "wan" "$UCENTRAL_MAP" "$GUEST_MAP")
-assert_eq "$recovered_wan_mac" "08:97:98:ee:b4:50" "must recover WAN MAC from guest map when cloud map is absent"
+recovered_wan_mac=$(pki2_recover_mapping_mac "0000:02:00.0" "wan" "$GUEST_MAP" "$UCENTRAL_MAP")
+assert_eq "$recovered_wan_mac" "08:97:98:ee:b4:50" "must prefer guest map over stale cloud map and lowercase MAC"
+
+if pki2_recover_mapping_mac "0000:09:00.0" "wan" "$GUEST_MAP" >/dev/null 2>&1; then
+  echo "FAIL: role=wan must not match when PCI address differs" >&2
+  exit 1
+fi
+
+cat <<'EOF' > "$GUEST_MAP"
+{
+  "serial": "",
+  "mappings": [
+    {"host_port": "eth0", "pci_address": "0000:02:00.0", "mac_address": "00:00:00:00:00:00", "vyos_port": "wan", "role": "wan"},
+    {"host_port": "eth1", "pci_address": "0000:03:00.0", "mac_address": "not-a-mac", "vyos_port": "lan1", "role": "lan"}
+  ]
+}
+EOF
+if pki2_recover_mapping_mac "0000:02:00.0" "wan" "$GUEST_MAP" >/dev/null 2>&1; then
+  echo "FAIL: all-zero MAC must be rejected" >&2
+  exit 1
+fi
+if pki2_recover_mapping_mac "0000:03:00.0" "lan" "$GUEST_MAP" >/dev/null 2>&1; then
+  echo "FAIL: malformed MAC must be rejected" >&2
+  exit 1
+fi
 
 # 7b. Existing tampered ucentral map -> preserved untouched, guest map still updated
 printf '{"serial":"deadbeefcafe"}' > "$UCENTRAL_MAP"

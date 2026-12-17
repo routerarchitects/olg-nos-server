@@ -195,9 +195,17 @@ EOF
   log_info "Synchronized local-only hardware interface map to $guest_map_file (cloud identity omitted) [OK]."
 }
 
+# pki2_is_valid_mac <mac>
+pki2_is_valid_mac() {
+  local mac
+  mac=$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]')
+  [[ "$mac" =~ ^([0-9a-f]{2}:){5}[0-9a-f]{2}$ ]] || return 1
+  [ "$mac" != "00:00:00:00:00:00" ] && [ "$mac" != "ff:ff:ff:ff:ff:ff" ]
+}
+
 # pki2_recover_mapping_mac <pci_address> <role> <map_file...>
-# Recovers mac_address from existing interface_map.json files when sysfs MAC discovery
-# is unavailable (e.g., NIC already bound to vfio-pci).
+# Recovers a validated mac_address from existing interface_map.json files when sysfs MAC
+# discovery is unavailable (e.g., NIC already bound to vfio-pci).
 pki2_recover_mapping_mac() {
   local pci_address="${1:-}"
   local role="${2:-}"
@@ -207,10 +215,19 @@ pki2_recover_mapping_mac() {
     [ -n "$map_file" ] && [ -f "$map_file" ] || continue
     mac=$(jq -r --arg pci "$pci_address" --arg role "$role" '
       .mappings[]? |
-      select((($pci != "") and (.pci_address == $pci)) or (($role != "") and (.role == $role or .vyos_port == $role))) |
+      select(
+        if $pci != "" then
+          (.pci_address == $pci) and (($role == "") or (.role == $role or .vyos_port == $role))
+        elif $role != "" then
+          (.role == $role or .vyos_port == $role)
+        else
+          false
+        end
+      ) |
       .mac_address // empty
     ' "$map_file" 2>/dev/null | head -n1 || true)
-    if [ -n "$mac" ]; then
+    mac=$(printf '%s' "$mac" | tr '[:upper:]' '[:lower:]')
+    if pki2_is_valid_mac "$mac"; then
       printf '%s\n' "$mac"
       return 0
     fi
