@@ -1076,6 +1076,7 @@ generate_provenance_manifest() {
       },
       manifest_version: $manifest_ver,
       ubuntu_release: $ubuntu_rel,
+      pki2_supported: true,
       base_images: {
         vyos: {
           cache_name: $vyos_base_name,
@@ -2716,6 +2717,36 @@ build_iso() {
     fi
   fi
 
+  # Stage immutable PKI 2.0 runtime config and trusted manufacturing verification key
+  local pki2_est_url pki2_env pki2_pub
+  pki2_est_url=$(jq -r '.pki2.est_url // empty' <<< "$MANIFEST_JSON")
+  pki2_env=$(jq -r '.pki2.environment // "production"' <<< "$MANIFEST_JSON")
+  pki2_pub=$(jq -r '.pki2.manufacturing_pubkey // empty' <<< "$MANIFEST_JSON")
+
+  if [[ -z "$pki2_est_url" || ! "$pki2_est_url" =~ ^https://[^/]+ ]]; then
+    err "build.yaml pki2.est_url must be a valid https:// URL (got: '${pki2_est_url}')"
+  fi
+  if [ "$pki2_env" = "production" ] && [[ "$pki2_est_url" =~ (qa|dev|staging|localhost|127\.0\.0\.1) ]]; then
+    err "Production build cannot reference QA/development EST endpoint: ${pki2_est_url}"
+  fi
+  if [ -z "$pki2_pub" ]; then
+    err "build.yaml pki2.manufacturing_pubkey is required"
+  fi
+  [[ "$pki2_pub" != /* ]] && pki2_pub="${SCRIPT_DIR}/${pki2_pub}"
+  if [ ! -f "$pki2_pub" ] && [ -f "/host${pki2_pub}" ]; then
+    pki2_pub="/host${pki2_pub}"
+  fi
+  if [ ! -f "$pki2_pub" ] || ! openssl pkey -pubin -in "$pki2_pub" -noout >/dev/null 2>&1; then
+    err "Trusted manufacturing public key missing or invalid PEM public key: ${pki2_pub}"
+  fi
+
+  mkdir -p "${payload_dir}/config/pki2"
+  jq -n --arg est_url "$pki2_est_url" --arg env "$pki2_env" \
+    '{est_url: $est_url, environment: $env}' > "${payload_dir}/config/pki2/config.json"
+  cp -f "$pki2_pub" "${payload_dir}/config/pki2/manufacturing_root.pub"
+  chmod 0444 "${payload_dir}/config/pki2/config.json" "${payload_dir}/config/pki2/manufacturing_root.pub"
+  log "Staged immutable PKI 2.0 runtime config and manufacturing_root.pub"
+
   # Process Host Binaries from manifest
   local num_host_binaries
   num_host_binaries=$(jq 'if .binaries then (.binaries | length) else 0 end' <<< "$host_json")
@@ -2841,6 +2872,19 @@ build_iso() {
       "kv_config_init" "go" "tools/kv_config_init" "local" \
       "" "" "local" "" "" "" "not_applicable"
   fi
+
+  # Enforce runtime Go validators on staged PKI 2.0 config and manufacturing public key before publishing ISO
+  local pki2_validator="${payload_dir}/tools/pki2_client"
+  if [ ! -x "$pki2_validator" ]; then
+    err "Built pki2_client binary missing at ${pki2_validator}; cannot validate PKI 2.0 build assets."
+  fi
+  if ! "$pki2_validator" --mode validate-config \
+    --host-config "${payload_dir}/config/pki2/config.json" \
+    --manufacturing-pubkey "${payload_dir}/config/pki2/manufacturing_root.pub" \
+    --validate-manufacturing-pubkey >/dev/null; then
+    err "PKI 2.0 build-time validation of runtime config or manufacturing_root.pub (ECDSA P-256 required) failed"
+  fi
+  log "Verified staged PKI 2.0 config.json and ECDSA P-256 manufacturing_root.pub via pki2_client [OK]"
 
   # Bundle VyOS golden disk
   log "Bundling VyOS Golden Disk into ISO payload..."
@@ -3205,6 +3249,10 @@ EOF_PERM
     sed -i "s|^TARGET_USER=.*|TARGET_USER=\"\${1:-${host_admin_username}}\"|" "$payload_dir/finish_install.sh"
     chmod 0755 "$payload_dir/finish_install.sh"
   fi
+  if [ -f "$BUILD_DIR/iso/scripts/install_storage_gate.py" ]; then
+    cp -f "$BUILD_DIR/iso/scripts/install_storage_gate.py" "$payload_dir/install_storage_gate.py"
+    chmod 0755 "$payload_dir/install_storage_gate.py"
+  fi
 
   # Copy GRUB bootloader and autoinstall files
   cp -f "$BUILD_DIR/iso/grub/grub.cfg" "$iso_extract/boot/grub/grub.cfg" 2>/dev/null || true
@@ -3216,6 +3264,8 @@ EOF_PERM
   mkdir -p "$iso_extract/autoinstall" "$iso_extract/nocloud"
   cp -f "$BUILD_DIR/iso/autoinstall/user-data" "$iso_extract/autoinstall/user-data"
   cp -f "$BUILD_DIR/iso/autoinstall/meta-data" "$iso_extract/autoinstall/meta-data"
+  cp -f "$BUILD_DIR/iso/autoinstall/curtin-storage-fresh.yaml" "$iso_extract/autoinstall/curtin-storage-fresh.yaml"
+  cp -f "$BUILD_DIR/iso/autoinstall/curtin-storage-preserve.yaml" "$iso_extract/autoinstall/curtin-storage-preserve.yaml"
   cp -f "$BUILD_DIR/iso/autoinstall/user-data" "$iso_extract/nocloud/user-data"
   cp -f "$BUILD_DIR/iso/autoinstall/meta-data" "$iso_extract/nocloud/meta-data"
   cp -f "$BUILD_DIR/iso/autoinstall/user-data" "$iso_extract/user-data"

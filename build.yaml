@@ -72,6 +72,12 @@ host:
       dest: "tools/kv_config_init"
       build_cmd: "CGO_ENABLED=0 go build -ldflags='-w -s' -o {output} ./cmd/kv_config_init"
 
+    - name: pki2_client
+      type: go
+      local_path: "tools/cmd/pki2_client"
+      dest: "tools/pki2_client"
+      build_cmd: "CGO_ENABLED=0 go build -ldflags='-w -s' -o {output} ./cmd/pki2_client"
+
   containers:
     - name: ucentral-client
       type: docker-build
@@ -139,3 +145,9 @@ host:
     - curl
     - ca-certificates
     - netplan.io
+
+pki2:
+  environment: "production"
+  est_url: "https://est.production.openlan.example/.well-known/est"
+  manufacturing_pubkey: "config/pki2/manufacturing_root.pub"
+  pki2_supported: true

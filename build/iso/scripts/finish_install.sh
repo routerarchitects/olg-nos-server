@@ -79,8 +79,12 @@ if ! cp -a /cdrom/olg-payload/* /target/opt/olg/ >> "$INSTALL_LOG" 2>&1; then
   exit 1
 fi
 chmod 0755 /target/opt/olg/scripts/startup_node.sh 2>/dev/null || true
+if compgen -G "/target/opt/olg/scripts/lib/*.sh" >/dev/null; then
+  chmod 0644 /target/opt/olg/scripts/lib/*.sh
+fi
 [ -f /target/opt/olg/tools/pki_init ] && chmod 0755 /target/opt/olg/tools/pki_init 2>/dev/null || true
 [ -f /target/opt/olg/tools/kv_config_init ] && chmod 0755 /target/opt/olg/tools/kv_config_init 2>/dev/null || true
+[ -f /target/opt/olg/tools/pki2_client ] && chmod 0755 /target/opt/olg/tools/pki2_client 2>/dev/null || true
 
 # 4.5. Install custom files declared in manifest onto the root filesystem
 if [ -d /cdrom/olg-payload/custom-files/root ]; then
@@ -125,6 +129,19 @@ if [ -f /target/opt/olg/config/image_details.json ]; then
     chmod 0644 /target/etc/olg/image_details.json
   fi
 fi
+
+# Install immutable PKI 2.0 runtime config and trusted manufacturing verification key
+rm -f /target/etc/olg/pki2.json
+if [ ! -f /target/opt/olg/config/pki2/config.json ] || [ ! -f /target/opt/olg/config/pki2/manufacturing_root.pub ]; then
+  echo "FATAL: Missing immutable PKI 2.0 runtime config or manufacturing_root.pub in payload" | tee -a "$INSTALL_LOG" >&2
+  exit 1
+fi
+mkdir -p /target/usr/share/olg/pki2
+cp -f /target/opt/olg/config/pki2/config.json /target/usr/share/olg/pki2/config.json
+cp -f /target/opt/olg/config/pki2/manufacturing_root.pub /target/usr/share/olg/pki2/manufacturing_root.pub
+chown root:root /target/usr/share/olg/pki2 /target/usr/share/olg/pki2/config.json /target/usr/share/olg/pki2/manufacturing_root.pub
+chmod 0755 /target/usr/share/olg/pki2
+chmod 0444 /target/usr/share/olg/pki2/config.json /target/usr/share/olg/pki2/manufacturing_root.pub
 
 # 5. Install offline Debian packages (strictly 64-bit AMD64)
 echo "=== [$(date -u)] Starting offline package installation ===" >> "$INSTALL_LOG"
@@ -260,6 +277,14 @@ chroot /target systemctl disable libvirt-guests.service >> "$INSTALL_LOG" 2>&1 |
 if [ -d /cdrom/olg-payload/docker-cache ]; then
   mkdir -p /target/opt/olg/docker-cache
   cp -f /cdrom/olg-payload/docker-cache/*.tar /target/opt/olg/docker-cache/ 2>/dev/null || true
+fi
+
+# 9.5. Configure persistent read-only OLG_CERTS factory mount (REQ-OLG-STR-03)
+mkdir -p /target/etc/olg/factory
+chmod 0700 /target/etc/olg/factory
+if [ -f /target/etc/fstab ]; then
+  sed -i '\|[[:space:]]/etc/olg/factory[[:space:]]|d' /target/etc/fstab
+  echo "LABEL=OLG_CERTS /etc/olg/factory ext4 defaults,ro,nofail 0 2" >> /target/etc/fstab
 fi
 
 # 9. Factory Sanitization (Sysprep) to guarantee unique per-device identity

@@ -27,8 +27,27 @@ if [ "${EUID:-$(id -u)}" -ne 0 ]; then
   exit 1
 fi
 
+mkdir -p /run/olg
+exec 9>"/run/olg/orchestrator.lock"
+if command -v flock >/dev/null 2>&1 && ! flock -n 9; then
+  log_error "FATAL: Another orchestrator or factory reset operation holds /run/olg/orchestrator.lock."
+  exit 1
+fi
+
+if [ -f "/run/olg/reboot-required" ]; then
+  log_error "FATAL: Factory reset requires a full system reboot before restarting startup_node.sh."
+  exit 1
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BASE_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+if [ ! -f "$SCRIPT_DIR/lib/pki2.sh" ]; then
+  log_error "Missing required PKI 2.0 helper library '$SCRIPT_DIR/lib/pki2.sh'."
+  exit 1
+fi
+# shellcheck source=lib/pki2.sh
+source "$SCRIPT_DIR/lib/pki2.sh"
 
 # Global Paths
 OPT_OLG_DIR="/opt/olg"
@@ -806,23 +825,14 @@ cp -f "$CERTS_DIR/ca.crt" "$GUEST_SECRETS_DIR/ca.crt" 2>/dev/null || true
 [ -f "$BASE_DIR/config/nats.conf" ] && [ "$BASE_DIR/config" != "$CONFIG_DIR" ] && cp -f "$BASE_DIR/config/nats.conf" "$CONFIG_DIR/nats.conf"
 [ -f "$BASE_DIR/config/docker-compose.yml" ] && [ "$BASE_DIR/config/docker-compose.yml" != "$OPT_OLG_DIR/docker-compose.yml" ] && cp -f "$BASE_DIR/config/docker-compose.yml" "$OPT_OLG_DIR/docker-compose.yml"
 
-# Sync cloud TLS certs if provisioned in client repository or custom path
-if [ -d "$BASE_DIR/../TIP-olg-ucentral-client/certs" ]; then
-  cp -f "$BASE_DIR/../TIP-olg-ucentral-client/certs"/* "$DEVICE_CERTS_DIR/" 2>/dev/null || true
-fi
+# PKI 2.0 is mandatory on all appliances (no legacy/disabled runtime mode).
+PKI2_CONFIG_FILE="${PKI2_CONFIG_FILE:-/usr/share/olg/pki2/config.json}"
+PKI2_MFG_PUBKEY="${PKI2_MFG_PUBKEY:-/usr/share/olg/pki2/manufacturing_root.pub}"
+PKI2_BIN=$(pki2_find_client_bin "$TOOLS_DIR/pki2_client" "$BASE_DIR/tools/pki2_client" || true)
+PKI2_VERIFIED="false"
 
-# Migration/backward compatibility: If certs were placed in client/ or guest-secrets/, sync to device-certs/
-if [ ! -f "$DEVICE_CERTS_DIR/cert.pem" ] && [ -f "$CLIENT_DIR/cert.pem" ]; then
-  cp -f "$CLIENT_DIR/cert.pem" "$DEVICE_CERTS_DIR/cert.pem" 2>/dev/null || true
-fi
-if [ ! -f "$DEVICE_CERTS_DIR/key.pem" ] && [ -f "$CLIENT_DIR/key.pem" ]; then
-  cp -f "$CLIENT_DIR/key.pem" "$DEVICE_CERTS_DIR/key.pem" 2>/dev/null || true
-fi
-if [ ! -f "$DEVICE_CERTS_DIR/ca.pem" ] && [ -f "$CLIENT_DIR/ca.pem" ]; then
-  cp -f "$CLIENT_DIR/ca.pem" "$DEVICE_CERTS_DIR/ca.pem" 2>/dev/null || true
-elif [ ! -f "$DEVICE_CERTS_DIR/ca.pem" ] && [ -f "$CLIENT_DIR/cas.pem" ]; then
-  cp -f "$CLIENT_DIR/cas.pem" "$DEVICE_CERTS_DIR/ca.pem" 2>/dev/null || true
-fi
+# Ensure ucentral-client is not running prior to PKI 2.0 factory identity verification
+pki2_stop_ucentral_client "$OPT_OLG_DIR/docker-compose.yml"
 
 # Ensure device-certs directory is accessible (0755 root:root)
 chmod 0755 "$DEVICE_CERTS_DIR" 2>/dev/null || true
@@ -848,37 +858,29 @@ mkdir -p /etc/ucentral
 INTERFACE_MAP_FILE="/etc/ucentral/interface_map.json"
 
 SYS_SERIAL=""
-if [ -f "$INTERFACE_MAP_FILE" ] && jq empty "$INTERFACE_MAP_FILE" 2>/dev/null && [ -n "$(jq -r '.serial // empty' "$INTERFACE_MAP_FILE" 2>/dev/null)" ]; then
-  SYS_SERIAL=$(jq -r '.serial' "$INTERFACE_MAP_FILE")
-  log_info "Preserving existing appliance serial from $INTERFACE_MAP_FILE: $SYS_SERIAL"
+PKI2_FACTORY_DIR="/etc/olg/factory"
+if ! pki2_validate_runtime_config "$PKI2_BIN" "$PKI2_CONFIG_FILE"; then
+  SYS_SERIAL=""
+elif ! pki2_verify_factory_mount "$PKI2_FACTORY_DIR"; then
+  log_error "PKI 2.0 OLG_CERTS mount verification failed; blocking cloud onboarding."
+  SYS_SERIAL=""
+elif SYS_SERIAL=$(pki2_verify_factory "$PKI2_BIN" "$PKI2_CONFIG_FILE" "${WAN_PCI:-}" "$INTERFACE_MAP_FILE" "$PKI2_MFG_PUBKEY" "$PKI2_FACTORY_DIR"); then
+  PKI2_VERIFIED="true"
+else
+  SYS_SERIAL=""
 fi
 
-if [ -z "$SYS_SERIAL" ]; then
-  # Resolve authoritative 12-char lowercase MAC serial (WAN primary)
-  wan_raw_mac="${EXP_WAN_MAC:-$(get_pci_mac "$WAN_PCI" 2>/dev/null || true)}"
-  SYS_SERIAL=$(echo "$wan_raw_mac" | tr -d ':' | tr -d '-' | tr '[:upper:]' '[:lower:]')
-
-  # Fallback to explicit serial in profile if WAN MAC is not available
-  [ -z "$SYS_SERIAL" ] && SYS_SERIAL=$(jq -r '.serial // empty' "$HARDWARE_PROFILE" 2>/dev/null || true)
-
-  # Fallback to Host Management or LAN USB MAC
-  [ -z "$SYS_SERIAL" ] && SYS_SERIAL=$(echo "${EXP_PROT_MAC:-${LAN_USB_MAC:-}}" | tr -d ':' | tr -d '-' | tr '[:upper:]' '[:lower:]')
-
-  # Fallback to DMI if no MAC available
-  if [ -z "$SYS_SERIAL" ]; then
-    SYS_SERIAL=$(cat /sys/class/dmi/id/product_serial 2>/dev/null || true)
-    [ "$SYS_SERIAL" = "None" ] && SYS_SERIAL=""
-    [ -z "$SYS_SERIAL" ] && SYS_SERIAL=$(cat /sys/class/dmi/id/product_uuid 2>/dev/null || true)
-    [ -z "$SYS_SERIAL" ] && SYS_SERIAL="default-serial"
-  fi
+RECOVERY_MAPS=("$GUEST_SECRETS_DIR/interface_map.json")
+if pki2_should_write_interface_map "$PKI2_VERIFIED"; then
+  RECOVERY_MAPS+=("$INTERFACE_MAP_FILE")
 fi
 
 MAP_ENTRIES=()
 if [ -n "$WAN_PCI" ]; then
   wan_mac_fmt="${EXP_WAN_MAC:-$(get_pci_mac "$WAN_PCI" 2>/dev/null || true)}"
-  # If empty (e.g. WAN NIC already bound to vfio-pci on restart), preserve from existing interface map
-  if [ -z "$wan_mac_fmt" ] && [ -f "$INTERFACE_MAP_FILE" ]; then
-    wan_mac_fmt=$(jq -r '.mappings[]? | select(.role=="wan" or .vyos_port=="wan") | .mac_address // empty' "$INTERFACE_MAP_FILE" 2>/dev/null || true)
+  # If empty (e.g. WAN NIC already bound to vfio-pci on restart), preserve from trusted maps
+  if [ -z "$wan_mac_fmt" ]; then
+    wan_mac_fmt=$(pki2_recover_mapping_mac "$WAN_PCI" "wan" "${RECOVERY_MAPS[@]}" || true)
   fi
   wan_entry="{\"host_port\": \"eth0\", \"pci_address\": \"${WAN_PCI}\""
   [ -n "$wan_mac_fmt" ] && wan_entry+=", \"mac_address\": \"${wan_mac_fmt}\""
@@ -893,8 +895,8 @@ if [ "$LAN_TYPE" = "pci" ] && [ "${#LAN_PCI_LIST[@]}" -gt 0 ]; then
     ENTRY_JSON=$(jq -c "if .lan_ports and (.lan_ports | type == \"array\") and (.lan_ports | length > 0) then .lan_ports[$idx] else .lan end" "$HARDWARE_PROFILE" 2>/dev/null || echo "{}")
     lan_mac=$(jq -r '.mac // empty' <<< "$ENTRY_JSON" 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)
     [ -z "$lan_mac" ] && lan_mac=$(get_pci_mac "$lan_pci" 2>/dev/null || true)
-    if [ -z "$lan_mac" ] && [ -f "$INTERFACE_MAP_FILE" ]; then
-      lan_mac=$(jq -r --arg pci "$lan_pci" '.mappings[]? | select(.pci_address==$pci) | .mac_address // empty' "$INTERFACE_MAP_FILE" 2>/dev/null || true)
+    if [ -z "$lan_mac" ]; then
+      lan_mac=$(pki2_recover_mapping_mac "$lan_pci" "lan" "${RECOVERY_MAPS[@]}" || true)
     fi
     lan_entry="{\"host_port\": \"eth${lan_idx}\", \"pci_address\": \"${lan_pci}\""
     [ -n "$lan_mac" ] && lan_entry+=", \"mac_address\": \"${lan_mac}\""
@@ -921,23 +923,7 @@ if [ -n "${HARDWARE_PROFILE:-}" ] && [ -f "$HARDWARE_PROFILE" ]; then
   fi
 fi
 
-cat <<EOF > /etc/ucentral/interface_map.json.tmp
-{
-  "serial": "${SYS_SERIAL}",
-  "allow_inferred_fallback": ${ALLOW_INF_FALLBACK},
-  "mappings": [
-    ${MAPPINGS_JSON}
-  ]
-}
-EOF
-chmod 0644 /etc/ucentral/interface_map.json.tmp 2>/dev/null || true
-mv -f /etc/ucentral/interface_map.json.tmp "$INTERFACE_MAP_FILE"
-log_info "Reconciled interface map at $INTERFACE_MAP_FILE (serial: $SYS_SERIAL) [OK]."
-
-# Synchronize interface map to guest secrets for VyOS interface reconciliation
-cp -f "$INTERFACE_MAP_FILE" "$GUEST_SECRETS_DIR/interface_map.json"
-chmod 0644 "$GUEST_SECRETS_DIR/interface_map.json" 2>/dev/null || true
-log_info "Synchronized interface map to guest secrets at $GUEST_SECRETS_DIR/interface_map.json [OK]."
+pki2_sync_interface_maps "$PKI2_VERIFIED" "$INTERFACE_MAP_FILE" "$GUEST_SECRETS_DIR/interface_map.json" "$SYS_SERIAL" "$ALLOW_INF_FALLBACK" "$MAPPINGS_JSON"
 
 cat <<EOF > "$GUEST_SECRETS_DIR/agent.env"
 NATS_SERVER=tls://192.168.254.2:4222
@@ -1054,7 +1040,7 @@ if ! "$KV_INIT_BIN" \
 fi
 log_info "VyOS declarative state seeded into NATS KV [OK]."
 
-docker compose -f "$OPT_OLG_DIR/docker-compose.yml" up -d ucentral-client
+pki2_apply_ucentral_lifecycle "$OPT_OLG_DIR/docker-compose.yml" "$PKI2_VERIFIED"
 
 # ------------------------------------------------------------------------------
 # Phase 8: Idempotent VFIO PCI Driver Binding for WAN Controller

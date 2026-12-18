@@ -17,7 +17,9 @@ autoinstall:
   kernel:
     package: linux-generic
 
-  # Storage configuration: Auto-selects primary NVMe/SSD, creates resilient partition layout
+  # Storage configuration: Selected dynamically by install_storage_gate.py (fresh vs preserve OLG_CERTS)
+  early-commands:
+    - python3 /cdrom/olg-payload/install_storage_gate.py --fresh-template /cdrom/autoinstall/curtin-storage-fresh.yaml --preserve-template /cdrom/autoinstall/curtin-storage-preserve.yaml --autoinstall /autoinstall.yaml --output /run/olg-storage.yaml --output-json /run/olg-storage-plan.json
   storage:
     layout:
       name: direct
@@ -40,5 +42,5 @@ autoinstall:
     # 1. Delegate all post-install commands to self-contained finish_install.sh script
     - /cdrom/olg-payload/finish_install.sh
   # Automatically reboot after installation completes so it boots directly into the new appliance
-  reboot: true
+  shutdown: reboot
 

@@ -124,20 +124,19 @@ The reference PKI 2.0 implementation in OpenWiFi was written for monolithic embe
 
 ### Phase 1: Cryptographic Profiles & CA Hierarchy (REQ-OLG-PKI-01)
 
-* **REQ-OLG-PKI-01.1 (Trust Hierarchy Support):** The gateway must embed the official TIP/Insta OpenLAN root trust bundles:
-  * Production: `OpenLAN Root CA` (20-year operational validity) and `OpenLAN Server Issuing CA`.
-  * Demo/Staging: `OpenLAN Demo Root CA` and `OpenLAN Demo Birth CA`.
-  * Bundles must be stored at `/etc/olg/ca-bundle/insta.pem` and `/etc/olg/ca-bundle/openlan.pem` (mode `0644 root:root`).
+* **REQ-OLG-PKI-01.1 (Trust Hierarchy & Environment Isolation):** Initial CA trust is **manually provisioned** into `/etc/olg/factory/birth.ca` (mode `0444 root:root` on `OLG_CERTS`) rather than embedding device-provider CA bundles inside the generic ISO. `birth.ca` must contain **authorized root trust anchors only**; intermediate CA certificates must be carried separately in the leaf chain (`birth.crt`) rather than promoted to trust anchors. Operational CA trust obtained or staged during EST enrollment is persisted to `/etc/olg/device-certs/operational.ca` (and `ca.pem` symlink), anchored strictly against authorized trust bundles.
+  * Production and QA/Demo/Staging environments must remain strictly isolated: certificates issued under QA/Demo/Staging CAs must be rejected in Production trust contexts and vice versa.
+  * Manufacturing manifest verification relies on an independent manufacturing authority verification key rather than device Birth/Operational CA chains.
 * **REQ-OLG-PKI-01.2 (Key & Signature Algorithms):** 
-  * Support RSA 2048/4096-bit and ECC NIST P-256 (secp256r1) keypairs.
-  * Hashing: SHA-256 or SHA-384. Default for factory key generation: RSA 2048 with SHA-256.
+  * For **Birth and Operational device certificates**, support RSA 2048/4096-bit and ECC NIST P-256 (secp256r1) keypairs, and SHA-256 or SHA-384 signatures (default for device key generation: RSA 2048 with SHA-256).
+  * Root and issuing CA certificates participating in the selected certificate path are validated under standard Go X.509 chain verification and the authorized trust-anchor policy without imposing device-specific key size, curve, or signature restrictions on the CA hierarchy (e.g., an otherwise valid RSA 3072 or ECDSA P-384 issuing CA is accepted).
 * **REQ-OLG-PKI-01.3 (Certificate Profiles & Key Usage):**
   * **Birth Certificate (`birth.crt`):**
-    * `KeyUsage`: `digitalSignature, keyEncipherment`
+    * `KeyUsage`: `digitalSignature, keyEncipherment` for RSA certificates; `digitalSignature` for ECDSA certificates.
     * `ExtendedKeyUsage`: `clientAuth`
     * Validity: 10 to 20 years.
   * **Operational Certificate (`operational.pem`):**
-    * `KeyUsage`: `digitalSignature, keyEncipherment`
+    * `KeyUsage`: `digitalSignature, keyEncipherment` for RSA certificates; `digitalSignature` for ECDSA certificates.
     * `ExtendedKeyUsage`: `clientAuth`
     * Validity: 1 to 5 years (production) or 30 to 90 days (staging/demo).
 * **REQ-OLG-PKI-01.4 (Subject DN Standard):**
@@ -156,6 +155,7 @@ The reference PKI 2.0 implementation in OpenWiFi was written for monolithic embe
   * Injected on the manufacturing line or during secure commissioning directly onto the persistent partition (`LABEL=OLG_CERTS`):
     * `/etc/olg/factory/birth.key` (mode `0400 root:root`)
     * `/etc/olg/factory/birth.crt` (mode `0444 root:root`)
+    * `/etc/olg/factory/birth.ca` (mode `0444 root:root`, manually provisioned Birth/Operational CA trust bundle)
     * `/etc/olg/factory/serial.txt` (mode `0444 root:root`)
 * **REQ-OLG-MFG-02.3 (Algorithm-Neutral Cryptographic Correspondence & Integrity Verification):**
   * On every cold boot, `startup_node.sh` and the PKI subsystem (`/opt/olg/tools/pki2_client --mode verify-factory`) must verify:
@@ -168,7 +168,7 @@ The reference PKI 2.0 implementation in OpenWiFi was written for monolithic embe
          - Supports both RSA (2048/4096-bit) and ECDSA (NIST P-256 / secp256r1) key algorithms.
          - Any key mismatch, unsupported algorithm, or parsing error causes immediate verification failure.
     2. **Authoritative Pinned Root Verification:**
-       - Chain validation is evaluated using native Go `x509.Certificate.Verify` with `VerifyOptions.Roots` loaded strictly from the pre-provisioned, pinned manufacturing root bundle in `/etc/olg/ca-bundle/insta.pem` (or `openlan.pem`).
+       - Chain validation is evaluated using native Go `x509.Certificate.Verify` with `VerifyOptions.Roots` loaded strictly from the manually provisioned trust bundle in `/etc/olg/factory/birth.ca`.
        - Enforces strict trust isolation: production birth certificates must resolve strictly to the production root; demo/QA certificates must resolve strictly to the isolated QA root.
     3. **Validity Window:** `notBefore <= current_time < notAfter`.
     4. **Key Usage & Extended Key Usage:**
@@ -180,12 +180,12 @@ The reference PKI 2.0 implementation in OpenWiFi was written for monolithic embe
   * To establish authentic appliance identity, the system must maintain an authoritative, cryptographically authenticated identity hierarchy:
     1. **Primary Authority: Cryptographically Authenticated Factory Manifest (`/etc/olg/factory/manifest.json`):**
        - Stamped and stored on the dedicated, read-only `OLG_CERTS` partition during manufacturing commissioning.
-       - Contains the authoritative hardware serial, chassis UUID, MAC addresses, and `birth.crt` public key fingerprint.
-       - Must be cryptographically authenticated via a detached digital signature (`manifest.sig`) verified against the offline manufacturing root public key (`/etc/olg/ca-bundle/manufacturing_root.pub`), or write-protected on a hardware-enforced read-only medium. A manifest lacking a valid cryptographic signature or integrity seal is rejected as unauthenticated.
+       - Contains the authoritative hardware serial, `environment` (`production`, `qa`, or `development`), chassis UUID, MAC addresses, and `birth_public_key_fingerprint` (SHA-256 of DER `SubjectPublicKeyInfo`).
+       - Must be cryptographically authenticated via a detached ECDSA P-256 SHA-256 ASN.1 DER signature (`manifest.sig`) over the exact raw bytes of `manifest.json`, verified against the offline manufacturing root public key (`/etc/olg/ca-bundle/manufacturing_root.pub`), or write-protected on a hardware-enforced read-only medium. A manifest lacking a valid cryptographic signature or integrity seal is rejected as unauthenticated.
     2. **Hardware Root of Trust / TPM 2.0 (if present):** Hardware Endorsement Key (EK) certificate or platform identity.
     3. **Secondary Correlation Checks (Not Standalone Roots of Trust):**
        - **Validated DMI Chassis Serial:** Derived from `dmidecode -s system-serial-number` or `system-uuid`. Evaluated against an explicit blocklist of generic placeholder values. If it matches a placeholder ("Default string", "To be filled by O.E.M.", "System Serial Number", "0123456789", "None", or empty/whitespace), it is rejected as untrusted.
-       - **Physical WAN Burned-in MAC Address:** Read from hardware registers (`ethtool -P <dev>` or permanent MAC in sysfs, uppercase, colons stripped).
+       - **Physical WAN Burned-in MAC Address & Same-Boot VFIO Record:** Read via `ethtool -P <dev>` before `vfio-pci` binding and persisted to `/run/olg/factory-verification.json` (`0600`, bound to `/proc/sys/kernel/random/boot_id`, PCI BDF, and manifest SHA-256) for VFIO restarts. All OLG appliance serials are derived exclusively from the permanent WAN MAC in canonical 12-character lowercase hexadecimal format (`08:97:98:EE:B4:50` → `089798eeb450`); invalid, all-zero, broadcast, and non-MAC serials are rejected during OLG factory verification.
        - Both DMI serial and MAC addresses serve strictly as secondary correlation checks against the cryptographically signed manifest, never as unauthenticated trust roots.
   * **Binding Audit Invariant:** The Birth Certificate Subject `CommonName` (CN) must strictly match the cryptographically authenticated factory serial. If `/etc/ucentral/interface_map.json` or any runtime configuration file attempts to declare a serial differing from the cryptographic `CN` of `birth.crt`, the system must **fail closed**, log `IDENTITY_TAMPER_DETECTED`, and halt cloud onboarding.
 * **REQ-OLG-MFG-02.5 (Demo/QA Trust Isolation):**
@@ -193,7 +193,7 @@ The reference PKI 2.0 implementation in OpenWiFi was written for monolithic embe
   * Demo deployments must either:
     - Use credentials officially issued by the OpenLAN Demo Birth Issuing CA, or
     - Deploy an isolated local test CA and private EST server explicitly configured to trust the local test CA.
-  * Enabling demo identity mode must be strictly prohibited on production builds (`build_mode: production`).
+  * Enabling demo/development identity mode must be strictly prohibited on production builds (`build_mode: production`).
 
 ---
 
@@ -215,7 +215,7 @@ The reference PKI 2.0 implementation in OpenWiFi was written for monolithic embe
     |---|---|---|---|---|---|
     | **Partition 1: ESP** (`/dev/disk-p1`) | 512 MB | FAT32 | `/boot/efi` | Re-formatted on ISO install & reinstall (`preserve: false`) | UEFI System Partition (ESP), boot flag, GRUB bootloader |
     | **Partition 2: Ubuntu RootFS** (`/dev/disk-p2`) | ~64 GB (explicit) | ext4 | `/` | Re-formatted on ISO install & reinstall (`preserve: false`) | Ubuntu host OS, Docker engine, VyOS VM image, and runtime services |
-    | **Partition 3: `OLG_CERTS`** (`/dev/disk-p3`) | 32 MB | ext4 | `/etc/olg/factory` | **PRESERVED** across ISO reinstall & factory reset (`preserve: true`) | Factory cryptographic identity (`birth.crt`, `birth.key`, authenticated manifest) |
+    | **Partition 3: `OLG_CERTS`** (`/dev/disk-p3`) | 32 MB | ext4 | `/etc/olg/factory` | **PRESERVED** across ISO reinstall & factory reset (`preserve: true`) | Factory cryptographic identity (`birth.crt`, `birth.key`, `birth.ca`, authenticated manifest) |
     | **Unallocated Space** | ~63.5 GB (remaining) | None | None | **PRESERVED** (unpartitioned block device region untouched) | Unallocated disk capacity reserved for future application persistent data |
 
   * **Geometry & Sizing Policy:**
@@ -231,9 +231,9 @@ The reference PKI 2.0 implementation in OpenWiFi was written for monolithic embe
   * Disks must never be selected by volatile kernel designations (e.g., `/dev/sda` or `/dev/nvme0n1`), which reorder across reboots, kernel updates, and USB installation media attachments. Installer USB media must be explicitly filtered out based on device properties (e.g., `RM=="1"`, read-only status, or active ISO mount paths).
 
 * **REQ-OLG-STR-03.3 (Subiquity / Curtin Storage Configuration & Safe Preservation Contract):**
-  * **Security Invariant — Absence of `OLG_CERTS` Is Not Authorization to Format:**
-    > **Absence of `OLG_CERTS` must never be treated as permission to erase a disk.**
-    A disk lacking an `OLG_CERTS` filesystem label may contain an existing Ubuntu installation, customer data, an unknown operating system, or a damaged factory partition. The unattended installer is strictly prohibited from inferring blank-disk status or format permission solely from the absence of `OLG_CERTS`.
+  * **Operational Authorization & Fail-Closed Storage Boundary:**
+    > **Booting the controlled OLG installation ISO authorizes fresh installation onto a single eligible internal disk when no `OLG_CERTS` partition exists; an existing `OLG_CERTS` partition must always be preserved (or the installer must abort).**
+    The installer must never silently guess between multiple `OLG_CERTS` volumes, multiple eligible internal disks, or a damaged OLG-like 3-partition layout missing the `OLG_CERTS` label.
 
   * **Accurate Device Enumeration for `OLG_CERTS` Detection:**
     - The installer enumerates all block devices matching the factory label using:
@@ -242,77 +242,42 @@ The reference PKI 2.0 implementation in OpenWiFi was written for monolithic embe
       ```
     - This command returns all matching block devices (one per line) or exits with code 2 if no match is found.
     - The installer parses this output to differentiate three mutually exclusive states:
-      1. **Multiple Matches (`> 1`):** More than one device reports label `OLG_CERTS`. The installer must abort immediately (`sys.exit(1)`).
-      2. **Exactly One Match (`== 1`):** A unique candidate factory partition exists. The installer enters **Strict Preservation Mode**.
-      3. **Zero Matches (`== 0`):** No `OLG_CERTS` label exists on the system. The installer enters **Fresh Installation Preflight**, which allows destructive formatting **only** if strict authorization and blank-disk conditions are met.
+      1. **Multiple Matches (`> 1`):** More than one device reports label `OLG_CERTS`. The installer must abort immediately (`DUPLICATE_FACTORY_PARTITIONS`).
+      2. **Exactly One Match (`== 1`):** A unique candidate factory partition exists. The installer enters **Preservation Mode** (validates canonical layout; never falls back to fresh installation).
+      3. **Zero Matches (`== 0`):** No `OLG_CERTS` label exists on the system. The installer enters **Fresh Installation Preflight**, selecting the sole eligible internal disk (`>= 64 GiB`, non-USB, non-removable, non-read-only, unmounted, not installer media) after verifying it does not resemble a damaged OLG 3-partition layout.
     - **Probe Error Handling:** Probe errors must never be suppressed with `|| true` in a manner that falls through to fresh installation. Any command execution error, unreadable partition table, or non-zero exit code (other than standard "token not found" exit code 2) must be treated as a fatal preflight failure that halts the installer.
 
   * **Formal Installer Decision Matrix:**
     | Storage Condition | Required Behavior | Action Taken by Early-Command Preflight |
     |---|---|---|
-    | **Exactly one valid `OLG_CERTS` and verified canonical 3-partition layout** | **Preservation reinstall** | Resolve parent disk by stable ID, verify canonical 3-partition layout, verify algorithm-neutral keypair & manifest, inject Curtin preservation template (`preserve: true`). Re-format only ESP and RootFS. Preserves unallocated space. No fresh-install intent required. |
-    | **Blank target disk with live profile specifying disk ID AND explicit fresh-install intent** | **Fresh installation** | Profile must be present in live installer with `storage.primary_disk_by_id` and `storage.factory_install_authorized: true`. Confirm target disk has zero partition tables/signatures (`wipefs -n`, `lsblk`, `blkid`), inject Curtin fresh template with explicit 64 GB RootFS. |
-    | **Blank target disk with disk identifier but missing explicit fresh-install intent** | **Abort (`sys.exit(1)`)** | Halt immediately (`MISSING_FRESH_INSTALL_INTENT`). Identifying `primary_disk_by_id` alone does not authorize erasure; explicit `factory_install_authorized: true` is strictly mandatory. |
-    | **Live installer profile or Curtin storage template missing** | **Abort (`sys.exit(1)`)** | Halt immediately (`LIVE_INSTALLER_INPUTS_MISSING`). Preflight must not depend on files copied into `/target` during `late-commands`; inputs must exist in the live environment prior to `early-commands`. |
-    | **Existing `OLG_CERTS` but non-canonical partition layout** | **Abort (`sys.exit(1)`)** | Halt immediately (`NONCANONICAL_PARTITION_LAYOUT_HALT`). Only canonical 3-partition layout is supported; no automatic partition shrinking, moving, or arbitrary legacy migration. |
-    | **No `OLG_CERTS`, but existing partitions or data** | **Abort (`sys.exit(1)`)** | Halt immediately (`NON_BLANK_DISK_UNAUTHORIZED_FRESH_INSTALL`). Prohibit unattended data destruction without explicit manual decommissioning. |
-    | **Duplicate `OLG_CERTS` partitions** | **Abort (`sys.exit(1)`)** | Halt immediately (`DUPLICATE_FACTORY_IDENTITY_VOLUMES`). Refuse to guess between competing identity volumes. |
-    | **Corrupted identity or mismatched keypair** | **Abort (`sys.exit(1)`)** | Halt immediately (`CORRUPTED_IDENTITY_PRESERVATION_HALT`). Never fall back to fresh installation when an identity partition is present. |
-    | **Incomplete or failed disk inspection** | **Abort (`sys.exit(1)`)** | Halt immediately (`STORAGE_PREFLIGHT_INSPECTION_FAILED`). Treat inconclusive probes as a fatal fail-closed boundary. |
+    | **Exactly one `OLG_CERTS` and verified canonical 3-partition layout** | **Preservation reinstall** | Resolve parent disk by stable `/dev/disk/by-id/`, verify canonical 3-partition layout, inject Curtin preservation template (`preserve: true`, no `wipe`, no `format-certs`, no `mount-certs`). Re-format only ESP and RootFS (reusing partition 2 geometry). Preserves unallocated space and `OLG_CERTS` regardless of credential state. |
+    | **No `OLG_CERTS`, exactly one eligible internal disk, no damaged OLG layout** | **Fresh installation** | Exclude installer media, removable/USB/read-only/mounted disks, and `< 64 GiB` disks. Verify no damaged 3-partition OLG-like layout (`SUSPECTED_DAMAGED_FACTORY_PARTITION`), resolve stable `/dev/disk/by-id/`, compute `root_size = clamp(floor(disk_size / 2), 48 GiB, 96 GiB)`, and inject Curtin fresh template (no `mount-certs`). |
+    | **Multiple `OLG_CERTS` partitions** | **Abort (`sys.exit(1)`)** | Halt immediately (`DUPLICATE_FACTORY_PARTITIONS`). Refuse to guess between competing identity volumes. |
+    | **No `OLG_CERTS`, zero or multiple eligible internal disks** | **Abort (`sys.exit(1)`)** | Halt immediately (`NO_ELIGIBLE_INSTALL_DISK` / `AMBIGUOUS_INSTALL_DISKS`). Never guess among multiple disks. |
+    | **No `OLG_CERTS`, but OLG-like 3-partition layout** | **Abort (`sys.exit(1)`)** | Halt immediately (`SUSPECTED_DAMAGED_FACTORY_PARTITION`). Refuse to wipe a partition 3 whose `OLG_CERTS` label was damaged. |
+    | **Existing `OLG_CERTS` with non-canonical partition layout** | **Abort (`sys.exit(1)`)** | Halt immediately (`NONCANONICAL_LAYOUT`). Only canonical 3-partition layout is supported; no automatic shrinking or migration. |
+    | **Incomplete or failed disk inspection** | **Abort (`sys.exit(1)`)** | Halt immediately (`STORAGE_INSPECTION_FAILED`). Treat inconclusive probes as a fatal fail-closed boundary. |
 
   * **Detailed Execution Flows:**
     1. **Preservation Reinstallation Flow (Canonical Three-Partition Layout Only):**
-       - The installer locates the persistent partition via `blkid -o device -t LABEL=OLG_CERTS`.
-       - From the single validated `certs_dev`, it resolves the parent block device via `lsblk -no PKNAME "$CERTS_DEV"` (e.g. `nvme0n1` or `sda`).
-       - It maps the parent device to its canonical, stable hardware path in `/dev/disk/by-id/` (matching `nvme-*` or `ata-*` and filtering out `-part*` slice links).
-       - **Canonical Partition Layout Verification:**
-         - The installer executes read-only inspection via `lsblk -J -b -o NAME,PARTN,KNAME,PATH,TYPE,FSTYPE,LABEL,SIZE,PARTTYPE` on the resolved parent disk, retrieving partitions from the target disk's `children` array to verify exact partition order, types, filesystems, boundaries, and identities:
-           1. **Partition Count & Order:** Exactly three partitions must exist in sequential order (`[1, 2, 3]`). Any missing, extra, or reordered partitions cause an immediate abort.
-           2. **Partition 1 (EFI System Partition):** Partition number 1, GPT partition type GUID `c12a7328-f81f-11d2-ba4b-00a0c93ec93b` (EFI System Partition), filesystem `vfat` or `fat32`, expected size 512 MB (tolerance: 480 MB to 550 MB).
-           3. **Partition 2 (Ubuntu RootFS):** Partition number 2, GPT partition type GUID `0fc63daf-8483-4772-8e79-3d69d8477de4` (Linux filesystem data), filesystem `ext4`, expected size $\ge 48$ GB (e.g. 64 GB per sizing policy).
-           4. **Partition 3 (`OLG_CERTS`):** Partition number 3, GPT partition type GUID `0fc63daf-8483-4772-8e79-3d69d8477de4` (Linux filesystem data), filesystem `ext4`, filesystem label `OLG_CERTS`, expected size 32 MB (tolerance: 28 MB to 40 MB).
-           5. **Identity Disk Binding:** The enumerated `OLG_CERTS` volume (`certs_dev`) must identically resolve to Partition 3 (`/dev/...p3`) on the target disk.
-         - *Reviewer Confirmation on Legacy Deployments:* No field-deployed OLG appliances require legacy full-disk (`size: -1`) or multi-partition migration support. If any unexpected, non-canonical, reordered, corrupted, or ambiguous partition layout is detected, the installer **halts immediately (`sys.exit(1)`)** before Curtin executes, logging `NONCANONICAL_PARTITION_LAYOUT_HALT`. No automatic resizing, moving, or legacy migration mechanisms are implemented.
-       - **Cryptographic Credential Verification:**
-         - Mounts `certs_dev` read-only at a temporary mountpoint (`mount -o ro`) and verifies:
-           - `birth.crt` and `birth.key` exist and form an algorithm-neutral cryptographically matched keypair (`pubkey(cert) == pubkey(key)` for RSA or ECDSA P-256).
-           - The cryptographically authenticated factory manifest (`manifest.json` and `manifest.sig`), if present, matches the appliance hardware identity.
-       - **Preservation Contract & Authorization Scoping:**
-         - Validating an authentic, pre-existing `OLG_CERTS` partition on a canonical layout permits preservation reinstallation without a separate fresh-install authorization token. The physical presence and cryptographic validity of factory identity establishes device provenance.
-         - *Important Operator Invariant:* Omission of fresh-install authorization in preservation mode must never be confused with permission to initiate reinstallation without operator control; booting the controlled installer media remains an explicit operator action.
-         - The installer selects Curtin Preservation Layout B (`curtin-storage-preserve.yaml`), injects the resolved `target_disk` path, preserves `OLG_CERTS` completely unformatted (`preserve: true`), preserves remaining unallocated space, and reformats only ESP and Ubuntu RootFS.
-       - **Strict Fail-Closed Boundary:** If parent disk resolution, stable by-id mapping, canonical layout validation, or credential verification fails, **the installer must abort immediately (`sys.exit(1)`)**. Falling back to fresh bare-metal installation when `OLG_CERTS` is present is strictly prohibited under all circumstances.
-    2. **Fresh Bare-Metal Installation Flow (Certified Blank Disk with Explicit Controlled Authorization):**
-       - Fresh installation is evaluated **only if zero `OLG_CERTS` partitions exist on the appliance**.
-       - **Explicit Fresh-Install Authorization Contract (Controlled Manufacturing Workflow):**
-         - The controlled manufacturing workflow does **not** require digitally signed installation tokens, a dedicated authorization server, or additional PKI infrastructure.
-         - A factory technician, manufacturing workstation, or controlled installation profile explicitly authorizes a fresh OLG installation.
-         - The authorization identifies the target SSD using a stable `/dev/disk/by-id/` identifier (`storage.primary_disk_by_id`).
-         - **Crucial Authorization Invariant:** Specifying `storage.primary_disk_by_id` identifies the disk but **does not independently authorize erasure or installation**. A separate explicit fresh-install intent (`storage.factory_install_authorized: true`) must be present in the profile.
-         - If the profile is missing, lacks `primary_disk_by_id`, lacks `factory_install_authorized: true`, or if the specified disk path does not exist, the installer halts immediately (`sys.exit(1)`).
-         - No automatic disk selection, heuristic guessing, or destructive fallback is permitted.
-       - **Live Subiquity Installer Input Availability:**
-         - The preflight runs during `early-commands`, *before* disk partitioning.
-         - The preflight **must not depend on files copied into `/target` during `late-commands`** (which occurs after installation is already complete).
-         - The live installer environment must provide access to:
-           1. The factory authorization profile (e.g. `/run/autoinstall/hardware-profile.json` or `/etc/olg/hardware-profile.json` from controlled boot media or initramfs injection).
-           2. Both Curtin storage templates (`curtin-storage-fresh.yaml` and `curtin-storage-preserve.yaml`, located e.g. in `/run/autoinstall/storage/` or `/opt/olg/installer/` in the live environment).
-         - If any required live-installer input is missing, the installer halts immediately with `LIVE_INSTALLER_INPUTS_MISSING`.
-         - (Note: Final packaging and delivery mechanics for live media integration belong to the future installer implementation task.)
-       - **Condition 3 (Certified Blank Disk Preflight Verification with Fail-Closed Probes):** The installer executes non-destructive read-only inspection on the authorized target drive:
-         - `wipefs -n <target_disk>`: Probes for filesystem superblocks, partition tables (GPT/MBR), LVM physical volumes, or software RAID metadata. Exit code `0` with empty output confirms no signatures. If any signature is found, or if `wipefs` returns a non-zero exit code (inspection error), the installer aborts immediately. Probe failures are never treated as proof of a blank disk.
-         - `lsblk -n -o TYPE <target_disk>`: Probes for existing partition slices (`type == "part"`). Any partition slice or non-zero exit code causes an immediate abort.
-         - `blkid <target_disk>`: Confirms no raw filesystem signatures exist on the block device. Exit code `2` indicates no signatures; exit code `0` indicates signatures exist (abort); any other exit code is an inspection failure that causes an immediate abort.
-         - `lsblk -n -o MOUNTPOINT <target_disk>`: Confirms no active mount points. Any mounted volume or non-zero exit code causes an immediate abort.
-         - `lsblk -d -n -o RM,RO <target_disk>`: Filters out removable installer USB media (`RM=="1"`) and read-only devices (`RO=="1"`).
-         - If **any** partition, superblock, filesystem signature, or inspection error is detected, the installer halts immediately with `NON_BLANK_DISK_UNAUTHORIZED_FRESH_INSTALL` or `STORAGE_PREFLIGHT_INSPECTION_FAILED`. The unattended installer will not wipe an existing disk without an out-of-band decommissioning authorization.
-       - **Strict Capacity Verification (Zero Unsafe Fallbacks):**
-         - The installer queries raw disk capacity via `blockdev --getsize64 <target_disk>`.
-         - If the probe fails, returns non-zero, or fails to parse, the installer **halts immediately (`sys.exit(1)`)**. Falling back to a default capacity or guessing partition sizes when capacity is unknown is strictly prohibited.
-         - Verifies target disk capacity is at least 64 GB (`64 * 1024 * 1024 * 1024` bytes); aborts if below minimum supported capacity.
-         - Calculates root partition size using the documented sizing policy (~50% capacity, minimum 48 GB, maximum 96 GB; e.g. 64 GB on a 128 GB drive).
-         - Revalidates that the complete layout (`ESP 512MB + RootFS + OLG_CERTS 32MB + GPT/alignment overhead`) fits safely within the verified disk size, leaving remaining capacity unallocated.
-       - The installer selects Curtin Fresh Layout A (`curtin-storage-fresh.yaml`), injects the target disk path, configures the explicit 64 GB RootFS, and leaves remaining capacity unallocated.
+       - Booting the controlled OLG installer authorizes installation; no separate installer mode flag, `factory_install_authorized` flag, or preconfigured `primary_disk_by_id` is required.
+       - The installer locates the persistent partition via `blkid -o device -t LABEL=OLG_CERTS` (aborting on multiple devices or unexpected exit codes).
+       - From the single validated `certs_dev`, it resolves the parent block device via `lsblk -no PKNAME "$CERTS_DEV"` and maps it to a stable `/dev/disk/by-id/` path (`nvme-*`, `ata-*`, `virtio-*`, or `scsi-*`; rejecting `usb-*`, `-partN`, and installer media).
+       - **Canonical Partition Layout Verification (`NONCANONICAL_LAYOUT`):**
+         - Inspects `lsblk -J -b -o NAME,KNAME,PATH,TYPE,PARTN,PARTTYPE,FSTYPE,LABEL,SIZE,MOUNTPOINTS,RO` on the parent disk:
+           1. Exactly three sequential partitions (`[1, 2, 3]`), none mounted.
+           2. Partition 1: EFI GPT GUID, `vfat`/`fat32`, `480–550 MiB`.
+           3. Partition 2: Linux filesystem GPT GUID, `ext4`, `>= 48 GiB`.
+           4. Partition 3: Linux filesystem GPT GUID, `ext4`, label `OLG_CERTS`, `28–40 MiB`, matching `certs_dev`.
+       - **Storage-Only Preservation Boundary:**
+         - Phase 3 preserves partition 3 (`OLG_CERTS`) regardless of whether it is empty, unprovisioned, or holds invalid credentials. Factory credential validation happens **after boot** in Phase 2 (`startup_node.sh` / `pki2_client --mode verify-factory`), which blocks cloud onboarding if invalid.
+         - Selects `curtin-storage-preserve.yaml` (`preserve: true` on disk and all 3 partitions, no `wipe`, no `format-certs`, no `mount-certs`, reusing partition 2's geometry).
+         - `finish_install.sh` creates `/target/etc/olg/factory`, strips any prior `/etc/olg/factory` fstab lines, and writes `LABEL=OLG_CERTS /etc/olg/factory ext4 defaults,ro,nofail 0 2`. Manual commissioning temporarily remounts `rw` when provisioning.
+    2. **Fresh Bare-Metal Installation Flow (Zero `OLG_CERTS` Partitions):**
+       - Enumerates whole internal disks, excluding installer media (`/cdrom`/`/run/live`), removable (`RM!=0`), USB (`TRAN=usb`), read-only (`RO!=0`), loop/CD/DM devices, mounted disks, and disks `< 64 GiB`.
+       - Requires **exactly one** eligible internal disk (`NO_ELIGIBLE_INSTALL_DISK` if zero, `AMBIGUOUS_INSTALL_DISKS` if multiple).
+       - **Missing-Label Protection (`SUSPECTED_DAMAGED_FACTORY_PARTITION`):** If the selected disk has a 3-partition layout resembling OLG (ESP + `>= 48 GiB` ext4 + `28–40 MiB` ext4) lacking the `OLG_CERTS` label, aborts without wiping.
+       - Resolves the disk's stable `/dev/disk/by-id/` path, calculates `root_size = clamp(floor(disk_size / 2), 48 GiB, 96 GiB)`, renders `curtin-storage-fresh.yaml` (no `mount-certs`), and atomically replaces `autoinstall.storage` in `/autoinstall.yaml`.
 
   * **Dynamic Subiquity Integration (`early-commands` & `/autoinstall.yaml` Reload):**
     In Ubuntu Subiquity autoinstall, the installer loads `/autoinstall.yaml` and executes `early-commands` *before* evaluating storage. Crucially, **Subiquity automatically re-reads `/autoinstall.yaml` upon completion of `early-commands`**.
@@ -525,89 +490,13 @@ The reference PKI 2.0 implementation in OpenWiFi was written for monolithic embe
 
         else:
             # ONLY reached when len(certs_devs) == 0 (no OLG_CERTS partition exists anywhere)
-            print("No existing OLG_CERTS volume detected. Evaluating FRESH BARE-METAL installation requirements.", file=sys.stderr)
-
-            # Condition 1: Check explicit factory authorization profile in live installer environment
-            profile_path = None
-            for p in PROFILE_CANDIDATES:
-                if os.path.isfile(p):
-                    profile_path = p
-                    break
-
-            if not profile_path:
-                print(f"FATAL: Missing factory install authorization profile (checked {PROFILE_CANDIDATES}).", file=sys.stderr)
-                print("ABORTING: Absence of OLG_CERTS is not authorization to format.", file=sys.stderr)
-                sys.exit(1)
-
-            try:
-                with open(profile_path, "r") as pf:
-                    prof = json.load(pf)
-                storage_conf = prof.get("storage", {})
-                explicit_disk = storage_conf.get("primary_disk_by_id")
-                factory_authorized = storage_conf.get("factory_install_authorized")
-            except Exception as e:
-                print(f"FATAL: Failed to parse {profile_path}: {e}", file=sys.stderr)
-                sys.exit(1)
-
-            if not explicit_disk or not os.path.exists(explicit_disk):
-                print(f"FATAL: Hardware profile lacks valid primary_disk_by_id ({explicit_disk}); aborting.", file=sys.stderr)
-                sys.exit(1)
-
-            # Separate explicit fresh-install intent check
-            if factory_authorized is not True:
-                print(f"FATAL: primary_disk_by_id is configured ({explicit_disk}) but explicit fresh-install intent (storage.factory_install_authorized == true) is missing; aborting.", file=sys.stderr)
-                print("ABORTING: Specifying a target disk does not independently authorize erasure.", file=sys.stderr)
-                sys.exit(1)
-
-            target_disk = explicit_disk
-            target_real = os.path.realpath(target_disk)
-
-            # Condition 2: Read-only preflight inspection to confirm disk is certified blank
-            # Exclude installer media / mounted disks
-            code, mnt_out, mnt_err = run_cmd(f"lsblk -n -o MOUNTPOINT '{target_real}'")
-            if code != 0:
-                print(f"FATAL: Failed to probe mountpoints on {target_disk} (code {code}): {mnt_err}", file=sys.stderr)
-                sys.exit(1)
-            if any(m.strip() for m in mnt_out.splitlines() if m.strip()):
-                print(f"FATAL: Target disk {target_disk} has active mountpoints; aborting.", file=sys.stderr)
-                sys.exit(1)
-
-            # Exclude removable installer media or read-only disks
-            code, rm_out, rm_err = run_cmd(f"lsblk -d -n -o RM,RO '{target_real}'")
-            if code != 0:
-                print(f"FATAL: Failed to check device properties on {target_disk} (code {code}): {rm_err}", file=sys.stderr)
-                sys.exit(1)
-            parts = rm_out.split()
-            if len(parts) >= 2 and (parts[0] == "1" or parts[1] == "1"):
-                print(f"FATAL: Target disk {target_disk} is removable (RM={parts[0]}) or read-only (RO={parts[1]}); aborting.", file=sys.stderr)
-                sys.exit(1)
-
-            # Check for existing partition slices
-            code, type_out, type_err = run_cmd(f"lsblk -n -o TYPE '{target_real}'")
-            if code != 0:
-                print(f"FATAL: Failed to probe partition types on {target_disk} (code {code}): {type_err}", file=sys.stderr)
-                sys.exit(1)
-            if any(t.strip() == "part" for t in type_out.splitlines() if t.strip()):
-                print(f"FATAL: Target disk {target_disk} contains existing partition slices; aborting.", file=sys.stderr)
-                sys.exit(1)
-
-            # Check for signatures via wipefs (read-only probe)
-            code, wipe_out, wipe_err = run_cmd(f"wipefs -n '{target_real}'")
-            if code != 0:
-                print(f"FATAL: wipefs probe failed on {target_disk} with code {code}: {wipe_err}", file=sys.stderr)
-                sys.exit(1)
-            if bool(wipe_out.strip()):
-                print(f"FATAL: Target disk {target_disk} contains existing filesystem/partition signatures (wipefs); aborting.", file=sys.stderr)
-                sys.exit(1)
-
-            # Check for filesystem/RAID/LVM signatures via blkid
-            code, blk_out, blk_err = run_cmd(f"blkid '{target_real}'")
-            if code == 0 and bool(blk_out.strip()):
-                print(f"FATAL: Target disk {target_disk} contains existing signatures (blkid); aborting.", file=sys.stderr)
-                sys.exit(1)
-            elif code != 2:
-                # blkid exits 2 when no tokens are found; any other exit code is a probe failure
-                print(f"FATAL: blkid probe failed on {target_disk} with unexpected code {code}: {blk_err}", file=sys.stderr)
+            # Revised Phase 3: select the sole eligible internal disk (>= 64 GiB, non-USB,
+            # non-removable, non-read-only, unmounted, not installer media), verify it does
+            # not resemble a damaged OLG 3-partition layout missing OLG_CERTS, resolve its
+            # stable /dev/disk/by-id/ path, and compute root_size = clamp(floor(disk/2), 48 GiB, 96 GiB).
+            target_disk, disk_size_bytes = select_fresh_target_disk()
+            root_size = calculate_root_size_bytes(disk_size_bytes)
+            install_mode = "fresh"
                 sys.exit(1)
 
             # Strict disk capacity verification (zero fallback policy)
@@ -731,11 +620,6 @@ The reference PKI 2.0 implementation in OpenWiFi was written for monolithic embe
           type: mount
           device: format-esp
           path: /boot/efi
-        - id: mount-certs
-          type: mount
-          device: format-certs
-          path: /etc/olg/factory
-          options: "ro,defaults,nofail"
     ```
   * **Reference Curtin Storage Layout B (Design Specification for ISO Reinstallation with Partition Preservation):**
     ```yaml
@@ -772,10 +656,6 @@ The reference PKI 2.0 implementation in OpenWiFi was written for monolithic embe
           fstype: ext4
           volume: part-root
           preserve: false         # REFORMAT: Install clean Ubuntu rootfs
-        - id: format-certs
-          type: format
-          volume: part-certs
-          preserve: true          # PRESERVED: Prohibits mkfs; leaves existing filesystem & keys untouched
         - id: mount-root
           type: mount
           device: format-root
@@ -784,18 +664,13 @@ The reference PKI 2.0 implementation in OpenWiFi was written for monolithic embe
           type: mount
           device: format-esp
           path: /boot/efi
-        - id: mount-certs
-          type: mount
-          device: format-certs
-          path: /etc/olg/factory
-          options: "ro,defaults,nofail"
     ```
   * **Scope Boundaries (Included in PKI 2.0 vs. Deferred to Future Task):**
     - **Included in PKI 2.0 Scope:**
       - Dedicated factory identity storage and persistent GPT partition layout (`OLG_CERTS`).
-      - Safe whole-disk ISO reinstallation with verified factory identity preservation.
-      - Storage preflight decision logic enforcing strict deterministic target disk resolution.
-      - Fail-closed security boundaries: absence of `OLG_CERTS` never authorizes formatting; mandatory factory authorization and blank-disk verification for fresh installation.
+      - Safe whole-disk ISO reinstallation with partition preservation regardless of credential state (post-boot Phase 2 validates credentials).
+      - Storage preflight decision logic enforcing deterministic single-disk/stable-ID resolution, installer-media exclusion, and missing-label protection (`SUSPECTED_DAMAGED_FACTORY_PARTITION`).
+      - Fail-closed security boundaries: duplicate `OLG_CERTS`, multiple eligible disks, non-canonical preservation layouts, or failed storage probes halt installation.
       - 3-partition geometry leaving remaining capacity unallocated and reserved for future persistence.
       - Reinstallation preservation compatibility that leaves unallocated space untouched and avoids destructive resizing of legacy layouts.
     - **Deferred to Dedicated Future Persistent Data Task:**
@@ -864,7 +739,7 @@ The reference PKI 2.0 implementation in OpenWiFi was written for monolithic embe
     - `GET /.well-known/est/cacerts`.
     - Accept: `application/pkcs7-mime; smime-type=certs-only`.
     - Decode Base64 payload and unpack PKCS#7 bundle.
-    - **Trust-Anchor Invariant (Authoritative Roots vs. Intermediates):** Downloaded CA certificates from `/cacerts` must **never** be automatically promoted to trusted root anchors. They are treated strictly as **candidate intermediate certificates** (`VerifyOptions.Intermediates`). The authoritative trust anchors remain the pre-provisioned, pinned root certificates in `/etc/olg/ca-bundle/insta.pem` (or `openlan.pem`). The candidate intermediate certificates are appended with `/etc/olg/ca-bundle/openlan.pem` into `operational.ca` only after validating the certificate path back to the pinned root anchors.
+    - **Trust-Anchor Invariant (Authoritative Roots vs. Intermediates):** Downloaded CA certificates from `/cacerts` must **never** be automatically promoted to trusted root anchors. They are treated strictly as **candidate intermediate certificates** (`VerifyOptions.Intermediates`). The authoritative trust anchors remain the manually provisioned root certificates in `/etc/olg/factory/birth.ca` (or an explicitly provisioned operational root bundle). The candidate intermediate certificates are persisted into `operational.ca` only after validating the certificate path back to the manually provisioned trust anchors.
 * **REQ-OLG-EST-04.5 (Enrollment Authentication Contract):**
   * **`simpleenroll` (Initial Enrollment):** mTLS authenticated strictly using the **Birth Certificate** (`birth.crt`) and private key.
   * **`simplereenroll` (Renewal):** mTLS authenticated strictly using the **current, active Operational Certificate** (`operational.pem`) and private key.
@@ -965,11 +840,11 @@ The reference PKI 2.0 implementation in OpenWiFi was written for monolithic embe
 ├── factory/                    # Mode 0700 root:root (Mounted from LABEL=OLG_CERTS, ro)
 │   ├── birth.key               # Factory Private Key (0400 root:root, permanent)
 │   ├── birth.crt               # Factory Birth Certificate (0444 root:root, permanent)
+│   ├── birth.ca                # Manually provisioned CA trust bundle (0444 root:root, permanent)
+│   ├── serial.txt              # Commissioned device serial (0444 root:root; must match signed manifest.json)
 │   ├── manifest.json           # Authoritative Hardware Manifest (0444 root:root)
 │   └── manifest.sig            # Detached signature from Manufacturing Root (0444 root:root)
-├── ca-bundle/                  # Mode 0755 root:root (Root CA anchors)
-│   ├── insta.pem               # OpenLAN Root CA bundle (0644 root:root)
-│   ├── openlan.pem             # Legacy TIP CA bundle (0644 root:root)
+├── ca-bundle/                  # Mode 0755 root:root (Manufacturing verification key only; no provider CA certs in ISO)
 │   └── manufacturing_root.pub  # Manufacturing manifest public key (0644 root:root)
 ├── device-certs/               # Mode 0755 root:root (VirtIO-FS & Docker Export Directory, RO to guests)
 │   ├── operational.pem         # Actively provisioned operational cert (0644 root:root)
@@ -1029,7 +904,7 @@ The reference PKI 2.0 implementation in OpenWiFi was written for monolithic embe
        `operational.pem.tmp`, `operational.ca.tmp`, `key.pem.tmp`.
      - **Mandatory Pre-Installation Cryptographic & Attribute Validation:** Prior to modifying the transaction journal or active certificates, the lifecycle manager performs strict validation on candidate files using native Go `crypto` and `crypto/x509`:
        1. **Algorithm-Independent Keypair Matching:** Derives the expected public key from `key.pem.tmp` via `crypto.Signer.Public()` and compares against candidate certificate `PublicKey` via standard public-key equality (`*rsa.PublicKey.Equal()` / `*ecdsa.PublicKey.Equal()` or DER-encoded `SubjectPublicKeyInfo` equality via `x509.MarshalPKIXPublicKey`). Supports both RSA (2048/4096-bit) and ECDSA (NIST P-256 / secp256r1). RSA-only modulus matching (`openssl rsa -modulus`) is prohibited.
-       2. **Authoritative Pinned Root Verification:** Evaluates certificate path validation using native Go `x509.Certificate.Verify` with `VerifyOptions.Roots` loaded strictly from the pre-provisioned, pinned trust root `/etc/olg/ca-bundle/insta.pem` (or `openlan.pem`). Material in `operational.ca.tmp` is treated strictly as candidate intermediates in `VerifyOptions.Intermediates`. Verification must establish a cryptographically valid path back to the pinned root; untrusted CAs delivered via EST `/cacerts` are rejected immediately.
+       2. **Authoritative Pinned Root Verification:** Evaluates certificate path validation using native Go `x509.Certificate.Verify` with `VerifyOptions.Roots` loaded strictly from the manually provisioned trust root `/etc/olg/factory/birth.ca` (or an explicitly provisioned operational root bundle). Material in `operational.ca.tmp` is treated strictly as candidate intermediates in `VerifyOptions.Intermediates`. Verification must establish a cryptographically valid path back to the pinned root; untrusted CAs delivered via EST `/cacerts` are rejected immediately.
        3. **Key Usage & EKU check:** Verifies `KeyUsage` contains `digitalSignature` (and `keyEncipherment` if RSA), and `ExtendedKeyUsage` contains `clientAuth` (`x509.ExtKeyUsageClientAuth`).
        4. **Validity window check:** `notBefore <= current_time < notAfter`.
        5. **Subject CN check:** Subject `CN` matches authoritative device serial from `manifest.json`.
@@ -1079,21 +954,8 @@ The reference PKI 2.0 implementation in OpenWiFi was written for monolithic embe
   ```yaml
   pki2:
     enabled: true
-    trust_bundles:
-      insta_ca: "config/ca-bundle/insta.pem"
-      openlan_ca: "config/ca-bundle/openlan.pem"
-    est:
-      default_prod_server: "est.certificates.open-lan.org:443"
-      default_qa_server: "qaest.certificates.open-lan.org:8001"
-      allow_admin_override: true
-    discovery:
-      cds_url: "https://discovery.open-lan.org/v1/devices"
-      fallback_gateway: "openwifi3.routerarchitects.com:15002"
-      allow_insecure_ip_discovery: false
-    storage:
-      partition_label: "OLG_CERTS"
-      partition_size_mb: 32
-      filesystem: "ext4"
+    environment: "production" # production | qa | development
+    est_url: "https://est.certificates.open-lan.org:443"
   ```
 * **REQ-OLG-BLD-08.2 (ISO Installer Integration):**
   * `build.sh` packages the compiled `pki2_client` and `pki2_discovery` Go binaries into `/opt/olg/tools/`.
@@ -1115,9 +977,6 @@ olg-ubuntu-orchestrator/
 │   ├── pki2_client.go              # [NEW] RFC 7030 EST client (simpleenroll, simplereenroll, cacerts)
 │   └── pki2_discovery.go           # [NEW] Multi-source cloud discovery daemon & FSM
 ├── config/
-│   ├── ca-bundle/                  # [NEW] Root trust bundles
-│   │   ├── insta.pem               # TIP / Insta Root CA
-│   │   └── openlan.pem             # OpenLAN Interop CA
 │   ├── ucentral_client_template.json # [Existing] Dynamic /etc/olg/device-certs/ consumer
 │   └── docker-compose.yml          # [Existing] ucentral-client mounting device-certs:ro
 ├── scripts/
