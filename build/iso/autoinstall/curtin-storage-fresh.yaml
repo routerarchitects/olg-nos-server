@@ -11,7 +11,8 @@ storage:
   config:
     - id: disk-target
       type: disk
-      path: "{target_disk}"
+      match:
+        {disk_match_key}: "{disk_match_value}"
       ptable: gpt
       wipe: superblock-recursive
       preserve: false

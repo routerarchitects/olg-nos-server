@@ -166,6 +166,78 @@ def resolve_stable_disk_by_id(
     return matches[0][1]
 
 
+def _read_udev_disk_ids(
+    disk_path: str,
+    runner: Callable[[list[str]], subprocess.CompletedProcess[str]],
+) -> tuple[str, str]:
+    """Reads (ID_SERIAL, ID_WWN) for disk_path from udevadm."""
+    res = runner(["udevadm", "info", "--query=property", f"--name={disk_path}"])
+    if res.returncode != 0:
+        raise StorageGateError(
+            "STORAGE_INSPECTION_FAILED",
+            f"udevadm property lookup failed for {disk_path}: {res.stderr.strip()}",
+        )
+    id_serial = ""
+    id_wwn = ""
+    for line in res.stdout.splitlines():
+        if line.startswith("ID_SERIAL="):
+            id_serial = line.split("=", 1)[1].strip()
+        elif line.startswith("ID_WWN="):
+            id_wwn = line.split("=", 1)[1].strip()
+    return id_serial, id_wwn
+
+
+def resolve_unique_disk_match(
+    disk_realpath: str,
+    runner: Callable[[list[str]], subprocess.CompletedProcess[str]] = _run_cmd,
+) -> tuple[str, str]:
+    """
+    Resolves a unique hardware identifier (serial or wwn) for Subiquity `match:`
+    and verifies uniqueness across all whole disks. Aborts if missing or ambiguous;
+    never falls back to volatile /dev/... paths.
+    """
+    target_serial, target_wwn = _read_udev_disk_ids(disk_realpath, runner)
+    if not target_serial and not target_wwn:
+        raise StorageGateError(
+            "STABLE_DISK_ID_NOT_FOUND",
+            f"Disk {disk_realpath} has neither udev ID_SERIAL nor ID_WWN for Subiquity matching",
+        )
+
+    lsblk_data = _run_lsblk_json(["-d", "-o", "PATH,TYPE"], runner)
+    all_disks = [
+        d.get("path") for d in lsblk_data.get("blockdevices", [])
+        if d.get("type") == "disk" and d.get("path")
+    ]
+    if disk_realpath not in all_disks:
+        all_disks.append(disk_realpath)
+
+    other_serials: set[str] = set()
+    other_wwns: set[str] = set()
+    for path in all_disks:
+        if path == disk_realpath:
+            continue
+        s, w = _read_udev_disk_ids(path, runner)
+        if s:
+            other_serials.add(s)
+        if w:
+            other_wwns.add(w)
+
+    if target_serial and target_serial not in other_serials:
+        return "serial", target_serial
+    if target_wwn and target_wwn not in other_wwns:
+        return "wwn", target_wwn
+
+    if target_serial in other_serials or target_wwn in other_wwns:
+        raise StorageGateError(
+            "AMBIGUOUS_INSTALL_DISKS",
+            f"Hardware identifier for {disk_realpath} is not unique across attached disks",
+        )
+    raise StorageGateError(
+        "STABLE_DISK_ID_NOT_FOUND",
+        f"No unique hardware serial or WWN found for {disk_realpath}",
+    )
+
+
 def get_installer_backing_disks(
     runner: Callable[[list[str]], subprocess.CompletedProcess[str]] = _run_cmd,
 ) -> set[str]:
@@ -279,32 +351,100 @@ def validate_canonical_layout(
     if not (28 * MIB <= p3_size <= 40 * MIB):
         raise StorageGateError("NONCANONICAL_LAYOUT", f"Partition 3 size {p3_size} outside 28-40 MiB")
 
-    return p2_size
+    return discover_partition_geometry(
+        disk_realpath,
+        [(p1.get("path") or "", p1_size), (p2.get("path") or "", p2_size), (p3.get("path") or "", p3_size)],
+        runner=runner,
+    )
+
+
+def discover_partition_geometry(
+    disk_realpath: str,
+    expected_partitions: list[tuple[str, int]],
+    runner: Callable[[list[str]], subprocess.CompletedProcess[str]] = _run_cmd,
+) -> dict[int, tuple[int, int]]:
+    """
+    Discovers exact starting offset and size in bytes for partitions 1..3 via `sfdisk -J`,
+    validates non-overlapping bounds and size match against lsblk, and returns {partn: (offset_bytes, size_bytes)}.
+    """
+    res = runner(["sfdisk", "-J", disk_realpath])
+    if res.returncode != 0:
+        raise StorageGateError("STORAGE_INSPECTION_FAILED", f"sfdisk -J failed on {disk_realpath}: {res.stderr.strip()}")
+    try:
+        sfdisk_data = json.loads(res.stdout)
+    except json.JSONDecodeError as exc:
+        raise StorageGateError("STORAGE_INSPECTION_FAILED", f"invalid sfdisk JSON: {exc}") from exc
+
+    pt = sfdisk_data.get("partitiontable") or {}
+    sectorsize = int(pt.get("sectorsize") or 0)
+    parts = pt.get("partitions") or []
+    if sectorsize <= 0 or len(parts) != len(expected_partitions):
+        raise StorageGateError(
+            "NONCANONICAL_LAYOUT",
+            f"Expected {len(expected_partitions)} partitions in sfdisk output on {disk_realpath}, found {len(parts)}",
+        )
+
+    by_node = {p.get("node"): p for p in parts if isinstance(p, dict) and p.get("node")}
+    geometry: dict[int, tuple[int, int]] = {}
+    prev_end = 0
+    for idx, (part_path, lsblk_size) in enumerate(expected_partitions, start=1):
+        p = by_node.get(part_path)
+        if p is None:
+            raise StorageGateError("NONCANONICAL_LAYOUT", f"sfdisk missing partition {part_path}")
+        start_sec = int(p.get("start") or 0)
+        size_sec = int(p.get("size") or 0)
+        offset_bytes = start_sec * sectorsize
+        size_bytes = size_sec * sectorsize
+        if offset_bytes <= 0 or size_bytes <= 0:
+            raise StorageGateError("NONCANONICAL_LAYOUT", f"Invalid geometry for {part_path}: offset={offset_bytes}, size={size_bytes}")
+        if offset_bytes < prev_end:
+            raise StorageGateError("NONCANONICAL_LAYOUT", f"Overlapping partition geometry at {part_path}")
+        if lsblk_size > 0 and size_bytes != lsblk_size:
+            raise StorageGateError(
+                "NONCANONICAL_LAYOUT",
+                f"Partition {part_path} size mismatch: sfdisk={size_bytes} vs lsblk={lsblk_size}",
+            )
+        geometry[idx] = (offset_bytes, size_bytes)
+        prev_end = offset_bytes + size_bytes
+
+    return geometry
 
 
 def check_suspected_damaged_factory_layout(disk: dict[str, Any]) -> None:
     """
-    Missing-label protection (Section 10):
-    If a disk already has a 3-partition OLG-like layout (ESP + >=48G ext4 + ~32M ext4)
-    where partition 3 lacks the OLG_CERTS label, abort rather than wiping.
+    Option C suspected-layout protection:
+    Detect a 3-partition OLG-like GPT layout independently of filesystem type and label,
+    using partition geometry and available GPT metadata (parttype GUIDs).
+    If found without a validated OLG_CERTS preservation target, abort automatic install.
     """
+    pttype = (disk.get("pttype") or "").lower()
+    if pttype and pttype != "gpt":
+        return
+
     children = [c for c in (disk.get("children") or []) if c.get("type") == "part"]
     if len(children) != 3:
         return
+
     p1, p2, p3 = children[0], children[1], children[2]
-    p1_ok = (p1.get("fstype") or "").lower() == "vfat" and (480 * MIB <= int(p1.get("size") or 0) <= 550 * MIB)
-    p2_ok = (p2.get("fstype") or "").lower() == "ext4" and int(p2.get("size") or 0) >= MIN_ROOT_BYTES
-    p3_ok = (p3.get("fstype") or "").lower() == "ext4" and (28 * MIB <= int(p3.get("size") or 0) <= 40 * MIB)
-    if p1_ok and p2_ok and p3_ok and p3.get("label") != "OLG_CERTS":
+    p1_pt = (p1.get("parttype") or "").lower()
+    p2_pt = (p2.get("parttype") or "").lower()
+    p3_pt = (p3.get("parttype") or "").lower()
+
+    p1_ok = (480 * MIB <= int(p1.get("size") or 0) <= 550 * MIB) and (not p1_pt or p1_pt == EFI_PART_TYPE)
+    p2_ok = (int(p2.get("size") or 0) >= MIN_ROOT_BYTES) and (not p2_pt or p2_pt == LINUX_FS_PART_TYPE)
+    p3_ok = (28 * MIB <= int(p3.get("size") or 0) <= 40 * MIB) and (not p3_pt or p3_pt == LINUX_FS_PART_TYPE)
+
+    if p1_ok and p2_ok and p3_ok:
         raise StorageGateError(
             "SUSPECTED_DAMAGED_FACTORY_PARTITION",
-            f"Disk {disk.get('path')} resembles canonical OLG layout but partition 3 lacks OLG_CERTS label",
+            f"Disk {disk.get('path')} matches OLG 3-partition GPT geometry without a validated OLG_CERTS partition",
         )
 
 
 def select_fresh_target_disk(
     installer_disks: set[str],
     runner: Callable[[list[str]], subprocess.CompletedProcess[str]] = _run_cmd,
+    force_fresh: bool = False,
 ) -> dict[str, Any]:
     """Enumerates eligible internal disks and requires exactly one candidate."""
     lsblk_data = _run_lsblk_json(
@@ -351,19 +491,109 @@ def select_fresh_target_disk(
         raise StorageGateError("NO_ELIGIBLE_INSTALL_DISK", "No eligible internal disk found for fresh installation")
 
     disk = eligible[0]
-    check_suspected_damaged_factory_layout(disk)
+    if not force_fresh:
+        check_suspected_damaged_factory_layout(disk)
     return disk
 
 
-def validate_and_render_template(template_path: Path, mode: str, target_disk: str, root_size_bytes: int | None) -> str:
+def _validate_preserve_config_graph(
+    cfg: list[Any],
+    by_id: dict[str, dict[str, Any]],
+    preserve_geometry: dict[int, tuple[int, int]],
+) -> None:
+    """Strictly validates the preservation Curtin operation graph, references, and properties."""
+    if any(not isinstance(item, dict) for item in cfg):
+        raise StorageGateError("STORAGE_TEMPLATE_INVALID", "Preservation template contains non-mapping action")
+
+    for item in cfg:
+        if "wipe" in item and item.get("wipe") is not None:
+            raise StorageGateError("STORAGE_TEMPLATE_INVALID", f"Preservation template must not wipe {item.get('id')}")
+        t = item.get("type")
+        if t == "format" and (item.get("volume") == "part-certs" or item.get("label") == "OLG_CERTS"):
+            raise StorageGateError("STORAGE_TEMPLATE_INVALID", f"Preservation template must not format OLG_CERTS ({item.get('id')})")
+        if t == "mount" and (item.get("device") in ("part-certs", "format-certs") or item.get("path") == "/etc/olg/factory"):
+            raise StorageGateError("STORAGE_TEMPLATE_INVALID", f"Preservation template must not mount OLG_CERTS ({item.get('id')})")
+
+    extra = sorted(set(by_id) - REQUIRED_PRESERVE_IDS)
+    if extra:
+        raise StorageGateError("STORAGE_TEMPLATE_INVALID", f"Preservation template contains unexpected actions: {extra}")
+
+    permitted_keys: dict[str, set[str]] = {
+        "disk-target": {"id", "type", "match", "ptable", "preserve", "grub_device"},
+        "part-esp": {"id", "type", "device", "number", "offset", "size", "preserve", "flag", "grub_device"},
+        "part-root": {"id", "type", "device", "number", "offset", "size", "preserve"},
+        "part-certs": {"id", "type", "device", "number", "offset", "size", "preserve"},
+        "format-esp": {"id", "type", "volume", "fstype", "preserve"},
+        "format-root": {"id", "type", "volume", "fstype", "preserve"},
+        "mount-root": {"id", "type", "device", "path", "options"},
+        "mount-esp": {"id", "type", "device", "path", "options"},
+    }
+    for action_id, allowed in permitted_keys.items():
+        unknown = sorted(set(by_id[action_id]) - allowed)
+        if unknown:
+            raise StorageGateError("STORAGE_TEMPLATE_INVALID", f"Action {action_id} has disallowed keys: {unknown}")
+
+    disk = by_id["disk-target"]
+    if disk.get("type") != "disk" or disk.get("ptable") != "gpt" or disk.get("preserve") is not True:
+        raise StorageGateError("STORAGE_TEMPLATE_INVALID", "Preservation disk-target must be GPT with preserve: true")
+
+    for idx, part_id in ((1, "part-esp"), (2, "part-root"), (3, "part-certs")):
+        part = by_id[part_id]
+        exp_off, exp_sz = preserve_geometry[idx]
+        if (
+            part.get("type") != "partition"
+            or part.get("device") != "disk-target"
+            or part.get("number") != idx
+            or part.get("preserve") is not True
+        ):
+            raise StorageGateError("STORAGE_TEMPLATE_INVALID", f"Invalid preserved partition definition for {part_id}")
+        if part.get("offset") != exp_off or part.get("size") != exp_sz:
+            raise StorageGateError(
+                "STORAGE_TEMPLATE_INVALID",
+                f"Preservation {part_id} geometry mismatch (got offset={part.get('offset')}, size={part.get('size')})",
+            )
+
+    fmt_esp, fmt_root = by_id["format-esp"], by_id["format-root"]
+    if fmt_esp.get("type") != "format" or fmt_esp.get("volume") != "part-esp" or fmt_esp.get("fstype") != "fat32" or fmt_esp.get("preserve") is not False:
+        raise StorageGateError("STORAGE_TEMPLATE_INVALID", "Invalid format-esp definition")
+    if fmt_root.get("type") != "format" or fmt_root.get("volume") != "part-root" or fmt_root.get("fstype") != "ext4" or fmt_root.get("preserve") is not False:
+        raise StorageGateError("STORAGE_TEMPLATE_INVALID", "Invalid format-root definition")
+
+    mnt_root, mnt_esp = by_id["mount-root"], by_id["mount-esp"]
+    if mnt_root.get("type") != "mount" or mnt_root.get("device") != "format-root" or mnt_root.get("path") != "/":
+        raise StorageGateError("STORAGE_TEMPLATE_INVALID", "Invalid mount-root definition")
+    if mnt_esp.get("type") != "mount" or mnt_esp.get("device") != "format-esp" or mnt_esp.get("path") != "/boot/efi":
+        raise StorageGateError("STORAGE_TEMPLATE_INVALID", "Invalid mount-esp definition")
+
+
+def validate_and_render_template(
+    template_path: Path,
+    mode: str,
+    match_key: str,
+    match_value: str,
+    root_size_bytes: int | None,
+    preserve_geometry: dict[int, tuple[int, int]] | None = None,
+) -> str:
     if not template_path.is_file():
         raise StorageGateError("STORAGE_TEMPLATE_INVALID", f"Missing storage template {template_path}")
+    if match_key not in ("serial", "wwn") or not match_value.strip():
+        raise StorageGateError("STORAGE_TEMPLATE_INVALID", f"Invalid disk match specifier: {match_key}={match_value!r}")
 
-    raw = template_path.read_text(encoding="utf-8").replace("{target_disk}", target_disk)
+    raw = (
+        template_path.read_text(encoding="utf-8")
+        .replace("{disk_match_key}", match_key)
+        .replace("{disk_match_value}", match_value)
+    )
     if mode == "fresh":
         if root_size_bytes is None:
             raise StorageGateError("STORAGE_TEMPLATE_INVALID", "root_size_bytes is required for fresh template")
         raw = raw.replace("{root_size}", str(root_size_bytes))
+    else:
+        if not preserve_geometry or any(idx not in preserve_geometry for idx in (1, 2, 3)):
+            raise StorageGateError("STORAGE_TEMPLATE_INVALID", "preserve_geometry is required for preservation template")
+        for idx in (1, 2, 3):
+            off, sz = preserve_geometry[idx]
+            raw = raw.replace(f"{{p{idx}_offset}}", str(off)).replace(f"{{p{idx}_size}}", str(sz))
 
     try:
         import yaml
@@ -387,19 +617,19 @@ def validate_and_render_template(template_path: Path, mode: str, target_disk: st
         raise StorageGateError("STORAGE_TEMPLATE_INVALID", f"Template {template_path} missing IDs: {missing}")
 
     by_id = {item["id"]: item for item in cfg if isinstance(item, dict) and "id" in item}
+    disk_target = by_id["disk-target"]
+    if "path" in disk_target:
+        raise StorageGateError("STORAGE_TEMPLATE_INVALID", "disk-target must use hardware match:, not volatile path:")
+    match_cfg = disk_target.get("match")
+    if not isinstance(match_cfg, dict) or not (match_cfg.get("serial") or match_cfg.get("wwn")):
+        raise StorageGateError("STORAGE_TEMPLATE_INVALID", "disk-target must define match.serial or match.wwn")
+
     if mode == "fresh":
         if by_id["disk-target"].get("preserve") is not False or not by_id["disk-target"].get("wipe"):
             raise StorageGateError("STORAGE_TEMPLATE_INVALID", "Fresh template must wipe disk-target with preserve: false")
     else:
-        if "format-certs" in ids:
-            raise StorageGateError("STORAGE_TEMPLATE_INVALID", "Preservation template must not include format-certs")
-        if by_id["disk-target"].get("wipe"):
-            raise StorageGateError("STORAGE_TEMPLATE_INVALID", "Preservation template must not wipe disk-target")
-        for req_preserve in ("disk-target", "part-esp", "part-root", "part-certs"):
-            if by_id[req_preserve].get("preserve") is not True:
-                raise StorageGateError("STORAGE_TEMPLATE_INVALID", f"Preservation template requires preserve: true on {req_preserve}")
-        if "size" in by_id["part-root"]:
-            raise StorageGateError("STORAGE_TEMPLATE_INVALID", "Preservation template must not recalculate part-root size")
+        assert preserve_geometry is not None
+        _validate_preserve_config_graph(cfg, by_id, preserve_geometry)
 
     return raw
 
@@ -441,6 +671,7 @@ def run_storage_gate(
     autoinstall_path: Path | None = None,
     output_path: Path | None = None,
     plan_only: bool = False,
+    force_fresh: bool = False,
     by_id_dir: Path = Path("/dev/disk/by-id"),
     runner: Callable[[list[str]], subprocess.CompletedProcess[str]] = _run_cmd,
     path_exists: Callable[[str], bool] = os.path.exists,
@@ -455,7 +686,7 @@ def run_storage_gate(
     )
     installer_disks = get_installer_backing_disks(runner=runner)
 
-    if certs_dev is not None:
+    if certs_dev is not None and not force_fresh:
         pk_res = runner(["lsblk", "-no", "PKNAME", certs_dev])
         if pk_res.returncode != 0 or not pk_res.stdout.strip():
             raise StorageGateError("PARENT_DISK_RESOLUTION_FAILED", f"Failed to resolve parent disk for {certs_dev}")
@@ -464,26 +695,37 @@ def run_storage_gate(
             raise StorageGateError("INSTALL_MEDIA_SELECTED", f"OLG_CERTS parent {parent_disk} is installer media")
 
         target_by_id = resolve_stable_disk_by_id(parent_disk, by_id_dir=by_id_dir, realpath_fn=realpath_fn)
-        validate_canonical_layout(parent_disk, certs_dev, runner=runner)
-        # Subiquity's convert_autoinstall_config matches disk.path against probert's /dev/... path
-        rendered = validate_and_render_template(preserve_template, "preserve", parent_disk, None)
+        match_key, match_value = resolve_unique_disk_match(parent_disk, runner=runner)
+        preserve_geometry = validate_canonical_layout(parent_disk, certs_dev, runner=runner)
+        rendered = validate_and_render_template(
+            preserve_template, "preserve", match_key, match_value, None, preserve_geometry=preserve_geometry
+        )
         plan = {
             "status": "ok",
             "installation": "preservation",
             "target_disk": target_by_id,
+            "disk_match": {match_key: match_value},
             "factory_partition": certs_dev,
             "template": preserve_template.name,
         }
     else:
-        disk = select_fresh_target_disk(installer_disks, runner=runner)
+        if force_fresh:
+            print(
+                "WARNING: --force-fresh enabled: all existing factory credentials on the target disk "
+                "will be DESTROYED and factory reprovisioning will be required.",
+                file=sys.stderr,
+            )
+        disk = select_fresh_target_disk(installer_disks, runner=runner, force_fresh=force_fresh)
         parent_disk = disk["path"]
         target_by_id = resolve_stable_disk_by_id(parent_disk, by_id_dir=by_id_dir, realpath_fn=realpath_fn)
+        match_key, match_value = resolve_unique_disk_match(parent_disk, runner=runner)
         root_size = calculate_root_size_bytes(int(disk.get("size") or 0))
-        rendered = validate_and_render_template(fresh_template, "fresh", parent_disk, root_size)
+        rendered = validate_and_render_template(fresh_template, "fresh", match_key, match_value, root_size)
         plan = {
             "status": "ok",
             "installation": "fresh",
             "target_disk": target_by_id,
+            "disk_match": {match_key: match_value},
             "root_size_bytes": root_size,
             "template": fresh_template.name,
         }
@@ -507,6 +749,11 @@ def main() -> int:
     parser.add_argument("--output", type=Path, default=None)
     parser.add_argument("--output-json", type=Path, default=None)
     parser.add_argument("--plan-only", action="store_true")
+    parser.add_argument(
+        "--force-fresh",
+        action="store_true",
+        help="Technician override: destroy existing/damaged OLG layout on the single eligible disk (requires factory reprovisioning).",
+    )
     args = parser.parse_args()
 
     try:
@@ -516,6 +763,7 @@ def main() -> int:
             autoinstall_path=args.autoinstall,
             output_path=args.output,
             plan_only=args.plan_only,
+            force_fresh=args.force_fresh,
         )
         encoded = json.dumps(plan, indent=2)
         if args.output_json is not None and not args.plan_only:

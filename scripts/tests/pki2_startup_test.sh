@@ -25,59 +25,45 @@ assert_eq() {
 PKI2_BIN="$TMP_DIR/pki2_client"
 (cd "$REPO_ROOT/tools" && go build -o "$PKI2_BIN" ./cmd/pki2_client)
 
-# 1. Legacy mode (missing pki2.json, no env override)
-set +e
-pki2_is_enabled "$PKI2_BIN" "$TMP_DIR/nonexistent.json" ""
-rc=$?
-set -e
-assert_eq "$rc" "1" "missing config should disable PKI2 (legacy)"
-
-if ! pki2_should_write_interface_map "disabled" "false"; then
-  echo "FAIL: legacy mode should allow writing interface_map.json" >&2
+# 1. Missing immutable runtime config must fail closed (no legacy mode)
+if pki2_validate_runtime_config "$PKI2_BIN" "$TMP_DIR/nonexistent.json" 2>/dev/null; then
+  echo "FAIL: missing runtime config must fail closed" >&2
   exit 1
 fi
 
-# 2. Valid disabled pki2.json
-printf '{"enabled":false}\n' > "$TMP_DIR/disabled.json"
-set +e
-pki2_is_enabled "$PKI2_BIN" "$TMP_DIR/disabled.json" ""
-rc=$?
-set -e
-assert_eq "$rc" "1" "enabled=false should disable PKI2"
+if pki2_should_write_interface_map "false"; then
+  echo "FAIL: unverified state must never allow writing ucentral interface_map.json" >&2
+  exit 1
+fi
 
-# 3. Valid enabled pki2.json
-printf '{"enabled":true,"environment":"production"}\n' > "$TMP_DIR/pki2.json"
-set +e
-pki2_is_enabled "$PKI2_BIN" "$TMP_DIR/pki2.json" ""
-rc=$?
-set -e
-assert_eq "$rc" "0" "enabled=true should enable PKI2"
+# 2. Legacy enabled:false config must be rejected (fail closed)
+printf '{"enabled":false,"est_url":"https://est.example.com"}\n' > "$TMP_DIR/disabled.json"
+if pki2_validate_runtime_config "$PKI2_BIN" "$TMP_DIR/disabled.json" 2>/dev/null; then
+  echo "FAIL: enabled=false must be rejected" >&2
+  exit 1
+fi
 
-# 4. Corrupt / invalid-type pki2.json fails closed (exit code 2)
-for bad_body in '{bad json' '{"enabled":null,"environment":"production"}' '{"enabled":"true","environment":"production"}' '{"enabled":true}'; do
+# 3. Valid immutable runtime config
+printf '{"est_url":"https://est.example.com/.well-known/est","environment":"production"}\n' > "$TMP_DIR/pki2.json"
+if ! pki2_validate_runtime_config "$PKI2_BIN" "$TMP_DIR/pki2.json"; then
+  echo "FAIL: valid runtime config must pass" >&2
+  exit 1
+fi
+
+# 4. Corrupt / invalid-type / missing-est_url runtime configs fail closed
+for bad_body in '{bad json' '{"environment":"production"}' '{"est_url":"http://est.example.com"}' '{"est_url":"https://est.example.com","environment":null}'; do
   printf '%s' "$bad_body" > "$TMP_DIR/corrupt.json"
-  set +e
-  pki2_is_enabled "$PKI2_BIN" "$TMP_DIR/corrupt.json" ""
-  rc=$?
-  set -e
-  assert_eq "$rc" "2" "invalid pki2.json ($bad_body) must return 2 (fail closed)"
+  if pki2_validate_runtime_config "$PKI2_BIN" "$TMP_DIR/corrupt.json" 2>/dev/null; then
+    echo "FAIL: invalid runtime config ($bad_body) must fail closed" >&2
+    exit 1
+  fi
 done
 
-if pki2_should_write_interface_map "corrupt" "false"; then
-  echo "FAIL: corrupt PKI2 config must preserve interface_map.json" >&2
+# 5. Missing pki2_client binary must fail closed
+if pki2_validate_runtime_config "" "$TMP_DIR/pki2.json" 2>/dev/null; then
+  echo "FAIL: missing pki2_client binary must fail closed" >&2
   exit 1
 fi
-if pki2_should_write_interface_map "corrupt" "true"; then
-  echo "FAIL: corrupt PKI2 mode must fail closed even if factory_verified=true" >&2
-  exit 1
-fi
-
-# 5. Missing pki2_client binary when pki2.json exists must fail closed (exit code 2)
-set +e
-pki2_is_enabled "" "$TMP_DIR/pki2.json" ""
-rc=$?
-set -e
-assert_eq "$rc" "2" "present pki2.json without pki2_client binary must fail closed"
 
 # 6. Verify factory success and failure with mock pki2_client & mock docker
 MOCK_BIN_DIR="$TMP_DIR/bin"
@@ -102,12 +88,12 @@ chmod +x "$TMP_DIR/pki2_ok"
 serial=$(pki2_verify_factory "$TMP_DIR/pki2_ok" "$TMP_DIR/pki2.json" "0000:02:00.0" "$TMP_DIR/iface.json")
 assert_eq "$serial" "089798eeb450" "pki2_verify_factory should return serial"
 
-if ! pki2_should_write_interface_map "enabled" "true"; then
+if ! pki2_should_write_interface_map "true"; then
   echo "FAIL: verified PKI2 should allow writing interface_map.json" >&2
   exit 1
 fi
 
-pki2_apply_ucentral_lifecycle "$COMPOSE_FILE" "enabled" "true"
+pki2_apply_ucentral_lifecycle "$COMPOSE_FILE" "true"
 grep -q "up -d ucentral-client" "$DOCKER_LOG"
 
 cat <<'EOF' > "$TMP_DIR/pki2_fail"
@@ -123,12 +109,12 @@ if pki2_verify_factory "$TMP_DIR/pki2_fail" "$TMP_DIR/pki2.json" "0000:02:00.0" 
   exit 1
 fi
 
-if pki2_should_write_interface_map "enabled" "false"; then
+if pki2_should_write_interface_map "false"; then
   echo "FAIL: failed PKI2 verification must not overwrite interface_map.json" >&2
   exit 1
 fi
 
-pki2_apply_ucentral_lifecycle "$COMPOSE_FILE" "enabled" "false"
+pki2_apply_ucentral_lifecycle "$COMPOSE_FILE" "false"
 grep -q "stop ucentral-client" "$DOCKER_LOG"
 if grep -q "up -d ucentral-client" "$DOCKER_LOG"; then
   echo "FAIL: failed PKI2 verification must not start ucentral-client" >&2
@@ -140,7 +126,7 @@ if pki2_stop_ucentral_client "$TMP_DIR/missing-compose.yml" 2>/dev/null; then
   echo "FAIL: pki2_stop_ucentral_client must fail when compose file is missing" >&2
   exit 1
 fi
-if pki2_apply_ucentral_lifecycle "$TMP_DIR/missing-compose.yml" "enabled" "false" 2>/dev/null; then
+if pki2_apply_ucentral_lifecycle "$TMP_DIR/missing-compose.yml" "false" 2>/dev/null; then
   echo "FAIL: pki2_apply_ucentral_lifecycle must fail when compose file is missing" >&2
   exit 1
 fi
@@ -154,7 +140,7 @@ if pki2_stop_ucentral_client "$COMPOSE_FILE" 2>/dev/null; then
   echo "FAIL: pki2_stop_ucentral_client must fail when docker compose stop fails" >&2
   exit 1
 fi
-if pki2_apply_ucentral_lifecycle "$COMPOSE_FILE" "enabled" "false" 2>/dev/null; then
+if pki2_apply_ucentral_lifecycle "$COMPOSE_FILE" "false" 2>/dev/null; then
   echo "FAIL: pki2_apply_ucentral_lifecycle must fail when docker compose stop fails" >&2
   exit 1
 fi
@@ -171,7 +157,7 @@ SAMPLE_MAPPING='{"host_port":"eth0","pci_address":"0000:02:00.0","vyos_port":"wa
 
 # 7a. Fresh uncommissioned cold boot (no pre-existing ucentral map) -> guest map written, ucentral map NOT created
 rm -f "$UCENTRAL_MAP" "$GUEST_MAP"
-pki2_sync_interface_maps "enabled" "false" "$UCENTRAL_MAP" "$GUEST_MAP" "" "false" "$SAMPLE_MAPPING"
+pki2_sync_interface_maps "false" "$UCENTRAL_MAP" "$GUEST_MAP" "" "false" "$SAMPLE_MAPPING"
 if [ -e "$UCENTRAL_MAP" ]; then
   echo "FAIL: uncommissioned failed verification must not create ucentral interface_map.json" >&2
   exit 1
@@ -229,7 +215,7 @@ fi
 
 # 7b. Existing tampered ucentral map -> preserved untouched, guest map still updated
 printf '{"serial":"deadbeefcafe"}' > "$UCENTRAL_MAP"
-pki2_sync_interface_maps "enabled" "false" "$UCENTRAL_MAP" "$GUEST_MAP" "" "false" "$SAMPLE_MAPPING"
+pki2_sync_interface_maps "false" "$UCENTRAL_MAP" "$GUEST_MAP" "" "false" "$SAMPLE_MAPPING"
 assert_eq "$(jq -r '.serial' "$UCENTRAL_MAP")" "deadbeefcafe" "tampered ucentral map must be preserved"
 if ! jq -e '.mappings[0].vyos_port == "wan"' "$GUEST_MAP" >/dev/null; then
   echo "FAIL: guest map must still be updated for local routing" >&2
@@ -237,7 +223,7 @@ if ! jq -e '.mappings[0].vyos_port == "wan"' "$GUEST_MAP" >/dev/null; then
 fi
 
 # 7c. Successful verification -> both ucentral map and guest map carry verified serial
-pki2_sync_interface_maps "enabled" "true" "$UCENTRAL_MAP" "$GUEST_MAP" "089798eeb450" "false" "$SAMPLE_MAPPING"
+pki2_sync_interface_maps "true" "$UCENTRAL_MAP" "$GUEST_MAP" "089798eeb450" "false" "$SAMPLE_MAPPING"
 assert_eq "$(jq -r '.serial' "$UCENTRAL_MAP")" "089798eeb450" "verified ucentral map serial"
 assert_eq "$(jq -r '.serial' "$GUEST_MAP")" "089798eeb450" "verified guest map serial"
 
@@ -313,6 +299,50 @@ assert_eq "$(cat "$RESET_ROOT/etc/olg/factory/birth.crt")" "birth-cert" "reset m
 assert_eq "$(cat "$RESET_ROOT/etc/olg/ca-bundle/manufacturing_root.pub")" "mfg-pub" "reset must preserve manufacturing_root.pub"
 if [ -e "$RESET_ROOT/etc/olg/device-certs/operational.pem" ] || [ -e "$RESET_ROOT/etc/olg/client/config.json" ] || [ -e "$RESET_ROOT/etc/ucentral/interface_map.json" ]; then
   echo "FAIL: reset_appliance.sh did not clear operational state" >&2
+  exit 1
+fi
+
+# 10. T07, T21, T32, T39, T40: Env override cannot disable, empty OLG_CERTS blocks,
+# non-PKI2 image rejected, active ucentral-client stop verified, compose restart=on-failure.
+if OLG_PKI2_ENABLED=false pki2_should_write_interface_map "false"; then
+  echo "FAIL: T07 OLG_PKI2_ENABLED=false must not enable unverified onboarding" >&2
+  exit 1
+fi
+
+EMPTY_FACTORY="$TMP_DIR/empty_factory"
+mkdir -p "$EMPTY_FACTORY/lost+found"
+printf '%s\n' '-----BEGIN PUBLIC KEY-----' 'MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==' '-----END PUBLIC KEY-----' > "$TMP_DIR/dummy_mfg.pub"
+if "$PKI2_BIN" --mode verify-factory --host-config "$TMP_DIR/pki2.json" --factory-dir "$EMPTY_FACTORY" --manufacturing-pubkey "$TMP_DIR/dummy_mfg.pub" --boot-record "$TMP_DIR/boot.json" --interface-map "$TMP_DIR/empty_iface.json" --skip-ownership-check >/dev/null 2>"$TMP_DIR/empty_err"; then
+  echo "FAIL: T21 empty OLG_CERTS must fail verification" >&2
+  exit 1
+fi
+grep -q "FACTORY_PROVISIONING_REQUIRED" "$TMP_DIR/empty_err"
+
+printf '{"pki2_supported":true}\n' > "$TMP_DIR/img_ok.json"
+printf '{"pki2_supported":false}\n' > "$TMP_DIR/img_old.json"
+if ! pki2_check_image_compatibility "$TMP_DIR/img_ok.json"; then
+  echo "FAIL: T32 valid PKI2 image must be accepted" >&2
+  exit 1
+fi
+if pki2_check_image_compatibility "$TMP_DIR/img_old.json" 2>/dev/null; then
+  echo "FAIL: T32 non-PKI2 image must be rejected" >&2
+  exit 1
+fi
+
+cat <<'EOF' > "$MOCK_BIN_DIR/docker"
+#!/usr/bin/env bash
+if [[ "$*" == *"ps -q --status running ucentral-client"* ]]; then
+  echo "still-running-id"
+fi
+EOF
+chmod +x "$MOCK_BIN_DIR/docker"
+if pki2_stop_ucentral_client "$COMPOSE_FILE" 2>/dev/null; then
+  echo "FAIL: T39 must fail closed if ucentral-client remains active after stop" >&2
+  exit 1
+fi
+
+if ! grep -q "restart: on-failure" "$REPO_ROOT/config/docker-compose.yml"; then
+  echo "FAIL: T40 ucentral-client must use restart: on-failure" >&2
   exit 1
 fi
 

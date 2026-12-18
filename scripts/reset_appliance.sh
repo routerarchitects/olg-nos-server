@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # OLG Software Factory Reset (REQ-OLG-STR-03)
 # Clears operational credentials, enrollment/discovery state, and mutable client config
-# while strictly preserving /etc/olg/factory (OLG_CERTS) and /etc/olg/ca-bundle/manufacturing_root.pub.
+# while strictly preserving /etc/olg/factory (OLG_CERTS) and /usr/share/olg/pki2/{config.json,manufacturing_root.pub}.
 set -euo pipefail
 
 TARGET_ROOT="${OLG_RESET_ROOT:-}"

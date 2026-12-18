@@ -813,43 +813,14 @@ cp -f "$CERTS_DIR/ca.crt" "$GUEST_SECRETS_DIR/ca.crt" 2>/dev/null || true
 [ -f "$BASE_DIR/config/nats.conf" ] && [ "$BASE_DIR/config" != "$CONFIG_DIR" ] && cp -f "$BASE_DIR/config/nats.conf" "$CONFIG_DIR/nats.conf"
 [ -f "$BASE_DIR/config/docker-compose.yml" ] && [ "$BASE_DIR/config/docker-compose.yml" != "$OPT_OLG_DIR/docker-compose.yml" ] && cp -f "$BASE_DIR/config/docker-compose.yml" "$OPT_OLG_DIR/docker-compose.yml"
 
-# Sync cloud TLS certs only when PKI 2.0 gating is disabled (legacy mode)
-PKI2_CONFIG_FILE="${PKI2_CONFIG_FILE:-$ETC_OLG_DIR/pki2.json}"
+# PKI 2.0 is mandatory on all appliances (no legacy/disabled runtime mode).
+PKI2_CONFIG_FILE="${PKI2_CONFIG_FILE:-/usr/share/olg/pki2/config.json}"
+PKI2_MFG_PUBKEY="${PKI2_MFG_PUBKEY:-/usr/share/olg/pki2/manufacturing_root.pub}"
 PKI2_BIN=$(pki2_find_client_bin "$TOOLS_DIR/pki2_client" "$BASE_DIR/tools/pki2_client" || true)
-PKI2_MODE="disabled"
-set +e
-pki2_is_enabled "$PKI2_BIN" "$PKI2_CONFIG_FILE" "${OLG_PKI2_ENABLED:-}"
-pki2_rc=$?
-set -e
-case "$pki2_rc" in
-  0) PKI2_MODE="enabled" ;;
-  1) PKI2_MODE="disabled" ;;
-  *) PKI2_MODE="corrupt" ;;
-esac
 PKI2_VERIFIED="false"
 
-if [ "$PKI2_MODE" = "disabled" ]; then
-  if [ -d "$BASE_DIR/../TIP-olg-ucentral-client/certs" ]; then
-    cp -f "$BASE_DIR/../TIP-olg-ucentral-client/certs"/* "$DEVICE_CERTS_DIR/" 2>/dev/null || true
-  fi
-
-  # Migration/backward compatibility: If certs were placed in client/ or guest-secrets/, sync to device-certs/
-  if [ ! -f "$DEVICE_CERTS_DIR/cert.pem" ] && [ -f "$CLIENT_DIR/cert.pem" ]; then
-    cp -f "$CLIENT_DIR/cert.pem" "$DEVICE_CERTS_DIR/cert.pem" 2>/dev/null || true
-  fi
-  if [ ! -f "$DEVICE_CERTS_DIR/key.pem" ] && [ -f "$CLIENT_DIR/key.pem" ]; then
-    cp -f "$CLIENT_DIR/key.pem" "$DEVICE_CERTS_DIR/key.pem" 2>/dev/null || true
-  fi
-  if [ ! -f "$DEVICE_CERTS_DIR/ca.pem" ] && [ -f "$CLIENT_DIR/ca.pem" ]; then
-    cp -f "$CLIENT_DIR/ca.pem" "$DEVICE_CERTS_DIR/ca.pem" 2>/dev/null || true
-  elif [ ! -f "$DEVICE_CERTS_DIR/ca.pem" ] && [ -f "$CLIENT_DIR/cas.pem" ]; then
-    cp -f "$CLIENT_DIR/cas.pem" "$DEVICE_CERTS_DIR/ca.pem" 2>/dev/null || true
-  fi
-else
-  log_info "PKI 2.0 enabled ($PKI2_MODE): skipping legacy cloud certificate migration."
-  # Ensure ucentral-client is not running prior to PKI 2.0 factory identity verification
-  pki2_stop_ucentral_client "$OPT_OLG_DIR/docker-compose.yml"
-fi
+# Ensure ucentral-client is not running prior to PKI 2.0 factory identity verification
+pki2_stop_ucentral_client "$OPT_OLG_DIR/docker-compose.yml" || true
 
 # Ensure device-certs directory is accessible (0755 root:root)
 chmod 0755 "$DEVICE_CERTS_DIR" 2>/dev/null || true
@@ -875,46 +846,19 @@ mkdir -p /etc/ucentral
 INTERFACE_MAP_FILE="/etc/ucentral/interface_map.json"
 
 SYS_SERIAL=""
-if [ "$PKI2_MODE" = "enabled" ]; then
-  if ! pki2_verify_factory_mount "${PKI2_FACTORY_DIR:-/etc/olg/factory}" "${PKI2_REQUIRE_FACTORY_MOUNT:-true}"; then
-    log_error "PKI 2.0 OLG_CERTS mount verification failed; blocking cloud onboarding."
-    SYS_SERIAL=""
-  elif SYS_SERIAL=$(pki2_verify_factory "$PKI2_BIN" "$PKI2_CONFIG_FILE" "${WAN_PCI:-}" "$INTERFACE_MAP_FILE"); then
-    PKI2_VERIFIED="true"
-  else
-    SYS_SERIAL=""
-  fi
-elif [ "$PKI2_MODE" != "disabled" ]; then
-  log_error "PKI 2.0 config state is '$PKI2_MODE': skipping factory verification and blocking cloud onboarding."
+if ! pki2_validate_runtime_config "$PKI2_BIN" "$PKI2_CONFIG_FILE"; then
+  SYS_SERIAL=""
+elif ! pki2_verify_factory_mount "${PKI2_FACTORY_DIR:-/etc/olg/factory}" "${PKI2_REQUIRE_FACTORY_MOUNT:-true}"; then
+  log_error "PKI 2.0 OLG_CERTS mount verification failed; blocking cloud onboarding."
+  SYS_SERIAL=""
+elif SYS_SERIAL=$(pki2_verify_factory "$PKI2_BIN" "$PKI2_CONFIG_FILE" "${WAN_PCI:-}" "$INTERFACE_MAP_FILE" "$PKI2_MFG_PUBKEY"); then
+  PKI2_VERIFIED="true"
 else
-  if [ -f "$INTERFACE_MAP_FILE" ] && jq empty "$INTERFACE_MAP_FILE" 2>/dev/null && [ -n "$(jq -r '.serial // empty' "$INTERFACE_MAP_FILE" 2>/dev/null)" ]; then
-    SYS_SERIAL=$(jq -r '.serial' "$INTERFACE_MAP_FILE")
-    log_info "Preserving existing appliance serial from $INTERFACE_MAP_FILE: $SYS_SERIAL"
-  fi
-
-  if [ -z "$SYS_SERIAL" ]; then
-    # Resolve authoritative 12-char lowercase MAC serial (WAN primary)
-    wan_raw_mac="${EXP_WAN_MAC:-$(get_pci_mac "$WAN_PCI" 2>/dev/null || true)}"
-    SYS_SERIAL=$(echo "$wan_raw_mac" | tr -d ':' | tr -d '-' | tr '[:upper:]' '[:lower:]')
-
-    # Fallback to explicit serial in profile if WAN MAC is not available
-    [ -z "$SYS_SERIAL" ] && SYS_SERIAL=$(jq -r '.serial // empty' "$HARDWARE_PROFILE" 2>/dev/null || true)
-
-    # Fallback to Host Management or LAN USB MAC
-    [ -z "$SYS_SERIAL" ] && SYS_SERIAL=$(echo "${EXP_PROT_MAC:-${LAN_USB_MAC:-}}" | tr -d ':' | tr -d '-' | tr '[:upper:]' '[:lower:]')
-
-    # Fallback to DMI if no MAC available
-    if [ -z "$SYS_SERIAL" ]; then
-      SYS_SERIAL=$(cat /sys/class/dmi/id/product_serial 2>/dev/null || true)
-      [ "$SYS_SERIAL" = "None" ] && SYS_SERIAL=""
-      [ -z "$SYS_SERIAL" ] && SYS_SERIAL=$(cat /sys/class/dmi/id/product_uuid 2>/dev/null || true)
-      [ -z "$SYS_SERIAL" ] && SYS_SERIAL="default-serial"
-    fi
-  fi
+  SYS_SERIAL=""
 fi
 
 RECOVERY_MAPS=("$GUEST_SECRETS_DIR/interface_map.json")
-if pki2_should_write_interface_map "$PKI2_MODE" "$PKI2_VERIFIED"; then
+if pki2_should_write_interface_map "$PKI2_VERIFIED"; then
   RECOVERY_MAPS+=("$INTERFACE_MAP_FILE")
 fi
 
@@ -966,7 +910,7 @@ if [ -n "${HARDWARE_PROFILE:-}" ] && [ -f "$HARDWARE_PROFILE" ]; then
   fi
 fi
 
-pki2_sync_interface_maps "$PKI2_MODE" "$PKI2_VERIFIED" "$INTERFACE_MAP_FILE" "$GUEST_SECRETS_DIR/interface_map.json" "$SYS_SERIAL" "$ALLOW_INF_FALLBACK" "$MAPPINGS_JSON"
+pki2_sync_interface_maps "$PKI2_VERIFIED" "$INTERFACE_MAP_FILE" "$GUEST_SECRETS_DIR/interface_map.json" "$SYS_SERIAL" "$ALLOW_INF_FALLBACK" "$MAPPINGS_JSON"
 
 cat <<EOF > "$GUEST_SECRETS_DIR/agent.env"
 NATS_SERVER=tls://192.168.254.2:4222
@@ -1083,7 +1027,7 @@ if ! "$KV_INIT_BIN" \
 fi
 log_info "VyOS declarative state seeded into NATS KV [OK]."
 
-pki2_apply_ucentral_lifecycle "$OPT_OLG_DIR/docker-compose.yml" "$PKI2_MODE" "$PKI2_VERIFIED"
+pki2_apply_ucentral_lifecycle "$OPT_OLG_DIR/docker-compose.yml" "$PKI2_VERIFIED"
 
 # ------------------------------------------------------------------------------
 # Phase 8: Idempotent VFIO PCI Driver Binding for WAN Controller

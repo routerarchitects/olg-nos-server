@@ -1076,6 +1076,7 @@ generate_provenance_manifest() {
       },
       manifest_version: $manifest_ver,
       ubuntu_release: $ubuntu_rel,
+      pki2_supported: true,
       base_images: {
         vyos: {
           cache_name: $vyos_base_name,
@@ -2715,6 +2716,36 @@ build_iso() {
       err "Specified hardware profile not found: ${hw_path}"
     fi
   fi
+
+  # Stage immutable PKI 2.0 runtime config and trusted manufacturing verification key
+  local pki2_est_url pki2_env pki2_pub
+  pki2_est_url=$(jq -r '.pki2.est_url // empty' <<< "$MANIFEST_JSON")
+  pki2_env=$(jq -r '.pki2.environment // "production"' <<< "$MANIFEST_JSON")
+  pki2_pub=$(jq -r '.pki2.manufacturing_pubkey // empty' <<< "$MANIFEST_JSON")
+
+  if [[ -z "$pki2_est_url" || ! "$pki2_est_url" =~ ^https://[^/]+ ]]; then
+    err "build.yaml pki2.est_url must be a valid https:// URL (got: '${pki2_est_url}')"
+  fi
+  if [ "$pki2_env" = "production" ] && [[ "$pki2_est_url" =~ (qa|dev|staging|localhost|127\.0\.0\.1) ]]; then
+    err "Production build cannot reference QA/development EST endpoint: ${pki2_est_url}"
+  fi
+  if [ -z "$pki2_pub" ]; then
+    err "build.yaml pki2.manufacturing_pubkey is required"
+  fi
+  [[ "$pki2_pub" != /* ]] && pki2_pub="${SCRIPT_DIR}/${pki2_pub}"
+  if [ ! -f "$pki2_pub" ] && [ -f "/host${pki2_pub}" ]; then
+    pki2_pub="/host${pki2_pub}"
+  fi
+  if [ ! -f "$pki2_pub" ] || ! openssl pkey -pubin -in "$pki2_pub" -noout >/dev/null 2>&1; then
+    err "Trusted manufacturing public key missing or invalid PEM public key: ${pki2_pub}"
+  fi
+
+  mkdir -p "${payload_dir}/config/pki2"
+  jq -n --arg est_url "$pki2_est_url" --arg env "$pki2_env" \
+    '{est_url: $est_url, environment: $env}' > "${payload_dir}/config/pki2/config.json"
+  cp -f "$pki2_pub" "${payload_dir}/config/pki2/manufacturing_root.pub"
+  chmod 0444 "${payload_dir}/config/pki2/config.json" "${payload_dir}/config/pki2/manufacturing_root.pub"
+  log "Staged immutable PKI 2.0 runtime config and manufacturing_root.pub"
 
   # Process Host Binaries from manifest
   local num_host_binaries

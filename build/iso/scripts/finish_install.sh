@@ -130,6 +130,19 @@ if [ -f /target/opt/olg/config/image_details.json ]; then
   fi
 fi
 
+# Install immutable PKI 2.0 runtime config and trusted manufacturing verification key
+rm -f /target/etc/olg/pki2.json
+if [ ! -f /target/opt/olg/config/pki2/config.json ] || [ ! -f /target/opt/olg/config/pki2/manufacturing_root.pub ]; then
+  echo "FATAL: Missing immutable PKI 2.0 runtime config or manufacturing_root.pub in payload" | tee -a "$INSTALL_LOG" >&2
+  exit 1
+fi
+mkdir -p /target/usr/share/olg/pki2
+cp -f /target/opt/olg/config/pki2/config.json /target/usr/share/olg/pki2/config.json
+cp -f /target/opt/olg/config/pki2/manufacturing_root.pub /target/usr/share/olg/pki2/manufacturing_root.pub
+chown root:root /target/usr/share/olg/pki2 /target/usr/share/olg/pki2/config.json /target/usr/share/olg/pki2/manufacturing_root.pub
+chmod 0755 /target/usr/share/olg/pki2
+chmod 0444 /target/usr/share/olg/pki2/config.json /target/usr/share/olg/pki2/manufacturing_root.pub
+
 # 5. Install offline Debian packages (strictly 64-bit AMD64)
 echo "=== [$(date -u)] Starting offline package installation ===" >> "$INSTALL_LOG"
 

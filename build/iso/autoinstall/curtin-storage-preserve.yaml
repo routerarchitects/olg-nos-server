@@ -12,7 +12,8 @@ storage:
   config:
     - id: disk-target
       type: disk
-      path: "{target_disk}"
+      match:
+        {disk_match_key}: "{disk_match_value}"
       ptable: gpt
       preserve: true
       grub_device: false
@@ -21,6 +22,8 @@ storage:
       type: partition
       device: disk-target
       number: 1
+      offset: {p1_offset}
+      size: {p1_size}
       flag: boot
       grub_device: true
       preserve: true
@@ -29,12 +32,16 @@ storage:
       type: partition
       device: disk-target
       number: 2
+      offset: {p2_offset}
+      size: {p2_size}
       preserve: true
 
     - id: part-certs
       type: partition
       device: disk-target
       number: 3
+      offset: {p3_offset}
+      size: {p3_size}
       preserve: true
 
     - id: format-esp

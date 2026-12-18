@@ -104,9 +104,9 @@ func setupCLITestEnv(t *testing.T, env string) (factoryDir, pubKeyPath, bootReco
 
 	bootRecordPath = filepath.Join(root, "run/olg/factory-verification.json")
 	ifaceMapPath = filepath.Join(root, "etc/ucentral/interface_map.json")
-	hostCfgPath = filepath.Join(root, "etc/olg/pki2.json")
+	hostCfgPath = filepath.Join(root, "usr/share/olg/pki2/config.json")
 	_ = os.MkdirAll(filepath.Dir(hostCfgPath), 0o755)
-	_ = os.WriteFile(hostCfgPath, []byte(`{"enabled":true,"environment":"`+env+`"}`), 0o644)
+	_ = os.WriteFile(hostCfgPath, []byte(`{"est_url":"https://est.example.com/.well-known/est","environment":"`+env+`"}`), 0o444)
 	_ = hex.EncodeToString(sum[:])
 
 	return factoryDir, pubKeyPath, bootRecordPath, ifaceMapPath, hostCfgPath
@@ -174,8 +174,8 @@ func TestPKI2ClientVerifyFactoryCLI(t *testing.T) {
 
 func TestPKI2ClientValidateConfigCLI(t *testing.T) {
 	dir := t.TempDir()
-	validPath := filepath.Join(dir, "pki2.json")
-	_ = os.WriteFile(validPath, []byte(`{"enabled":true,"environment":"qa"}`), 0o644)
+	validPath := filepath.Join(dir, "config.json")
+	_ = os.WriteFile(validPath, []byte(`{"est_url":"https://est.qa.example/.well-known/est","environment":"qa"}`), 0o444)
 
 	var stdout, stderr bytes.Buffer
 	code := run([]string{"--mode", "validate-config", "--host-config", validPath, "--output", "json"}, &stdout, &stderr, stubInspector{})
@@ -186,31 +186,25 @@ func TestPKI2ClientValidateConfigCLI(t *testing.T) {
 	if err := json.Unmarshal(stdout.Bytes(), &cfg); err != nil {
 		t.Fatalf("decode validate-config JSON: %v", err)
 	}
-	if !cfg.Present || !cfg.Enabled || cfg.Environment != pki2.EnvQA {
+	if cfg.ESTURL != "https://est.qa.example/.well-known/est" || cfg.Environment != pki2.EnvQA {
 		t.Fatalf("unexpected validate-config result: %+v", cfg)
 	}
 
-	// Absent config -> exit 0 with Present=false Enabled=false
+	// Absent config -> fails closed (non-zero exit)
 	stdout.Reset()
 	stderr.Reset()
 	code = run([]string{"--mode", "validate-config", "--host-config", filepath.Join(dir, "missing.json"), "--output", "json"}, &stdout, &stderr, stubInspector{})
-	if code != 0 {
-		t.Fatalf("validate-config missing failed: code=%d stderr=%s", code, stderr.String())
-	}
-	if err := json.Unmarshal(stdout.Bytes(), &cfg); err != nil {
-		t.Fatalf("decode missing validate-config JSON: %v", err)
-	}
-	if cfg.Present || cfg.Enabled {
-		t.Fatalf("expected Present=false Enabled=false, got %+v", cfg)
+	if code == 0 {
+		t.Fatal("expected validate-config to fail closed on missing config")
 	}
 
-	// Invalid type / malformed JSON -> non-zero exit
+	// Legacy enabled:false config -> rejected (non-zero exit)
 	badPath := filepath.Join(dir, "bad.json")
-	_ = os.WriteFile(badPath, []byte(`{"enabled":null}`), 0o644)
+	_ = os.WriteFile(badPath, []byte(`{"enabled":false,"est_url":"https://est.example.com"}`), 0o444)
 	stdout.Reset()
 	stderr.Reset()
 	code = run([]string{"--mode", "validate-config", "--host-config", badPath, "--output", "json"}, &stdout, &stderr, stubInspector{})
 	if code == 0 {
-		t.Fatal("expected validate-config to fail on invalid type")
+		t.Fatal("expected validate-config to reject enabled field")
 	}
 }

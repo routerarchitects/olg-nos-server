@@ -145,3 +145,9 @@ host:
     - curl
     - ca-certificates
     - netplan.io
+
+pki2:
+  environment: "production"
+  est_url: "https://est.production.openlan.example/.well-known/est"
+  manufacturing_pubkey: "config/pki2/manufacturing_root.pub"
+  pki2_supported: true

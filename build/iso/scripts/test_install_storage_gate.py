@@ -82,6 +82,8 @@ class RevisedPhase3StoragePreflightTests(unittest.TestCase):
                         return subprocess.CompletedProcess(cmd, 2, "", "")
                     if cmd[:3] == ["findmnt", "-n", "-o"]:
                         return subprocess.CompletedProcess(cmd, 1, "", "")
+                    if cmd[:2] == ["udevadm", "info"]:
+                        return subprocess.CompletedProcess(cmd, 0, f"ID_SERIAL=HW_{by_id_name}\nID_WWN=eui.0001\n", "")
                     if cmd[:2] == ["lsblk", "-J"]:
                         return subprocess.CompletedProcess(
                             cmd, 0,
@@ -96,12 +98,15 @@ class RevisedPhase3StoragePreflightTests(unittest.TestCase):
                 )
                 self.assertEqual(plan["installation"], "fresh")
                 self.assertEqual(plan["target_disk"], str(by_id_dir / by_id_name))
+                self.assertEqual(plan["disk_match"], {"serial": f"HW_{by_id_name}"})
                 self.assertEqual(plan["root_size_bytes"], want_root)
 
                 merged = yaml.safe_load(autoinstall.read_text(encoding="utf-8"))
                 cfg = merged["autoinstall"]["storage"]["config"]
                 ids = [a["id"] for a in cfg]
                 self.assertNotIn("mount-certs", ids)
+                self.assertNotIn("path", cfg[0])
+                self.assertEqual(cfg[0]["match"], {"serial": f"HW_{by_id_name}"})
                 self.assertEqual(cfg[0]["wipe"], "superblock-recursive")
 
     def test_duplicate_olg_certs_aborts(self) -> None:
@@ -172,22 +177,68 @@ class RevisedPhase3StoragePreflightTests(unittest.TestCase):
                 gate.resolve_stable_disk_by_id("/dev/sdb", by_id_dir=by_id_dir, realpath_fn=lambda _: "/dev/sdb")
             self.assertEqual(ctx_usb.exception.code, "STABLE_DISK_ID_NOT_FOUND")
 
-    def test_missing_label_protection_halts(self) -> None:
-        def runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
-            if cmd[:4] == ["blkid", "-o", "device", "-t"]:
-                return subprocess.CompletedProcess(cmd, 2, "", "")
-            if cmd[:3] == ["findmnt", "-n", "-o"]:
-                return subprocess.CompletedProcess(cmd, 1, "", "")
-            return subprocess.CompletedProcess(cmd, 0, json.dumps({
-                "blockdevices": [{
-                    "path": "/dev/nvme0n1", "type": "disk", "size": 128 * gate.GIB, "rm": 0, "ro": 0, "mountpoints": [],
-                    "children": _canonical_children("/dev/nvme0n1", label=None),
-                }]
-            }), "")
+    def test_missing_label_and_damaged_signature_protection_and_force_fresh(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            by_id_dir = self._setup_by_id(tmp, ["nvme-DAMAGED_1"])
 
-        with self.assertRaises(gate.StorageGateError) as ctx:
-            gate.run_storage_gate(self.fresh_tpl, self.preserve_tpl, runner=runner)
-        self.assertEqual(ctx.exception.code, "SUSPECTED_DAMAGED_FACTORY_PARTITION")
+            def make_runner(p3_fstype: str | None, p3_label: str | None):
+                def _runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+                    if cmd[:4] == ["blkid", "-o", "device", "-t"]:
+                        return subprocess.CompletedProcess(cmd, 2, "", "")
+                    if cmd[:3] == ["findmnt", "-n", "-o"]:
+                        return subprocess.CompletedProcess(cmd, 1, "", "")
+                    if cmd[:2] == ["udevadm", "info"]:
+                        return subprocess.CompletedProcess(cmd, 0, "ID_SERIAL=WDC_DAMAGED_1\n", "")
+                    children = _canonical_children("/dev/nvme0n1", label=p3_label)
+                    children[2]["fstype"] = p3_fstype
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps({
+                        "blockdevices": [{
+                            "path": "/dev/nvme0n1", "type": "disk", "pttype": "gpt",
+                            "size": 128 * gate.GIB, "rm": 0, "ro": 0, "mountpoints": [],
+                            "children": children,
+                        }]
+                    }), "")
+                return _runner
+
+            # 1. Missing label, 2. Damaged filesystem signature, 3. Both missing -> all abort
+            for fstype, label in [("ext4", None), (None, "OLG_CERTS"), (None, None)]:
+                with self.assertRaises(gate.StorageGateError) as ctx:
+                    gate.run_storage_gate(
+                        self.fresh_tpl, self.preserve_tpl,
+                        by_id_dir=by_id_dir, runner=make_runner(fstype, label),
+                        realpath_fn=lambda p: "/dev/nvme0n1" if "by-id" in p else p,
+                    )
+                self.assertEqual(ctx.exception.code, "SUSPECTED_DAMAGED_FACTORY_PARTITION")
+
+            # 4. Explicit --force-fresh on unambiguously selected damaged OLG disk -> permits fresh
+            plan = gate.run_storage_gate(
+                self.fresh_tpl, self.preserve_tpl, force_fresh=True,
+                by_id_dir=by_id_dir, runner=make_runner(None, None),
+                realpath_fn=lambda p: "/dev/nvme0n1" if "by-id" in p else p,
+            )
+            self.assertEqual(plan["installation"], "fresh")
+            self.assertEqual(plan["target_disk"], str(by_id_dir / "nvme-DAMAGED_1"))
+
+            # 5. --force-fresh must NOT bypass ambiguity safety checks
+            def multi_runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+                if cmd[:4] == ["blkid", "-o", "device", "-t"]:
+                    return subprocess.CompletedProcess(cmd, 2, "", "")
+                if cmd[:3] == ["findmnt", "-n", "-o"]:
+                    return subprocess.CompletedProcess(cmd, 1, "", "")
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({
+                    "blockdevices": [
+                        {"path": "/dev/nvme0n1", "type": "disk", "size": 128 * gate.GIB, "rm": 0, "ro": 0, "mountpoints": []},
+                        {"path": "/dev/sda", "type": "disk", "size": 128 * gate.GIB, "rm": 0, "ro": 0, "mountpoints": []},
+                    ]
+                }), "")
+
+            with self.assertRaises(gate.StorageGateError) as ctx_multi:
+                gate.run_storage_gate(
+                    self.fresh_tpl, self.preserve_tpl, force_fresh=True,
+                    by_id_dir=by_id_dir, runner=multi_runner,
+                )
+            self.assertEqual(ctx_multi.exception.code, "AMBIGUOUS_INSTALL_DISKS")
 
     def test_preservation_install_without_certs_and_noncanonical_rejection(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -205,9 +256,28 @@ class RevisedPhase3StoragePreflightTests(unittest.TestCase):
                     return subprocess.CompletedProcess(cmd, 1, "", "")
                 if cmd[:3] == ["lsblk", "-no", "PKNAME"]:
                     return subprocess.CompletedProcess(cmd, 0, "nvme0n1\n", "")
+                if cmd[:2] == ["udevadm", "info"]:
+                    return subprocess.CompletedProcess(cmd, 0, "ID_SERIAL=WDC_PRESERVE_1\n", "")
                 if cmd[:2] == ["lsblk", "-J"]:
                     return subprocess.CompletedProcess(cmd, 0, json.dumps({
                         "blockdevices": [{"path": "/dev/nvme0n1", "type": "disk", "pttype": "gpt", "ro": 0, "children": _canonical_children()}]
+                    }), "")
+                if cmd[:2] == ["sfdisk", "-J"]:
+                    p1_start = 2048
+                    p1_sec = (512 * gate.MIB) // 512
+                    p2_start = p1_start + p1_sec
+                    p2_sec = (64 * gate.GIB) // 512
+                    p3_start = p2_start + p2_sec
+                    p3_sec = (32 * gate.MIB) // 512
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps({
+                        "partitiontable": {
+                            "sectorsize": 512,
+                            "partitions": [
+                                {"node": "/dev/nvme0n1p1", "start": p1_start, "size": p1_sec},
+                                {"node": "/dev/nvme0n1p2", "start": p2_start, "size": p2_sec},
+                                {"node": "/dev/nvme0n1p3", "start": p3_start, "size": p3_sec},
+                            ],
+                        }
                     }), "")
                 return subprocess.CompletedProcess(cmd, 1, "", f"unexpected: {cmd}")
 
@@ -221,11 +291,42 @@ class RevisedPhase3StoragePreflightTests(unittest.TestCase):
             self.assertNotIn("root_size_bytes", plan)
             merged = yaml.safe_load(autoinstall.read_text(encoding="utf-8"))
             cfg = merged["autoinstall"]["storage"]["config"]
+            by_id = {a["id"]: a for a in cfg}
             ids = [a["id"] for a in cfg]
             self.assertNotIn("format-certs", ids)
             self.assertNotIn("mount-certs", ids)
             self.assertNotIn("wipe", cfg[0])
+            self.assertNotIn("path", cfg[0])
+            self.assertEqual(cfg[0]["match"], {"serial": "WDC_PRESERVE_1"})
             self.assertTrue(cfg[0]["preserve"])
+            self.assertEqual(by_id["part-esp"]["offset"], 2048 * 512)
+            self.assertEqual(by_id["part-esp"]["size"], 512 * gate.MIB)
+            self.assertEqual(by_id["part-root"]["size"], 64 * gate.GIB)
+            self.assertEqual(by_id["part-certs"]["size"], 32 * gate.MIB)
+            self.assertGreater(by_id["part-certs"]["offset"], by_id["part-root"]["offset"])
+
+            # Mismatched sfdisk size -> NONCANONICAL_LAYOUT
+            def bad_geom_runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+                if cmd[:2] == ["sfdisk", "-J"]:
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps({
+                        "partitiontable": {
+                            "sectorsize": 512,
+                            "partitions": [
+                                {"node": "/dev/nvme0n1p1", "start": 2048, "size": 100},
+                                {"node": "/dev/nvme0n1p2", "start": 4096, "size": (64 * gate.GIB) // 512},
+                                {"node": "/dev/nvme0n1p3", "start": 999999999, "size": (32 * gate.MIB) // 512},
+                            ],
+                        }
+                    }), "")
+                return preserve_runner(cmd)
+
+            with self.assertRaises(gate.StorageGateError) as ctx_geom:
+                gate.run_storage_gate(
+                    self.fresh_tpl, self.preserve_tpl, by_id_dir=by_id_dir, runner=bad_geom_runner,
+                    path_exists=lambda _: True, is_block_dev=lambda _: True,
+                    realpath_fn=lambda p: "/dev/nvme0n1" if "by-id" in p else p,
+                )
+            self.assertEqual(ctx_geom.exception.code, "NONCANONICAL_LAYOUT")
 
             # Extra partition -> NONCANONICAL_LAYOUT
             def extra_part_runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
@@ -260,6 +361,89 @@ class RevisedPhase3StoragePreflightTests(unittest.TestCase):
             wrapped_path.write_text("autoinstall:\n  version: 1\n  storage:\n    layout:\n      name: direct\n", encoding="utf-8")
             gate.inject_autoinstall(wrapped_path, rendered)
             self.assertIn("version: 2", wrapped_path.read_text(encoding="utf-8"))
+
+    def test_unique_hardware_match_rejects_missing_or_duplicate_and_supports_wwn(self) -> None:
+        # 1. Missing ID_SERIAL and ID_WWN -> STABLE_DISK_ID_NOT_FOUND
+        def missing_runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+            if cmd[:2] == ["udevadm", "info"]:
+                return subprocess.CompletedProcess(cmd, 0, "DEVNAME=/dev/nvme0n1\n", "")
+            return subprocess.CompletedProcess(cmd, 1, "", "")
+
+        with self.assertRaises(gate.StorageGateError) as ctx_miss:
+            gate.resolve_unique_disk_match("/dev/nvme0n1", runner=missing_runner)
+        self.assertEqual(ctx_miss.exception.code, "STABLE_DISK_ID_NOT_FOUND")
+
+        # 2. Duplicate ID_SERIAL across two disks with no WWN -> AMBIGUOUS_INSTALL_DISKS
+        def dup_serial_runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+            if cmd[:2] == ["udevadm", "info"]:
+                return subprocess.CompletedProcess(cmd, 0, "ID_SERIAL=SAME_SERIAL\n", "")
+            if cmd[:2] == ["lsblk", "-J"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({
+                    "blockdevices": [
+                        {"path": "/dev/nvme0n1", "type": "disk"},
+                        {"path": "/dev/sda", "type": "disk"},
+                    ]
+                }), "")
+            return subprocess.CompletedProcess(cmd, 1, "", "")
+
+        with self.assertRaises(gate.StorageGateError) as ctx_dup:
+            gate.resolve_unique_disk_match("/dev/nvme0n1", runner=dup_serial_runner)
+        self.assertEqual(ctx_dup.exception.code, "AMBIGUOUS_INSTALL_DISKS")
+
+        # 3. Duplicate ID_SERIAL but unique ID_WWN -> selects wwn
+        def wwn_runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+            if cmd[:2] == ["udevadm", "info"]:
+                if "--name=/dev/nvme0n1" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, "ID_SERIAL=SAME_SERIAL\nID_WWN=eui.1111\n", "")
+                return subprocess.CompletedProcess(cmd, 0, "ID_SERIAL=SAME_SERIAL\nID_WWN=eui.2222\n", "")
+            if cmd[:2] == ["lsblk", "-J"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({
+                    "blockdevices": [
+                        {"path": "/dev/nvme0n1", "type": "disk"},
+                        {"path": "/dev/sda", "type": "disk"},
+                    ]
+                }), "")
+            return subprocess.CompletedProcess(cmd, 1, "", "")
+
+        key, val = gate.resolve_unique_disk_match("/dev/nvme0n1", runner=wwn_runner)
+        self.assertEqual((key, val), ("wwn", "eui.1111"))
+
+    def test_preserve_graph_validation_blocks_wipes_resizes_and_rogue_actions(self) -> None:
+        geom = {
+            1: (2048 * 512, 512 * gate.MIB),
+            2: (2048 * 512 + 512 * gate.MIB, 64 * gate.GIB),
+            3: (2048 * 512 + 512 * gate.MIB + 64 * gate.GIB, 32 * gate.MIB),
+        }
+        rendered_base = gate.validate_and_render_template(
+            self.preserve_tpl, "preserve", "serial", "WDC_TEST_1", None, preserve_geometry=geom
+        )
+        base_doc = yaml.safe_load(rendered_base)
+
+        def render_and_validate(mutator) -> None:
+            doc = json.loads(json.dumps(base_doc))
+            mutator(doc["storage"]["config"])
+            with tempfile.TemporaryDirectory() as tmp:
+                tpl = Path(tmp) / "preserve.yaml"
+                tpl.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+                gate.validate_and_render_template(tpl, "preserve", "serial", "WDC_TEST_1", None, preserve_geometry=geom)
+
+        # Positive: unmodified preserve template passes
+        render_and_validate(lambda _: None)
+
+        mutators = [
+            ("disk wipe", lambda cfg: cfg[0].__setitem__("wipe", "superblock")),
+            ("part-certs wipe", lambda cfg: cfg[3].__setitem__("wipe", "superblock")),
+            ("part-root resize", lambda cfg: cfg[2].__setitem__("size", 999999)),
+            ("alternate-id factory format", lambda cfg: cfg.append({"id": "format-factory", "type": "format", "volume": "part-certs", "fstype": "ext4", "preserve": False})),
+            ("alternate-id factory mount", lambda cfg: cfg.append({"id": "mount-factory", "type": "mount", "device": "part-certs", "path": "/etc/olg/factory"})),
+            ("bad format-root volume", lambda cfg: cfg[5].__setitem__("volume", "part-certs")),
+            ("extra unknown action", lambda cfg: cfg.append({"id": "extra-step", "type": "mount", "device": "format-root", "path": "/mnt"})),
+        ]
+        for label, mut in mutators:
+            with self.subTest(case=label):
+                with self.assertRaises(gate.StorageGateError) as ctx:
+                    render_and_validate(mut)
+                self.assertEqual(ctx.exception.code, "STORAGE_TEMPLATE_INVALID")
 
 
 if __name__ == "__main__":

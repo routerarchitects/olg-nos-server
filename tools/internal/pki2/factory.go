@@ -14,7 +14,7 @@ import (
 
 const (
 	DefaultFactoryDir             = "/etc/olg/factory"
-	DefaultManufacturingPubKey    = "/etc/olg/ca-bundle/manufacturing_root.pub"
+	DefaultManufacturingPubKey    = "/usr/share/olg/pki2/manufacturing_root.pub"
 	DefaultBootVerificationRecord = "/run/olg/factory-verification.json"
 	DefaultInterfaceMapPath       = "/etc/ucentral/interface_map.json"
 )

@@ -12,7 +12,7 @@ import (
 	"github.com/routerarchitects/olg-ubuntu-orchestrator/tools/internal/pki2"
 )
 
-const defaultHostConfigPath = "/etc/olg/pki2.json"
+const defaultHostConfigPath = pki2.DefaultRuntimeConfigPath
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr, pki2.SysfsHardwareInspector{}))
@@ -117,7 +117,7 @@ func runValidateConfig(hostCfgPath, output string, stdout, stderr io.Writer) int
 			return 1
 		}
 	case "text", "":
-		fmt.Fprintf(stdout, "present=%t enabled=%t environment=%s\n", cfg.Present, cfg.Enabled, cfg.Environment)
+		fmt.Fprintf(stdout, "est_url=%s environment=%s\n", cfg.ESTURL, cfg.Environment)
 	default:
 		fmt.Fprintf(stderr, "pki2_client: unsupported --output format %q\n", output)
 		return 2
@@ -138,13 +138,13 @@ func resolveEffectiveEnvironment(hostCfgPath, cliEnv string) (pki2.Environment, 
 		if err != nil {
 			return "", err
 		}
-		if cfg.Present && cfg.Environment != "" && parsedCLI != cfg.Environment {
+		if cfg.Environment != "" && parsedCLI != cfg.Environment {
 			return "", fmt.Errorf("CLI --env %q conflicts with host-configured environment %q", parsedCLI, cfg.Environment)
 		}
 		return parsedCLI, nil
 	}
 
-	if cfg.Present && cfg.Environment != "" {
+	if cfg.Environment != "" {
 		return cfg.Environment, nil
 	}
 	return pki2.EnvProduction, nil
