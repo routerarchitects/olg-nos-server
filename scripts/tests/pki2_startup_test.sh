@@ -320,6 +320,10 @@ if ! grep -q "orchestrator.lock" "$REPO_ROOT/scripts/startup_node.sh" || ! grep 
   echo "FAIL: reset_appliance.sh and startup_node.sh must serialize via /run/olg/orchestrator.lock" >&2
   exit 1
 fi
+if ! grep -q "pki2_stop_ucentral_client" "$REPO_ROOT/scripts/reset_appliance.sh"; then
+  echo "FAIL: reset_appliance.sh must reuse pki2_stop_ucentral_client" >&2
+  exit 1
+fi
 if [ -e "$RESET_ROOT/etc/olg/device-certs/operational.pem" ] || [ -e "$RESET_ROOT/etc/olg/client/config.json" ] || [ -e "$RESET_ROOT/etc/ucentral/interface_map.json" ]; then
   echo "FAIL: reset_appliance.sh did not clear operational state" >&2
   exit 1

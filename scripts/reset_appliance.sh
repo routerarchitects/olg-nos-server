@@ -38,15 +38,30 @@ if command -v flock >/dev/null 2>&1; then
   flock -x 9
 fi
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if ! declare -F log_info >/dev/null 2>&1; then
+  log_info()  { echo "[INFO] $*"; }
+  log_error() { echo "[ERROR] $*" >&2; }
+fi
+if [ -f "$SCRIPT_DIR/lib/pki2.sh" ]; then
+  # shellcheck source=scripts/lib/pki2.sh
+  source "$SCRIPT_DIR/lib/pki2.sh"
+fi
+
 # 3. Quiesce credential-consuming services before deleting operational state.
 if [ -z "$TARGET_ROOT" ]; then
   if command -v systemctl >/dev/null 2>&1; then
-    systemctl stop olg-orchestrator >/dev/null 2>&1 || true
+    if ! systemctl stop olg-orchestrator >/dev/null 2>&1 || systemctl is-active --quiet olg-orchestrator 2>/dev/null; then
+      log_error "Failed to stop olg-orchestrator; aborting reset without deleting operational state."
+      exit 1
+    fi
   fi
   COMPOSE_FILE="${OLG_RESET_COMPOSE_FILE:-/opt/olg/docker-compose.yml}"
   if [ -f "$COMPOSE_FILE" ] && command -v docker >/dev/null 2>&1; then
-    docker compose -f "$COMPOSE_FILE" stop ucentral-client >/dev/null 2>&1 || true
-    docker compose -f "$COMPOSE_FILE" kill ucentral-client >/dev/null 2>&1 || true
+    if ! pki2_stop_ucentral_client "$COMPOSE_FILE"; then
+      log_error "Failed to stop ucentral-client; aborting reset without deleting operational state."
+      exit 1
+    fi
   fi
 fi
 
