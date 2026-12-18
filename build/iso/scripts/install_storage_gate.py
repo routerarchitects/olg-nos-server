@@ -166,25 +166,28 @@ def resolve_stable_disk_by_id(
     return matches[0][1]
 
 
-def _read_udev_disk_ids(
+GLOB_METACHARS = ("*", "?", "[", "]")
+
+
+def _has_glob_metacharacters(value: str) -> bool:
+    return any(ch in value for ch in GLOB_METACHARS)
+
+
+def _read_udev_serial(
     disk_path: str,
     runner: Callable[[list[str]], subprocess.CompletedProcess[str]],
-) -> tuple[str, str]:
-    """Reads (ID_SERIAL, ID_WWN) for disk_path from udevadm."""
+) -> str:
+    """Reads udev ID_SERIAL (the value Subiquity matches for match.serial) for disk_path."""
     res = runner(["udevadm", "info", "--query=property", f"--name={disk_path}"])
     if res.returncode != 0:
         raise StorageGateError(
             "STORAGE_INSPECTION_FAILED",
             f"udevadm property lookup failed for {disk_path}: {res.stderr.strip()}",
         )
-    id_serial = ""
-    id_wwn = ""
     for line in res.stdout.splitlines():
         if line.startswith("ID_SERIAL="):
-            id_serial = line.split("=", 1)[1].strip()
-        elif line.startswith("ID_WWN="):
-            id_wwn = line.split("=", 1)[1].strip()
-    return id_serial, id_wwn
+            return line.split("=", 1)[1].strip()
+    return ""
 
 
 def resolve_unique_disk_match(
@@ -192,15 +195,20 @@ def resolve_unique_disk_match(
     runner: Callable[[list[str]], subprocess.CompletedProcess[str]] = _run_cmd,
 ) -> tuple[str, str]:
     """
-    Resolves a unique hardware identifier (serial or wwn) for Subiquity `match:`
-    and verifies uniqueness across all whole disks. Aborts if missing or ambiguous;
-    never falls back to volatile /dev/... paths.
+    Resolves a unique hardware serial (ID_SERIAL) for Subiquity `match.serial`.
+    Rejects missing serials, glob metacharacters (* ? [ ]), and serials shared by
+    any other disk; never emits undocumented keys (like wwn) or volatile /dev/ paths.
     """
-    target_serial, target_wwn = _read_udev_disk_ids(disk_realpath, runner)
-    if not target_serial and not target_wwn:
+    target_serial = _read_udev_serial(disk_realpath, runner)
+    if not target_serial:
         raise StorageGateError(
             "STABLE_DISK_ID_NOT_FOUND",
-            f"Disk {disk_realpath} has neither udev ID_SERIAL nor ID_WWN for Subiquity matching",
+            f"Disk {disk_realpath} has no udev ID_SERIAL for Subiquity match.serial",
+        )
+    if _has_glob_metacharacters(target_serial):
+        raise StorageGateError(
+            "STABLE_DISK_ID_NOT_FOUND",
+            f"Disk {disk_realpath} ID_SERIAL {target_serial!r} contains glob metacharacters",
         )
 
     lsblk_data = _run_lsblk_json(["-d", "-o", "PATH,TYPE"], runner)
@@ -211,31 +219,17 @@ def resolve_unique_disk_match(
     if disk_realpath not in all_disks:
         all_disks.append(disk_realpath)
 
-    other_serials: set[str] = set()
-    other_wwns: set[str] = set()
     for path in all_disks:
         if path == disk_realpath:
             continue
-        s, w = _read_udev_disk_ids(path, runner)
-        if s:
-            other_serials.add(s)
-        if w:
-            other_wwns.add(w)
+        other_serial = _read_udev_serial(path, runner)
+        if other_serial and other_serial == target_serial:
+            raise StorageGateError(
+                "AMBIGUOUS_INSTALL_DISKS",
+                f"Hardware ID_SERIAL {target_serial!r} for {disk_realpath} is duplicated on {path}",
+            )
 
-    if target_serial and target_serial not in other_serials:
-        return "serial", target_serial
-    if target_wwn and target_wwn not in other_wwns:
-        return "wwn", target_wwn
-
-    if target_serial in other_serials or target_wwn in other_wwns:
-        raise StorageGateError(
-            "AMBIGUOUS_INSTALL_DISKS",
-            f"Hardware identifier for {disk_realpath} is not unique across attached disks",
-        )
-    raise StorageGateError(
-        "STABLE_DISK_ID_NOT_FOUND",
-        f"No unique hardware serial or WWN found for {disk_realpath}",
-    )
+    return "serial", target_serial
 
 
 def get_installer_backing_disks(
@@ -576,7 +570,7 @@ def validate_and_render_template(
 ) -> str:
     if not template_path.is_file():
         raise StorageGateError("STORAGE_TEMPLATE_INVALID", f"Missing storage template {template_path}")
-    if match_key not in ("serial", "wwn") or not match_value.strip():
+    if match_key != "serial" or not match_value.strip() or _has_glob_metacharacters(match_value):
         raise StorageGateError("STORAGE_TEMPLATE_INVALID", f"Invalid disk match specifier: {match_key}={match_value!r}")
 
     raw = (
@@ -621,8 +615,14 @@ def validate_and_render_template(
     if "path" in disk_target:
         raise StorageGateError("STORAGE_TEMPLATE_INVALID", "disk-target must use hardware match:, not volatile path:")
     match_cfg = disk_target.get("match")
-    if not isinstance(match_cfg, dict) or not (match_cfg.get("serial") or match_cfg.get("wwn")):
-        raise StorageGateError("STORAGE_TEMPLATE_INVALID", "disk-target must define match.serial or match.wwn")
+    if (
+        not isinstance(match_cfg, dict)
+        or set(match_cfg.keys()) != {"serial"}
+        or not isinstance(match_cfg.get("serial"), str)
+        or not match_cfg["serial"].strip()
+        or _has_glob_metacharacters(match_cfg["serial"])
+    ):
+        raise StorageGateError("STORAGE_TEMPLATE_INVALID", "disk-target must define exact non-glob match.serial")
 
     if mode == "fresh":
         if by_id["disk-target"].get("preserve") is not False or not by_id["disk-target"].get("wipe"):

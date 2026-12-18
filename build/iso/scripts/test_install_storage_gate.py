@@ -362,18 +362,29 @@ class RevisedPhase3StoragePreflightTests(unittest.TestCase):
             gate.inject_autoinstall(wrapped_path, rendered)
             self.assertIn("version: 2", wrapped_path.read_text(encoding="utf-8"))
 
-    def test_unique_hardware_match_rejects_missing_or_duplicate_and_supports_wwn(self) -> None:
-        # 1. Missing ID_SERIAL and ID_WWN -> STABLE_DISK_ID_NOT_FOUND
+    def test_unique_hardware_match_rejects_missing_duplicate_or_glob_serial(self) -> None:
+        # 1. Missing ID_SERIAL (even if ID_WWN exists) -> STABLE_DISK_ID_NOT_FOUND
         def missing_runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
             if cmd[:2] == ["udevadm", "info"]:
-                return subprocess.CompletedProcess(cmd, 0, "DEVNAME=/dev/nvme0n1\n", "")
+                return subprocess.CompletedProcess(cmd, 0, "DEVNAME=/dev/nvme0n1\nID_WWN=eui.1111\n", "")
             return subprocess.CompletedProcess(cmd, 1, "", "")
 
         with self.assertRaises(gate.StorageGateError) as ctx_miss:
             gate.resolve_unique_disk_match("/dev/nvme0n1", runner=missing_runner)
         self.assertEqual(ctx_miss.exception.code, "STABLE_DISK_ID_NOT_FOUND")
 
-        # 2. Duplicate ID_SERIAL across two disks with no WWN -> AMBIGUOUS_INSTALL_DISKS
+        # 2. ID_SERIAL with glob metacharacters (*, ?, []) -> STABLE_DISK_ID_NOT_FOUND
+        for bad_serial in ("WDC*123", "WDC?123", "WDC[1]"):
+            def glob_runner(cmd: list[str], ser: str = bad_serial) -> subprocess.CompletedProcess[str]:
+                if cmd[:2] == ["udevadm", "info"]:
+                    return subprocess.CompletedProcess(cmd, 0, f"ID_SERIAL={ser}\n", "")
+                return subprocess.CompletedProcess(cmd, 1, "", "")
+
+            with self.assertRaises(gate.StorageGateError) as ctx_glob:
+                gate.resolve_unique_disk_match("/dev/nvme0n1", runner=glob_runner)
+            self.assertEqual(ctx_glob.exception.code, "STABLE_DISK_ID_NOT_FOUND")
+
+        # 3. Duplicate ID_SERIAL across two disks -> AMBIGUOUS_INSTALL_DISKS
         def dup_serial_runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
             if cmd[:2] == ["udevadm", "info"]:
                 return subprocess.CompletedProcess(cmd, 0, "ID_SERIAL=SAME_SERIAL\n", "")
@@ -390,12 +401,12 @@ class RevisedPhase3StoragePreflightTests(unittest.TestCase):
             gate.resolve_unique_disk_match("/dev/nvme0n1", runner=dup_serial_runner)
         self.assertEqual(ctx_dup.exception.code, "AMBIGUOUS_INSTALL_DISKS")
 
-        # 3. Duplicate ID_SERIAL but unique ID_WWN -> selects wwn
-        def wwn_runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        # 4. Unique ID_SERIAL across two disks -> selects serial
+        def unique_runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
             if cmd[:2] == ["udevadm", "info"]:
                 if "--name=/dev/nvme0n1" in cmd:
-                    return subprocess.CompletedProcess(cmd, 0, "ID_SERIAL=SAME_SERIAL\nID_WWN=eui.1111\n", "")
-                return subprocess.CompletedProcess(cmd, 0, "ID_SERIAL=SAME_SERIAL\nID_WWN=eui.2222\n", "")
+                    return subprocess.CompletedProcess(cmd, 0, "ID_SERIAL=WDC_UNIQUE_1\n", "")
+                return subprocess.CompletedProcess(cmd, 0, "ID_SERIAL=WDC_OTHER_2\n", "")
             if cmd[:2] == ["lsblk", "-J"]:
                 return subprocess.CompletedProcess(cmd, 0, json.dumps({
                     "blockdevices": [
@@ -405,8 +416,8 @@ class RevisedPhase3StoragePreflightTests(unittest.TestCase):
                 }), "")
             return subprocess.CompletedProcess(cmd, 1, "", "")
 
-        key, val = gate.resolve_unique_disk_match("/dev/nvme0n1", runner=wwn_runner)
-        self.assertEqual((key, val), ("wwn", "eui.1111"))
+        key, val = gate.resolve_unique_disk_match("/dev/nvme0n1", runner=unique_runner)
+        self.assertEqual((key, val), ("serial", "WDC_UNIQUE_1"))
 
     def test_preserve_graph_validation_blocks_wipes_resizes_and_rogue_actions(self) -> None:
         geom = {
