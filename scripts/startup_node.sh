@@ -27,6 +27,11 @@ if [ "${EUID:-$(id -u)}" -ne 0 ]; then
   exit 1
 fi
 
+if [ -f "/run/olg/reboot-required" ]; then
+  log_error "FATAL: Factory reset requires a full system reboot before restarting startup_node.sh."
+  exit 1
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BASE_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
@@ -848,7 +853,7 @@ INTERFACE_MAP_FILE="/etc/ucentral/interface_map.json"
 SYS_SERIAL=""
 if ! pki2_validate_runtime_config "$PKI2_BIN" "$PKI2_CONFIG_FILE"; then
   SYS_SERIAL=""
-elif ! pki2_verify_factory_mount "${PKI2_FACTORY_DIR:-/etc/olg/factory}" "${PKI2_REQUIRE_FACTORY_MOUNT:-true}"; then
+elif ! pki2_verify_factory_mount "${PKI2_FACTORY_DIR:-/etc/olg/factory}"; then
   log_error "PKI 2.0 OLG_CERTS mount verification failed; blocking cloud onboarding."
   SYS_SERIAL=""
 elif SYS_SERIAL=$(pki2_verify_factory "$PKI2_BIN" "$PKI2_CONFIG_FILE" "${WAN_PCI:-}" "$INTERFACE_MAP_FILE" "$PKI2_MFG_PUBKEY"); then

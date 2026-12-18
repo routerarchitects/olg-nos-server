@@ -219,25 +219,12 @@ pki2_recover_mapping_mac() {
   return 1
 }
 
-# pki2_verify_factory_mount <factory_dir> [require_mode]
-# require_mode: "true" (default, always require) or "false" (explicit test/dev opt-out).
-# Verifies that factory_dir is mounted read-only (ro) as ext4 from the unique OLG_CERTS device
-# (and not on the root filesystem). Fails closed on missing OLG_CERTS, blkid errors, or unknown modes.
+# pki2_verify_factory_mount <factory_dir>
+# Unconditionally verifies that factory_dir is mounted read-only (ro) as ext4 from the
+# unique OLG_CERTS device (and not on the root filesystem). Fails closed on missing OLG_CERTS
+# or blkid errors.
 pki2_verify_factory_mount() {
   local factory_dir="${1:-/etc/olg/factory}"
-  local require_mode="${2:-true}"
-
-  case "$require_mode" in
-    false)
-      return 0
-      ;;
-    true)
-      ;;
-    *)
-      log_error "Invalid PKI2 factory mount mode '$require_mode' (expected true or false); failing closed."
-      return 1
-      ;;
-  esac
 
   local certs_devs certs_dev blkid_rc=0
   certs_devs=$(blkid -o device -t LABEL=OLG_CERTS 2>/dev/null) || blkid_rc=$?

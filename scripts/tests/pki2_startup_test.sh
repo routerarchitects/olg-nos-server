@@ -252,34 +252,34 @@ EOF
 chmod +x "$MOCK_BIN_DIR/blkid" "$MOCK_BIN_DIR/findmnt"
 
 if ! pki2_verify_factory_mount "$FACTORY_MNT"; then
-  echo "FAIL: valid read-only ext4 OLG_CERTS mount must pass by default" >&2
+  echo "FAIL: valid read-only ext4 OLG_CERTS mount must pass" >&2
   exit 1
 fi
 if MOCK_BLKID_EXIT=2 pki2_verify_factory_mount "$FACTORY_MNT" 2>/dev/null; then
-  echo "FAIL: missing OLG_CERTS partition must fail closed by default" >&2
+  echo "FAIL: missing OLG_CERTS partition must fail closed" >&2
   exit 1
 fi
 if MOCK_BLKID_EXIT=1 pki2_verify_factory_mount "$FACTORY_MNT" 2>/dev/null; then
   echo "FAIL: blkid error must fail closed" >&2
   exit 1
 fi
-if pki2_verify_factory_mount "$FACTORY_MNT" "auto" 2>/dev/null; then
-  echo "FAIL: auto mount mode must be rejected (fail closed)" >&2
+if PKI2_REQUIRE_FACTORY_MOUNT=false pki2_verify_factory_mount "$FACTORY_MNT" 2>/dev/null && MOCK_BLKID_EXIT=2 PKI2_REQUIRE_FACTORY_MOUNT=false pki2_verify_factory_mount "$FACTORY_MNT" 2>/dev/null; then
+  echo "FAIL: PKI2_REQUIRE_FACTORY_MOUNT=false must not bypass OLG_CERTS mount verification" >&2
   exit 1
 fi
-if MOCK_FINDMNT_LINE="/dev/nvme0n1p3 ext4 rw,relatime" pki2_verify_factory_mount "$FACTORY_MNT" "true" 2>/dev/null; then
+if MOCK_FINDMNT_LINE="/dev/nvme0n1p3 ext4 rw,relatime" pki2_verify_factory_mount "$FACTORY_MNT" 2>/dev/null; then
   echo "FAIL: rw factory mount must be rejected" >&2
   exit 1
 fi
-if MOCK_FINDMNT_LINE="/dev/nvme0n1p3 xfs ro" pki2_verify_factory_mount "$FACTORY_MNT" "true" 2>/dev/null; then
+if MOCK_FINDMNT_LINE="/dev/nvme0n1p3 xfs ro" pki2_verify_factory_mount "$FACTORY_MNT" 2>/dev/null; then
   echo "FAIL: non-ext4 factory mount must be rejected" >&2
   exit 1
 fi
-if MOCK_FINDMNT_LINE="/dev/nvme0n1p2 ext4 ro" pki2_verify_factory_mount "$FACTORY_MNT" "true" 2>/dev/null; then
+if MOCK_FINDMNT_LINE="/dev/nvme0n1p2 ext4 ro" pki2_verify_factory_mount "$FACTORY_MNT" 2>/dev/null; then
   echo "FAIL: wrong source / rootfs factory mount must be rejected" >&2
   exit 1
 fi
-if MOCK_BLKID_LABEL="WRONG_LABEL" pki2_verify_factory_mount "$FACTORY_MNT" "true" 2>/dev/null; then
+if MOCK_BLKID_LABEL="WRONG_LABEL" pki2_verify_factory_mount "$FACTORY_MNT" 2>/dev/null; then
   echo "FAIL: wrong label factory mount must be rejected" >&2
   exit 1
 fi
@@ -294,9 +294,13 @@ printf 'client-cfg' > "$RESET_ROOT/etc/olg/client/config.json"
 printf '{}' > "$RESET_ROOT/etc/ucentral/interface_map.json"
 printf '{}' > "$RESET_ROOT/run/olg/factory-verification.json"
 
-bash "$REPO_ROOT/scripts/reset_appliance.sh" --target-root "$RESET_ROOT" >/dev/null
+bash "$REPO_ROOT/scripts/reset_appliance.sh" --target-root "$RESET_ROOT" --no-reboot >/dev/null
 assert_eq "$(cat "$RESET_ROOT/etc/olg/factory/birth.crt")" "birth-cert" "reset must preserve birth.crt"
 assert_eq "$(cat "$RESET_ROOT/etc/olg/ca-bundle/manufacturing_root.pub")" "mfg-pub" "reset must preserve manufacturing_root.pub"
+if [ ! -f "$RESET_ROOT/run/olg/reboot-required" ]; then
+  echo "FAIL: reset_appliance.sh must create /run/olg/reboot-required" >&2
+  exit 1
+fi
 if [ -e "$RESET_ROOT/etc/olg/device-certs/operational.pem" ] || [ -e "$RESET_ROOT/etc/olg/client/config.json" ] || [ -e "$RESET_ROOT/etc/ucentral/interface_map.json" ]; then
   echo "FAIL: reset_appliance.sh did not clear operational state" >&2
   exit 1
