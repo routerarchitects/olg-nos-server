@@ -21,7 +21,7 @@ openssl pkey \
   -out manufacturing_root.pub
 ```
 
-> **Security invariant:** Keep `manufacturing_root.key` off the appliance. Only `manufacturing_root.pub` is installed on the OLG host at `/etc/olg/ca-bundle/manufacturing_root.pub` (`0444 root:root`).
+> **Security invariant:** Keep `manufacturing_root.key` off the appliance. Only `manufacturing_root.pub` is installed on the OLG host RootFS by the ISO build at `/usr/share/olg/pki2/manufacturing_root.pub` (`0444 root:root`), alongside `/usr/share/olg/pki2/config.json` (`0444 root:root`).
 
 ---
 
@@ -102,19 +102,23 @@ openssl dgst -sha256 \
 ```
 
 ### Step 7 — Install factory files on the appliance
+`OLG_CERTS` is mounted read-only at `/etc/olg/factory` during normal operation. Temporarily remount it read-write during controlled factory provisioning, install the six factory artifacts, then immediately lock it back to read-only:
+
 ```bash
-sudo install -d -m 0755 /etc/olg/factory
+sudo mount -o remount,rw /etc/olg/factory
 sudo install -o root -g root -m 0400 birth.key /etc/olg/factory/birth.key
 sudo install -o root -g root -m 0444 birth.crt birth.ca serial.txt manifest.json manifest.sig /etc/olg/factory/
-
-sudo install -d -m 0755 /etc/olg/ca-bundle
-sudo install -o root -g root -m 0444 manufacturing_root.pub /etc/olg/ca-bundle/manufacturing_root.pub
+sudo mount -o remount,ro /etc/olg/factory
 ```
 
-### Step 8 — Verify factory identity
+*(The ISO build installs `/usr/share/olg/pki2/manufacturing_root.pub` and `/usr/share/olg/pki2/config.json` at `0444 root:root` automatically.)*
+
+### Step 8 — Verify factory identity and reboot
 ```bash
 sudo /opt/olg/tools/pki2_client --mode verify-factory --wan-pci <wan-pci-bdf>
+sudo reboot
 ```
+> **Note:** A full reboot is mandatory after factory provisioning or `reset_appliance.sh` so the appliance boots with `OLG_CERTS` mounted read-only and re-verifies hardware identity before `vfio-pci` binding.
 
 ---
 

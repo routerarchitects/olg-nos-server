@@ -32,6 +32,7 @@ func run(args []string, stdout, stderr io.Writer, inspector pki2.HardwareInspect
 	wanPCI := fs.String("wan-pci", "", "WAN PCI controller BDF (e.g. 0000:02:00.0)")
 	output := fs.String("output", "text", "Output format: text or json")
 	skipOwnership := fs.Bool("skip-ownership-check", false, "Skip root:root ownership check (for non-root testing)")
+	validateMfgPub := fs.Bool("validate-manufacturing-pubkey", false, "Also validate --manufacturing-pubkey ECDSA P-256 profile in validate-config mode")
 
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -39,7 +40,7 @@ func run(args []string, stdout, stderr io.Writer, inspector pki2.HardwareInspect
 
 	switch strings.TrimSpace(*mode) {
 	case "validate-config":
-		return runValidateConfig(*hostCfgPath, *output, stdout, stderr)
+		return runValidateConfig(*hostCfgPath, *mfgPubKey, *validateMfgPub, *output, stdout, stderr)
 	case "verify-factory":
 	case "":
 		fmt.Fprintln(stderr, "pki2_client: --mode is required (supported: verify-factory, validate-config)")
@@ -102,11 +103,18 @@ func run(args []string, stdout, stderr io.Writer, inspector pki2.HardwareInspect
 	return 0
 }
 
-func runValidateConfig(hostCfgPath, output string, stdout, stderr io.Writer) int {
+func runValidateConfig(hostCfgPath, mfgPubKeyPath string, validateMfgPub bool, output string, stdout, stderr io.Writer) int {
 	cfg, err := pki2.LoadPKI2Config(hostCfgPath)
 	if err != nil {
 		fmt.Fprintf(stderr, "PKI2_CONFIG_INVALID: %v\n", err)
 		return 1
+	}
+
+	if validateMfgPub {
+		if _, err := pki2.LoadManufacturingPublicKey(mfgPubKeyPath); err != nil {
+			fmt.Fprintf(stderr, "%s: %v\n", pki2.ErrCodeTrustMismatch, err)
+			return 1
+		}
 	}
 
 	switch strings.ToLower(strings.TrimSpace(output)) {

@@ -5,6 +5,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -206,5 +207,50 @@ func TestPKI2ClientValidateConfigCLI(t *testing.T) {
 	code = run([]string{"--mode", "validate-config", "--host-config", badPath, "--output", "json"}, &stdout, &stderr, stubInspector{})
 	if code == 0 {
 		t.Fatal("expected validate-config to reject enabled field")
+	}
+
+	// Build-asset validation: valid ECDSA P-256 key passes, RSA & P-384 fail.
+	p256Key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate P-256: %v", err)
+	}
+	p256DER, _ := x509.MarshalPKIXPublicKey(&p256Key.PublicKey)
+	p256Path := filepath.Join(dir, "mfg_p256.pub")
+	_ = os.WriteFile(p256Path, pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: p256DER}), 0o444)
+
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{
+		"--mode", "validate-config",
+		"--host-config", validPath,
+		"--manufacturing-pubkey", p256Path,
+		"--validate-manufacturing-pubkey",
+	}, &stdout, &stderr, stubInspector{})
+	if code != 0 {
+		t.Fatalf("expected valid P-256 manufacturing key to pass, got code=%d stderr=%s", code, stderr.String())
+	}
+
+	p384Key, _ := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	p384DER, _ := x509.MarshalPKIXPublicKey(&p384Key.PublicKey)
+	p384Path := filepath.Join(dir, "mfg_p384.pub")
+	_ = os.WriteFile(p384Path, pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: p384DER}), 0o444)
+
+	rsaKey, _ := rsa.GenerateKey(rand.Reader, 2048)
+	rsaDER, _ := x509.MarshalPKIXPublicKey(&rsaKey.PublicKey)
+	rsaPath := filepath.Join(dir, "mfg_rsa.pub")
+	_ = os.WriteFile(rsaPath, pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: rsaDER}), 0o444)
+
+	for _, badKeyPath := range []string{p384Path, rsaPath, filepath.Join(dir, "missing.pub")} {
+		stdout.Reset()
+		stderr.Reset()
+		code = run([]string{
+			"--mode", "validate-config",
+			"--host-config", validPath,
+			"--manufacturing-pubkey", badKeyPath,
+			"--validate-manufacturing-pubkey",
+		}, &stdout, &stderr, stubInspector{})
+		if code == 0 {
+			t.Fatalf("expected invalid/non-P256 manufacturing key %s to be rejected", badKeyPath)
+		}
 	}
 }

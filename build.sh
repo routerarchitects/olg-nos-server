@@ -2873,6 +2873,19 @@ build_iso() {
       "" "" "local" "" "" "" "not_applicable"
   fi
 
+  # Enforce runtime Go validators on staged PKI 2.0 config and manufacturing public key before publishing ISO
+  local pki2_validator="${payload_dir}/tools/pki2_client"
+  if [ ! -x "$pki2_validator" ]; then
+    err "Built pki2_client binary missing at ${pki2_validator}; cannot validate PKI 2.0 build assets."
+  fi
+  if ! "$pki2_validator" --mode validate-config \
+    --host-config "${payload_dir}/config/pki2/config.json" \
+    --manufacturing-pubkey "${payload_dir}/config/pki2/manufacturing_root.pub" \
+    --validate-manufacturing-pubkey >/dev/null; then
+    err "PKI 2.0 build-time validation of runtime config or manufacturing_root.pub (ECDSA P-256 required) failed"
+  fi
+  log "Verified staged PKI 2.0 config.json and ECDSA P-256 manufacturing_root.pub via pki2_client [OK]"
+
   # Bundle VyOS golden disk
   log "Bundling VyOS Golden Disk into ISO payload..."
   cp "$golden_disk" "$payload_dir/images/vyos-golden.qcow2"

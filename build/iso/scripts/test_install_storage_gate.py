@@ -260,7 +260,11 @@ class RevisedPhase3StoragePreflightTests(unittest.TestCase):
                     return subprocess.CompletedProcess(cmd, 0, "ID_SERIAL=WDC_PRESERVE_1\n", "")
                 if cmd[:2] == ["lsblk", "-J"]:
                     return subprocess.CompletedProcess(cmd, 0, json.dumps({
-                        "blockdevices": [{"path": "/dev/nvme0n1", "type": "disk", "pttype": "gpt", "ro": 0, "children": _canonical_children()}]
+                        "blockdevices": [{
+                            "path": "/dev/nvme0n1", "type": "disk", "pttype": "gpt",
+                            "size": 128 * gate.GIB, "rm": 0, "ro": 0, "tran": "nvme",
+                            "children": _canonical_children(),
+                        }]
                     }), "")
                 if cmd[:2] == ["sfdisk", "-J"]:
                     p1_start = 2048
@@ -333,7 +337,7 @@ class RevisedPhase3StoragePreflightTests(unittest.TestCase):
                 if cmd[:2] == ["lsblk", "-J"]:
                     children = _canonical_children() + [{"path": "/dev/nvme0n1p4", "type": "part", "partn": 4}]
                     return subprocess.CompletedProcess(cmd, 0, json.dumps({
-                        "blockdevices": [{"path": "/dev/nvme0n1", "type": "disk", "pttype": "gpt", "ro": 0, "children": children}]
+                        "blockdevices": [{"path": "/dev/nvme0n1", "type": "disk", "pttype": "gpt", "size": 128 * gate.GIB, "rm": 0, "ro": 0, "tran": "nvme", "children": children}]
                     }), "")
                 return preserve_runner(cmd)
 
@@ -460,6 +464,86 @@ class RevisedPhase3StoragePreflightTests(unittest.TestCase):
                 with self.assertRaises(gate.StorageGateError) as ctx:
                     render_and_validate(mut)
                 self.assertEqual(ctx.exception.code, "STORAGE_TEMPLATE_INVALID")
+
+        # Parent storage-level directive conflicts (layout, wrong version, bad swap, extra key)
+        storage_mutators = [
+            ("conflicting layout", lambda st: st.__setitem__("layout", {"name": "direct"})),
+            ("wrong version", lambda st: st.__setitem__("version", 1)),
+            ("non-zero swap", lambda st: st.__setitem__("swap", {"size": "2G"})),
+            ("unexpected storage key", lambda st: st.__setitem__("extra", True)),
+        ]
+        for label, st_mut in storage_mutators:
+            with self.subTest(case=label):
+                doc = json.loads(json.dumps(base_doc))
+                st_mut(doc["storage"])
+                with tempfile.TemporaryDirectory() as tmp:
+                    tpl = Path(tmp) / "preserve-bad-storage.yaml"
+                    tpl.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+                    with self.assertRaises(gate.StorageGateError) as ctx:
+                        gate.validate_and_render_template(tpl, "preserve", "serial", "WDC_TEST_1", None, preserve_geometry=geom)
+                    self.assertEqual(ctx.exception.code, "STORAGE_TEMPLATE_INVALID")
+
+    def test_common_disk_safety_and_preserve_metadata_rejections(self) -> None:
+        base_disk = {
+            "path": "/dev/nvme0n1",
+            "type": "disk",
+            "pttype": "gpt",
+            "size": 128 * gate.GIB,
+            "rm": 0,
+            "ro": 0,
+            "tran": "nvme",
+            "mountpoints": [],
+            "children": _canonical_children(),
+        }
+
+        cases = [
+            ("missing pttype", lambda d: d.__setitem__("pttype", None), "NONCANONICAL_LAYOUT"),
+            ("non-gpt pttype", lambda d: d.__setitem__("pttype", "dos"), "NONCANONICAL_LAYOUT"),
+            ("missing partn", lambda d: d["children"][1].__setitem__("partn", None), "NONCANONICAL_LAYOUT"),
+            ("removable target", lambda d: d.__setitem__("rm", 1), "TARGET_DISK_NOT_STABLE"),
+            ("usb target", lambda d: d.__setitem__("tran", "usb"), "TARGET_DISK_NOT_STABLE"),
+            ("read-only partition", lambda d: d["children"][2].__setitem__("ro", 1), "TARGET_DISK_READ_ONLY"),
+            ("mounted descendant", lambda d: d["children"][1].__setitem__("children", [{"path": "/dev/mapper/vg-lv", "mountpoints": ["/mnt"]}]), "NONCANONICAL_LAYOUT"),
+            ("active holder", lambda d: d["children"][1].__setitem__("children", [{"path": "/dev/dm-0", "mountpoints": []}]), "NONCANONICAL_LAYOUT"),
+            ("disk too small", lambda d: d.__setitem__("size", 32 * gate.GIB), "TARGET_DISK_TOO_SMALL"),
+        ]
+        for label, mutator, expected_code in cases:
+            with self.subTest(case=label):
+                disk = json.loads(json.dumps(base_disk))
+                mutator(disk)
+
+                def runner(cmd: list[str], d=disk) -> subprocess.CompletedProcess[str]:
+                    if cmd[:2] == ["lsblk", "-J"]:
+                        return subprocess.CompletedProcess(cmd, 0, json.dumps({"blockdevices": [d]}), "")
+                    return subprocess.CompletedProcess(cmd, 1, "", f"unexpected: {cmd}")
+
+                with self.assertRaises(gate.StorageGateError) as ctx:
+                    gate.validate_canonical_layout("/dev/nvme0n1", "/dev/nvme0n1p3", runner=runner)
+                self.assertEqual(ctx.exception.code, expected_code)
+
+    def test_fresh_graph_validation_blocks_second_disk_wipe_and_bad_refs(self) -> None:
+        root_sz = 64 * gate.GIB
+        rendered_base = gate.validate_and_render_template(
+            self.fresh_tpl, "fresh", "serial", "WDC_FRESH_1", root_sz
+        )
+        base_doc = yaml.safe_load(rendered_base)
+
+        mutators = [
+            ("second disk wipe", lambda cfg: cfg.append({"id": "disk-extra", "type": "disk", "match": {"serial": "OTHER"}, "wipe": "superblock-recursive", "preserve": False})),
+            ("wrong root size", lambda cfg: cfg[2].__setitem__("size", "10G")),
+            ("wrong format-certs label", lambda cfg: cfg[6].__setitem__("label", "WRONG")),
+            ("mount-certs added", lambda cfg: cfg.append({"id": "mount-extra", "type": "mount", "device": "format-certs", "path": "/etc/olg/factory"})),
+        ]
+        for label, mut in mutators:
+            with self.subTest(case=label):
+                doc = json.loads(json.dumps(base_doc))
+                mut(doc["storage"]["config"])
+                with tempfile.TemporaryDirectory() as tmp:
+                    tpl = Path(tmp) / "fresh-bad.yaml"
+                    tpl.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+                    with self.assertRaises(gate.StorageGateError) as ctx:
+                        gate.validate_and_render_template(tpl, "fresh", "serial", "WDC_FRESH_1", root_sz)
+                    self.assertEqual(ctx.exception.code, "STORAGE_TEMPLATE_INVALID")
 
 
 if __name__ == "__main__":

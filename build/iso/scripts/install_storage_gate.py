@@ -288,13 +288,61 @@ def _write_atomic_text(target_path: Path, content: str, prefix: str = ".tmp-", s
         raise
 
 
+def _is_truthy_flag(val: Any) -> bool:
+    return str(val or "0").lower() in ("1", "true")
+
+
+def _has_readonly_descendant(node: dict[str, Any]) -> bool:
+    if _is_truthy_flag(node.get("ro")):
+        return True
+    return any(_has_readonly_descendant(c) for c in (node.get("children") or []))
+
+
+def _has_active_holders(disk: dict[str, Any]) -> bool:
+    """Returns True if any partition under disk has child DM/LVM/crypt/MD holders."""
+    for child in disk.get("children") or []:
+        if child.get("children"):
+            return True
+    return False
+
+
+def _validate_common_disk_safety(
+    disk: dict[str, Any],
+    installer_disks: set[str],
+    require_gpt: bool = False,
+) -> None:
+    """Applies common safety validation to both fresh and preservation target disks."""
+    path = disk.get("path") or ""
+    if disk.get("type") != "disk" or not path:
+        raise StorageGateError("STORAGE_INSPECTION_FAILED", f"Target device {path!r} is not a whole disk")
+    if path in installer_disks:
+        raise StorageGateError("INSTALL_MEDIA_SELECTED", f"Target disk {path} is installer media")
+    if _is_truthy_flag(disk.get("rm")) or (disk.get("tran") or "").lower() == "usb":
+        raise StorageGateError("TARGET_DISK_NOT_STABLE", f"Target disk {path} is removable/USB")
+    if _has_readonly_descendant(disk):
+        raise StorageGateError("TARGET_DISK_READ_ONLY", f"Target disk {path} or one of its partitions is read-only")
+    mounts = _collect_all_mountpoints(disk)
+    if mounts:
+        raise StorageGateError("NONCANONICAL_LAYOUT", f"Target disk {path} has mounted filesystems: {mounts}")
+    if _has_active_holders(disk):
+        raise StorageGateError("NONCANONICAL_LAYOUT", f"Target disk {path} has active DM/LVM/crypt holders")
+    disk_size = int(disk.get("size") or 0)
+    if disk_size < MIN_DISK_BYTES:
+        raise StorageGateError("TARGET_DISK_TOO_SMALL", f"Target disk {path} size {disk_size} < 64 GiB")
+    if require_gpt:
+        pttype = (disk.get("pttype") or "").lower()
+        if pttype != "gpt":
+            raise StorageGateError("NONCANONICAL_LAYOUT", f"Disk {path} must have GPT partition table (got {pttype!r})")
+
+
 def validate_canonical_layout(
     disk_realpath: str,
     certs_dev_path: str,
+    installer_disks: set[str] | None = None,
     runner: Callable[[list[str]], subprocess.CompletedProcess[str]] = _run_cmd,
-) -> int:
+) -> dict[int, tuple[int, int]]:
     lsblk_data = _run_lsblk_json(
-        ["-o", "NAME,KNAME,PATH,TYPE,PARTN,PARTTYPE,FSTYPE,LABEL,SIZE,MOUNTPOINTS,RO", disk_realpath],
+        ["-o", "NAME,KNAME,PATH,TYPE,SIZE,RM,RO,TRAN,PTTYPE,PARTN,PARTTYPE,FSTYPE,LABEL,MOUNTPOINTS", disk_realpath],
         runner,
     )
 
@@ -303,12 +351,7 @@ def validate_canonical_layout(
         raise StorageGateError("NONCANONICAL_LAYOUT", f"Expected 1 disk in lsblk output for {disk_realpath}")
     disk = disks[0]
 
-    if str(disk.get("ro") or "0").lower() in ("1", "true"):
-        raise StorageGateError("TARGET_DISK_READ_ONLY", f"Preservation target disk {disk_realpath} is read-only")
-
-    pttype = (disk.get("pttype") or "").lower()
-    if pttype and pttype != "gpt":
-        raise StorageGateError("NONCANONICAL_LAYOUT", f"Disk {disk_realpath} is not GPT (got {pttype!r})")
+    _validate_common_disk_safety(disk, installer_disks or set(), require_gpt=True)
 
     children = disk.get("children") or []
     if len(children) != 3 or any(c.get("type") != "part" for c in children):
@@ -319,11 +362,9 @@ def validate_canonical_layout(
 
     p1, p2, p3 = children[0], children[1], children[2]
     for idx, p in enumerate((p1, p2, p3), start=1):
-        if int(p.get("partn") or idx) != idx:
-            raise StorageGateError("NONCANONICAL_LAYOUT", f"Partition order mismatch at index {idx}")
-        mounts = [m for m in (p.get("mountpoints") or []) if m]
-        if mounts:
-            raise StorageGateError("NONCANONICAL_LAYOUT", f"Partition {p.get('path')} unexpectedly mounted at {mounts}")
+        raw_partn = p.get("partn")
+        if raw_partn is None or int(raw_partn) != idx:
+            raise StorageGateError("NONCANONICAL_LAYOUT", f"Missing or mismatched partition number at index {idx} (got {raw_partn!r})")
 
     if (p1.get("parttype") or "").lower() != EFI_PART_TYPE or (p1.get("fstype") or "").lower() != "vfat":
         raise StorageGateError("NONCANONICAL_LAYOUT", "Partition 1 must be vfat EFI System Partition")
@@ -348,6 +389,7 @@ def validate_canonical_layout(
     return discover_partition_geometry(
         disk_realpath,
         [(p1.get("path") or "", p1_size), (p2.get("path") or "", p2_size), (p3.get("path") or "", p3_size)],
+        disk_size_bytes=int(disk.get("size") or 0),
         runner=runner,
     )
 
@@ -355,6 +397,7 @@ def validate_canonical_layout(
 def discover_partition_geometry(
     disk_realpath: str,
     expected_partitions: list[tuple[str, int]],
+    disk_size_bytes: int = 0,
     runner: Callable[[list[str]], subprocess.CompletedProcess[str]] = _run_cmd,
 ) -> dict[int, tuple[int, int]]:
     """
@@ -400,6 +443,12 @@ def discover_partition_geometry(
             )
         geometry[idx] = (offset_bytes, size_bytes)
         prev_end = offset_bytes + size_bytes
+
+    if disk_size_bytes > 0 and prev_end > disk_size_bytes:
+        raise StorageGateError(
+            "NONCANONICAL_LAYOUT",
+            f"Partition geometry end {prev_end} exceeds disk size {disk_size_bytes}",
+        )
 
     return geometry
 
@@ -485,9 +534,89 @@ def select_fresh_target_disk(
         raise StorageGateError("NO_ELIGIBLE_INSTALL_DISK", "No eligible internal disk found for fresh installation")
 
     disk = eligible[0]
+    _validate_common_disk_safety(disk, installer_disks, require_gpt=False)
     if not force_fresh:
         check_suspected_damaged_factory_layout(disk)
     return disk
+
+
+def _validate_permitted_keys(by_id: dict[str, dict[str, Any]], permitted_keys: dict[str, set[str]]) -> None:
+    for action_id, allowed in permitted_keys.items():
+        unknown = sorted(set(by_id[action_id]) - allowed)
+        if unknown:
+            raise StorageGateError("STORAGE_TEMPLATE_INVALID", f"Action {action_id} has disallowed keys: {unknown}")
+
+
+def _validate_common_format_and_mount_actions(by_id: dict[str, dict[str, Any]]) -> None:
+    fmt_esp, fmt_root = by_id["format-esp"], by_id["format-root"]
+    if fmt_esp.get("type") != "format" or fmt_esp.get("volume") != "part-esp" or fmt_esp.get("fstype") != "fat32" or fmt_esp.get("preserve") is not False:
+        raise StorageGateError("STORAGE_TEMPLATE_INVALID", "Invalid format-esp definition")
+    if fmt_root.get("type") != "format" or fmt_root.get("volume") != "part-root" or fmt_root.get("fstype") != "ext4" or fmt_root.get("preserve") is not False:
+        raise StorageGateError("STORAGE_TEMPLATE_INVALID", "Invalid format-root definition")
+
+    mnt_root, mnt_esp = by_id["mount-root"], by_id["mount-esp"]
+    if mnt_root.get("type") != "mount" or mnt_root.get("device") != "format-root" or mnt_root.get("path") != "/":
+        raise StorageGateError("STORAGE_TEMPLATE_INVALID", "Invalid mount-root definition")
+    if mnt_esp.get("type") != "mount" or mnt_esp.get("device") != "format-esp" or mnt_esp.get("path") != "/boot/efi":
+        raise StorageGateError("STORAGE_TEMPLATE_INVALID", "Invalid mount-esp definition")
+
+
+def _validate_fresh_config_graph(
+    cfg: list[Any],
+    by_id: dict[str, dict[str, Any]],
+    root_size_bytes: int,
+) -> None:
+    """Strictly validates the fresh Curtin operation graph: 1 disk, 3 partitions, expected format/mount refs."""
+    if any(not isinstance(item, dict) for item in cfg):
+        raise StorageGateError("STORAGE_TEMPLATE_INVALID", "Fresh template contains non-mapping action")
+
+    extra = sorted(set(by_id) - REQUIRED_FRESH_IDS)
+    if extra:
+        raise StorageGateError("STORAGE_TEMPLATE_INVALID", f"Fresh template contains unexpected actions: {extra}")
+
+    for item in cfg:
+        if item.get("type") == "mount" and (item.get("device") in ("part-certs", "format-certs") or item.get("path") == "/etc/olg/factory"):
+            raise StorageGateError("STORAGE_TEMPLATE_INVALID", f"Fresh template must not mount OLG_CERTS ({item.get('id')})")
+
+    permitted_keys: dict[str, set[str]] = {
+        "disk-target": {"id", "type", "match", "ptable", "wipe", "preserve", "grub_device"},
+        "part-esp": {"id", "type", "device", "number", "size", "flag", "grub_device", "preserve"},
+        "part-root": {"id", "type", "device", "number", "size", "preserve"},
+        "part-certs": {"id", "type", "device", "number", "size", "preserve"},
+        "format-esp": {"id", "type", "volume", "fstype", "preserve"},
+        "format-root": {"id", "type", "volume", "fstype", "preserve"},
+        "format-certs": {"id", "type", "volume", "fstype", "label", "preserve"},
+        "mount-root": {"id", "type", "device", "path", "options"},
+        "mount-esp": {"id", "type", "device", "path", "options"},
+    }
+    _validate_permitted_keys(by_id, permitted_keys)
+
+    disk = by_id["disk-target"]
+    if disk.get("type") != "disk" or disk.get("ptable") != "gpt" or disk.get("preserve") is not False or not disk.get("wipe"):
+        raise StorageGateError("STORAGE_TEMPLATE_INVALID", "Fresh disk-target must be GPT with wipe and preserve: false")
+
+    expected_sizes = {1: "512M", 2: str(root_size_bytes), 3: "32M"}
+    for idx, part_id in ((1, "part-esp"), (2, "part-root"), (3, "part-certs")):
+        part = by_id[part_id]
+        if (
+            part.get("type") != "partition"
+            or part.get("device") != "disk-target"
+            or part.get("number") != idx
+            or part.get("preserve") is not False
+            or str(part.get("size")) != expected_sizes[idx]
+        ):
+            raise StorageGateError("STORAGE_TEMPLATE_INVALID", f"Invalid fresh partition definition for {part_id}")
+
+    _validate_common_format_and_mount_actions(by_id)
+    fmt_certs = by_id["format-certs"]
+    if (
+        fmt_certs.get("type") != "format"
+        or fmt_certs.get("volume") != "part-certs"
+        or fmt_certs.get("fstype") != "ext4"
+        or fmt_certs.get("label") != "OLG_CERTS"
+        or fmt_certs.get("preserve") is not False
+    ):
+        raise StorageGateError("STORAGE_TEMPLATE_INVALID", "Invalid format-certs definition")
 
 
 def _validate_preserve_config_graph(
@@ -522,10 +651,7 @@ def _validate_preserve_config_graph(
         "mount-root": {"id", "type", "device", "path", "options"},
         "mount-esp": {"id", "type", "device", "path", "options"},
     }
-    for action_id, allowed in permitted_keys.items():
-        unknown = sorted(set(by_id[action_id]) - allowed)
-        if unknown:
-            raise StorageGateError("STORAGE_TEMPLATE_INVALID", f"Action {action_id} has disallowed keys: {unknown}")
+    _validate_permitted_keys(by_id, permitted_keys)
 
     disk = by_id["disk-target"]
     if disk.get("type") != "disk" or disk.get("ptable") != "gpt" or disk.get("preserve") is not True:
@@ -547,17 +673,7 @@ def _validate_preserve_config_graph(
                 f"Preservation {part_id} geometry mismatch (got offset={part.get('offset')}, size={part.get('size')})",
             )
 
-    fmt_esp, fmt_root = by_id["format-esp"], by_id["format-root"]
-    if fmt_esp.get("type") != "format" or fmt_esp.get("volume") != "part-esp" or fmt_esp.get("fstype") != "fat32" or fmt_esp.get("preserve") is not False:
-        raise StorageGateError("STORAGE_TEMPLATE_INVALID", "Invalid format-esp definition")
-    if fmt_root.get("type") != "format" or fmt_root.get("volume") != "part-root" or fmt_root.get("fstype") != "ext4" or fmt_root.get("preserve") is not False:
-        raise StorageGateError("STORAGE_TEMPLATE_INVALID", "Invalid format-root definition")
-
-    mnt_root, mnt_esp = by_id["mount-root"], by_id["mount-esp"]
-    if mnt_root.get("type") != "mount" or mnt_root.get("device") != "format-root" or mnt_root.get("path") != "/":
-        raise StorageGateError("STORAGE_TEMPLATE_INVALID", "Invalid mount-root definition")
-    if mnt_esp.get("type") != "mount" or mnt_esp.get("device") != "format-esp" or mnt_esp.get("path") != "/boot/efi":
-        raise StorageGateError("STORAGE_TEMPLATE_INVALID", "Invalid mount-esp definition")
+    _validate_common_format_and_mount_actions(by_id)
 
 
 def validate_and_render_template(
@@ -595,7 +711,23 @@ def validate_and_render_template(
     except Exception as exc:
         raise StorageGateError("STORAGE_TEMPLATE_INVALID", f"Invalid Curtin YAML in {template_path}: {exc}") from exc
 
-    cfg = (doc or {}).get("storage", {}).get("config")
+    if not isinstance(doc, dict) or set(doc.keys()) != {"storage"} or not isinstance(doc.get("storage"), dict):
+        raise StorageGateError("STORAGE_TEMPLATE_INVALID", f"Template {template_path} must define only top-level storage mapping")
+
+    storage_obj = doc["storage"]
+    allowed_storage_keys = {"version", "swap", "config"}
+    disallowed_storage_keys = sorted(set(storage_obj.keys()) - allowed_storage_keys)
+    if disallowed_storage_keys:
+        raise StorageGateError(
+            "STORAGE_TEMPLATE_INVALID",
+            f"Template {template_path} contains disallowed storage directives: {disallowed_storage_keys}",
+        )
+    if storage_obj.get("version") != 2:
+        raise StorageGateError("STORAGE_TEMPLATE_INVALID", f"Template {template_path} requires storage.version == 2")
+    if storage_obj.get("swap") != {"size": 0}:
+        raise StorageGateError("STORAGE_TEMPLATE_INVALID", f"Template {template_path} requires storage.swap == {{size: 0}}")
+
+    cfg = storage_obj.get("config")
     if not isinstance(cfg, list):
         raise StorageGateError("STORAGE_TEMPLATE_INVALID", f"Template {template_path} missing storage.config list")
 
@@ -627,8 +759,8 @@ def validate_and_render_template(
         raise StorageGateError("STORAGE_TEMPLATE_INVALID", "Rendered disk serial differs from selected disk serial")
 
     if mode == "fresh":
-        if by_id["disk-target"].get("preserve") is not False or not by_id["disk-target"].get("wipe"):
-            raise StorageGateError("STORAGE_TEMPLATE_INVALID", "Fresh template must wipe disk-target with preserve: false")
+        assert root_size_bytes is not None
+        _validate_fresh_config_graph(cfg, by_id, root_size_bytes)
     else:
         assert preserve_geometry is not None
         _validate_preserve_config_graph(cfg, by_id, preserve_geometry)
@@ -698,7 +830,9 @@ def run_storage_gate(
 
         target_by_id = resolve_stable_disk_by_id(parent_disk, by_id_dir=by_id_dir, realpath_fn=realpath_fn)
         match_key, match_value = resolve_unique_disk_match(parent_disk, runner=runner)
-        preserve_geometry = validate_canonical_layout(parent_disk, certs_dev, runner=runner)
+        preserve_geometry = validate_canonical_layout(
+            parent_disk, certs_dev, installer_disks=installer_disks, runner=runner
+        )
         rendered = validate_and_render_template(
             preserve_template, "preserve", match_key, match_value, None, preserve_geometry=preserve_geometry
         )

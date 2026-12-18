@@ -23,6 +23,34 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
+if [ -z "$TARGET_ROOT" ] && [ "$NO_REBOOT" = "true" ] && [ "${OLG_ALLOW_LIVE_NO_REBOOT:-false}" != "true" ]; then
+  echo "ERROR: --no-reboot on a live host requires OLG_ALLOW_LIVE_NO_REBOOT=true (maintenance/test use only)." >&2
+  exit 2
+fi
+
+# 1. Establish reset-in-progress / reboot-required marker BEFORE modifying any files.
+mkdir -p "${TARGET_ROOT}/run/olg"
+printf 'factory-reset\n' > "${TARGET_ROOT}/run/olg/reboot-required"
+
+# 2. Serialize against startup_node.sh orchestrator execution.
+exec 9>"${TARGET_ROOT}/run/olg/orchestrator.lock"
+if command -v flock >/dev/null 2>&1; then
+  flock -x 9
+fi
+
+# 3. Quiesce credential-consuming services before deleting operational state.
+if [ -z "$TARGET_ROOT" ]; then
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl stop olg-orchestrator >/dev/null 2>&1 || true
+  fi
+  COMPOSE_FILE="${OLG_RESET_COMPOSE_FILE:-/opt/olg/docker-compose.yml}"
+  if [ -f "$COMPOSE_FILE" ] && command -v docker >/dev/null 2>&1; then
+    docker compose -f "$COMPOSE_FILE" stop ucentral-client >/dev/null 2>&1 || true
+    docker compose -f "$COMPOSE_FILE" kill ucentral-client >/dev/null 2>&1 || true
+  fi
+fi
+
+# 4. Clear mutable operational state while preserving /etc/olg/factory and /usr/share/olg/pki2.
 rm -rf "${TARGET_ROOT}/etc/olg/device-certs"/*
 rm -rf "${TARGET_ROOT}/etc/olg/client"/*
 rm -f  "${TARGET_ROOT}/etc/olg/discovery.state.json"
@@ -30,13 +58,14 @@ rm -f  "${TARGET_ROOT}/etc/olg/credential-generation.json"
 rm -f  "${TARGET_ROOT}/etc/ucentral/interface_map.json"
 rm -f  "${TARGET_ROOT}/run/olg/factory-verification.json"
 
-mkdir -p "${TARGET_ROOT}/run/olg"
-printf 'factory-reset\n' > "${TARGET_ROOT}/run/olg/reboot-required"
-
 echo "OLG operational state cleared; /etc/olg/factory preserved. Full system reboot is required."
 if [ -z "$TARGET_ROOT" ] && [ "$NO_REBOOT" != "true" ]; then
-  if command -v systemctl >/dev/null 2>&1; then
-    exec systemctl reboot
+  if command -v systemctl >/dev/null 2>&1 && systemctl reboot; then
+    exit 0
   fi
-  exec reboot
+  if command -v reboot >/dev/null 2>&1 && reboot; then
+    exit 0
+  fi
+  echo "ERROR: Reboot failed after factory reset; /run/olg/reboot-required remains set to block startup." >&2
+  exit 1
 fi

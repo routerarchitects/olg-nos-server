@@ -79,14 +79,20 @@ EOF
 chmod +x "$MOCK_BIN_DIR/docker"
 export PATH="$MOCK_BIN_DIR:$PATH"
 
-cat <<'EOF' > "$TMP_DIR/pki2_ok"
+cat <<EOF > "$TMP_DIR/pki2_ok"
 #!/usr/bin/env bash
+echo "\$*" > "$TMP_DIR/pki2_args.log"
 echo '{"serial":"089798eeb450","hardware_verified":true}'
 EOF
 chmod +x "$TMP_DIR/pki2_ok"
 
-serial=$(pki2_verify_factory "$TMP_DIR/pki2_ok" "$TMP_DIR/pki2.json" "0000:02:00.0" "$TMP_DIR/iface.json")
+serial=$(pki2_verify_factory "$TMP_DIR/pki2_ok" "$TMP_DIR/pki2.json" "0000:02:00.0" "$TMP_DIR/iface.json" "$TMP_DIR/mfg.pub" "$TMP_DIR/custom_factory")
 assert_eq "$serial" "089798eeb450" "pki2_verify_factory should return serial"
+grep -q -- "--factory-dir $TMP_DIR/custom_factory" "$TMP_DIR/pki2_args.log"
+if grep -q 'PKI2_FACTORY_DIR:-' "$REPO_ROOT/scripts/startup_node.sh"; then
+  echo "FAIL: startup_node.sh must not allow PKI2_FACTORY_DIR production override" >&2
+  exit 1
+fi
 
 if ! pki2_should_write_interface_map "true"; then
   echo "FAIL: verified PKI2 should allow writing interface_map.json" >&2
@@ -284,11 +290,12 @@ if MOCK_BLKID_LABEL="WRONG_LABEL" pki2_verify_factory_mount "$FACTORY_MNT" 2>/de
   exit 1
 fi
 
-# 9. reset_appliance.sh preserves /etc/olg/factory and manufacturing_root.pub while clearing operational state
+# 9. reset_appliance.sh preserves /etc/olg/factory and /usr/share/olg/pki2/* while clearing operational state
 RESET_ROOT="$TMP_DIR/reset_root"
-mkdir -p "$RESET_ROOT/etc/olg/factory" "$RESET_ROOT/etc/olg/ca-bundle" "$RESET_ROOT/etc/olg/device-certs" "$RESET_ROOT/etc/olg/client" "$RESET_ROOT/etc/ucentral" "$RESET_ROOT/run/olg"
+mkdir -p "$RESET_ROOT/etc/olg/factory" "$RESET_ROOT/usr/share/olg/pki2" "$RESET_ROOT/etc/olg/device-certs" "$RESET_ROOT/etc/olg/client" "$RESET_ROOT/etc/ucentral" "$RESET_ROOT/run/olg"
 printf 'birth-cert' > "$RESET_ROOT/etc/olg/factory/birth.crt"
-printf 'mfg-pub' > "$RESET_ROOT/etc/olg/ca-bundle/manufacturing_root.pub"
+printf 'mfg-pub' > "$RESET_ROOT/usr/share/olg/pki2/manufacturing_root.pub"
+printf '{"est_url":"https://est.example.com"}\n' > "$RESET_ROOT/usr/share/olg/pki2/config.json"
 printf 'op-cert' > "$RESET_ROOT/etc/olg/device-certs/operational.pem"
 printf 'client-cfg' > "$RESET_ROOT/etc/olg/client/config.json"
 printf '{}' > "$RESET_ROOT/etc/ucentral/interface_map.json"
@@ -296,9 +303,21 @@ printf '{}' > "$RESET_ROOT/run/olg/factory-verification.json"
 
 bash "$REPO_ROOT/scripts/reset_appliance.sh" --target-root "$RESET_ROOT" --no-reboot >/dev/null
 assert_eq "$(cat "$RESET_ROOT/etc/olg/factory/birth.crt")" "birth-cert" "reset must preserve birth.crt"
-assert_eq "$(cat "$RESET_ROOT/etc/olg/ca-bundle/manufacturing_root.pub")" "mfg-pub" "reset must preserve manufacturing_root.pub"
+assert_eq "$(cat "$RESET_ROOT/usr/share/olg/pki2/manufacturing_root.pub")" "mfg-pub" "reset must preserve /usr/share/olg/pki2/manufacturing_root.pub"
+if [ ! -f "$RESET_ROOT/usr/share/olg/pki2/config.json" ]; then
+  echo "FAIL: reset must preserve /usr/share/olg/pki2/config.json" >&2
+  exit 1
+fi
 if [ ! -f "$RESET_ROOT/run/olg/reboot-required" ]; then
   echo "FAIL: reset_appliance.sh must create /run/olg/reboot-required" >&2
+  exit 1
+fi
+if bash "$REPO_ROOT/scripts/reset_appliance.sh" --no-reboot 2>/dev/null; then
+  echo "FAIL: live --no-reboot without OLG_ALLOW_LIVE_NO_REBOOT=true must be rejected" >&2
+  exit 1
+fi
+if ! grep -q "orchestrator.lock" "$REPO_ROOT/scripts/startup_node.sh" || ! grep -q "orchestrator.lock" "$REPO_ROOT/scripts/reset_appliance.sh"; then
+  echo "FAIL: reset_appliance.sh and startup_node.sh must serialize via /run/olg/orchestrator.lock" >&2
   exit 1
 fi
 if [ -e "$RESET_ROOT/etc/olg/device-certs/operational.pem" ] || [ -e "$RESET_ROOT/etc/olg/client/config.json" ] || [ -e "$RESET_ROOT/etc/ucentral/interface_map.json" ]; then
@@ -340,13 +359,53 @@ if [[ "$*" == *"ps -q --status running ucentral-client"* ]]; then
 fi
 EOF
 chmod +x "$MOCK_BIN_DIR/docker"
-if pki2_stop_ucentral_client "$COMPOSE_FILE" 2>/dev/null; then
-  echo "FAIL: T39 must fail closed if ucentral-client remains active after stop" >&2
+set +e
+PKI2_STOP_RETRY_DELAY=0 pki2_stop_ucentral_client "$COMPOSE_FILE" 2>/dev/null
+rc=$?
+set -e
+assert_eq "$rc" "1" "T39 active ucentral-client after retries must return 1"
+
+# Status query failure (docker compose ps fails) must return 2 (distinct from confirmed inactivity)
+cat <<'EOF' > "$MOCK_BIN_DIR/docker"
+#!/usr/bin/env bash
+if [[ "$*" == *"ps -q --status running ucentral-client"* ]]; then
+  exit 1
+fi
+EOF
+chmod +x "$MOCK_BIN_DIR/docker"
+set +e
+PKI2_STOP_RETRY_DELAY=0 pki2_stop_ucentral_client "$COMPOSE_FILE" 2>/dev/null
+rc=$?
+set -e
+assert_eq "$rc" "2" "T39 status query failure must return 2 instead of treating state as stopped"
+
+# Bounded retry succeeds when container stops on second attempt
+ATTEMPT_FILE="$TMP_DIR/stop_attempts"
+echo "0" > "$ATTEMPT_FILE"
+cat <<EOF > "$MOCK_BIN_DIR/docker"
+#!/usr/bin/env bash
+if [[ "\$*" == *"ps -q --status running ucentral-client"* ]]; then
+  n=\$(cat "$ATTEMPT_FILE")
+  n=\$((n + 1))
+  echo "\$n" > "$ATTEMPT_FILE"
+  if [ "\$n" -lt 2 ]; then
+    echo "running-first-attempt"
+  fi
+fi
+EOF
+chmod +x "$MOCK_BIN_DIR/docker"
+if ! PKI2_STOP_RETRY_DELAY=0 pki2_stop_ucentral_client "$COMPOSE_FILE" 2>/dev/null; then
+  echo "FAIL: bounded retry should succeed when container stops on attempt 2" >&2
   exit 1
 fi
 
 if ! grep -q "restart: on-failure" "$REPO_ROOT/config/docker-compose.yml"; then
   echo "FAIL: T40 ucentral-client must use restart: on-failure" >&2
+  exit 1
+fi
+
+if ! grep -q 'CLOUD_ISOLATION_FAILED="true"' "$REPO_ROOT/scripts/startup_node.sh"; then
+  echo "FAIL: startup_node.sh must continue VyOS init on isolation failure" >&2
   exit 1
 fi
 

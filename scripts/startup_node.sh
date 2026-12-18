@@ -27,6 +27,13 @@ if [ "${EUID:-$(id -u)}" -ne 0 ]; then
   exit 1
 fi
 
+mkdir -p /run/olg
+exec 9>"/run/olg/orchestrator.lock"
+if command -v flock >/dev/null 2>&1 && ! flock -n 9; then
+  log_error "FATAL: Another orchestrator or factory reset operation holds /run/olg/orchestrator.lock."
+  exit 1
+fi
+
 if [ -f "/run/olg/reboot-required" ]; then
   log_error "FATAL: Factory reset requires a full system reboot before restarting startup_node.sh."
   exit 1
@@ -825,7 +832,7 @@ PKI2_BIN=$(pki2_find_client_bin "$TOOLS_DIR/pki2_client" "$BASE_DIR/tools/pki2_c
 PKI2_VERIFIED="false"
 
 # Ensure ucentral-client is not running prior to PKI 2.0 factory identity verification
-pki2_stop_ucentral_client "$OPT_OLG_DIR/docker-compose.yml" || true
+pki2_stop_ucentral_client "$OPT_OLG_DIR/docker-compose.yml" || log_warn "Pre-verification ucentral-client stop did not confirm isolation; continuing startup."
 
 # Ensure device-certs directory is accessible (0755 root:root)
 chmod 0755 "$DEVICE_CERTS_DIR" 2>/dev/null || true
@@ -851,12 +858,13 @@ mkdir -p /etc/ucentral
 INTERFACE_MAP_FILE="/etc/ucentral/interface_map.json"
 
 SYS_SERIAL=""
+PKI2_FACTORY_DIR="/etc/olg/factory"
 if ! pki2_validate_runtime_config "$PKI2_BIN" "$PKI2_CONFIG_FILE"; then
   SYS_SERIAL=""
-elif ! pki2_verify_factory_mount "${PKI2_FACTORY_DIR:-/etc/olg/factory}"; then
+elif ! pki2_verify_factory_mount "$PKI2_FACTORY_DIR"; then
   log_error "PKI 2.0 OLG_CERTS mount verification failed; blocking cloud onboarding."
   SYS_SERIAL=""
-elif SYS_SERIAL=$(pki2_verify_factory "$PKI2_BIN" "$PKI2_CONFIG_FILE" "${WAN_PCI:-}" "$INTERFACE_MAP_FILE" "$PKI2_MFG_PUBKEY"); then
+elif SYS_SERIAL=$(pki2_verify_factory "$PKI2_BIN" "$PKI2_CONFIG_FILE" "${WAN_PCI:-}" "$INTERFACE_MAP_FILE" "$PKI2_MFG_PUBKEY" "$PKI2_FACTORY_DIR"); then
   PKI2_VERIFIED="true"
 else
   SYS_SERIAL=""
@@ -1032,7 +1040,11 @@ if ! "$KV_INIT_BIN" \
 fi
 log_info "VyOS declarative state seeded into NATS KV [OK]."
 
-pki2_apply_ucentral_lifecycle "$OPT_OLG_DIR/docker-compose.yml" "$PKI2_VERIFIED"
+CLOUD_ISOLATION_FAILED="false"
+if ! pki2_apply_ucentral_lifecycle "$OPT_OLG_DIR/docker-compose.yml" "$PKI2_VERIFIED"; then
+  CLOUD_ISOLATION_FAILED="true"
+  log_error "ISOLATION_FAILURE: Failed to isolate ucentral-client; continuing local VyOS initialization."
+fi
 
 # ------------------------------------------------------------------------------
 # Phase 8: Idempotent VFIO PCI Driver Binding for WAN Controller
@@ -1373,6 +1385,11 @@ if [ "$CONNECTED" = "true" ]; then
   log_info "VyOS management gateway (192.168.254.1) is reachable [OK]."
 else
   log_error "VyOS management gateway (192.168.254.1) failed to become reachable within ${MAX_WAIT_SECS}s. Aborting with failure."
+  exit 1
+fi
+
+if [ "$CLOUD_ISOLATION_FAILED" = "true" ]; then
+  log_error "ISOLATION_FAILURE: VyOS local routing is operational, but ucentral-client isolation failed."
   exit 1
 fi
 

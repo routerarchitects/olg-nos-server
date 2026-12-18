@@ -26,23 +26,60 @@ pki2_validate_runtime_config() {
   return 0
 }
 
-# pki2_stop_ucentral_client <compose_file>
+# pki2_stop_ucentral_client <compose_file> [max_attempts]
+# Stops ucentral-client with bounded retries and confirms inactivity without ignoring status query errors.
+# Returns:
+#   0 -> confirmed inactive
+#   1 -> stop failed or container remained active
+#   2 -> status query failed (unknown container state)
 pki2_stop_ucentral_client() {
   local compose_file="${1:-}"
+  local max_attempts="${2:-3}"
+  local retry_delay="${PKI2_STOP_RETRY_DELAY:-1}"
+
   if [ -z "$compose_file" ] || [ ! -f "$compose_file" ]; then
-    log_error "Cannot stop ucentral-client: compose file '${compose_file:-<empty>}' is missing; failing closed."
+    log_error "ISOLATION_FAILURE: Cannot stop ucentral-client; compose file '${compose_file:-<empty>}' is missing."
     return 1
   fi
-  if ! docker compose -f "$compose_file" stop ucentral-client; then
-    log_error "Failed to stop ucentral-client via '$compose_file'; failing closed."
-    return 1
+
+  local attempt=1 stop_rc=0 ps_rc=0 running_id="" last_err="stop_failed"
+  while [ "$attempt" -le "$max_attempts" ]; do
+    stop_rc=0
+    docker compose -f "$compose_file" stop ucentral-client >/dev/null 2>&1 || stop_rc=$?
+    if [ "$stop_rc" -ne 0 ] && [ "$attempt" -gt 1 ]; then
+      docker compose -f "$compose_file" kill ucentral-client >/dev/null 2>&1 || true
+    fi
+
+    ps_rc=0
+    running_id=$(docker compose -f "$compose_file" ps -q --status running ucentral-client 2>/dev/null) || ps_rc=$?
+
+    if [ "$ps_rc" -eq 0 ] && [ -z "$running_id" ]; then
+      return 0
+    fi
+
+    if [ "$ps_rc" -ne 0 ]; then
+      last_err="status_query_failed"
+      log_error "ucentral-client status query failed (attempt $attempt/$max_attempts, exit $ps_rc)."
+    elif [ -n "$running_id" ]; then
+      last_err="still_running"
+      log_error "ucentral-client ($running_id) still active after stop (attempt $attempt/$max_attempts)."
+      docker compose -f "$compose_file" kill ucentral-client >/dev/null 2>&1 || true
+    else
+      last_err="stop_failed"
+    fi
+
+    if [ "$attempt" -lt "$max_attempts" ] && [ "$retry_delay" != "0" ]; then
+      sleep "$retry_delay"
+    fi
+    attempt=$((attempt + 1))
+  done
+
+  if [ "$last_err" = "status_query_failed" ]; then
+    log_error "ISOLATION_FAILURE: Unable to verify ucentral-client inactivity after $max_attempts attempts (status query failed)."
+    return 2
   fi
-  local running_id
-  running_id=$(docker compose -f "$compose_file" ps -q --status running ucentral-client 2>/dev/null || true)
-  if [ -n "$running_id" ]; then
-    log_error "ucentral-client ($running_id) remained active after stop; failing closed."
-    return 1
-  fi
+  log_error "ISOLATION_FAILURE: Failed to stop ucentral-client via '$compose_file' after $max_attempts attempts."
+  return 1
 }
 
 # pki2_check_image_compatibility <image_details_json>
@@ -73,7 +110,7 @@ pki2_find_client_bin() {
   return 1
 }
 
-# pki2_verify_factory <bin_path> <config_file> <wan_pci> <interface_map_file> [mfg_pubkey]
+# pki2_verify_factory <bin_path> <config_file> <wan_pci> <interface_map_file> [mfg_pubkey] [factory_dir]
 # Prints the verified factory serial to stdout on success. Returns 1 on failure.
 pki2_verify_factory() {
   local bin_path="${1:-}"
@@ -81,6 +118,7 @@ pki2_verify_factory() {
   local wan_pci="${3:-}"
   local iface_map="${4:-}"
   local mfg_pubkey="${5:-/usr/share/olg/pki2/manufacturing_root.pub}"
+  local factory_dir="${6:-/etc/olg/factory}"
 
   if [ -z "$bin_path" ] || [ ! -x "$bin_path" ]; then
     log_error "PKI 2.0 pki2_client binary was not found; blocking cloud onboarding."
@@ -90,7 +128,7 @@ pki2_verify_factory() {
   log_info "Running PKI 2.0 factory identity verification via $bin_path..." >&2
   local err_file out_json err_msg serial
   err_file=$(mktemp)
-  if out_json=$("$bin_path" --mode verify-factory --host-config "$cfg_file" --manufacturing-pubkey "$mfg_pubkey" --wan-pci "$wan_pci" --interface-map "$iface_map" --output json 2>"$err_file"); then
+  if out_json=$("$bin_path" --mode verify-factory --factory-dir "$factory_dir" --host-config "$cfg_file" --manufacturing-pubkey "$mfg_pubkey" --wan-pci "$wan_pci" --interface-map "$iface_map" --output json 2>"$err_file"); then
     rm -f "$err_file"
     serial=$(jq -r '.serial // empty' <<< "$out_json" 2>/dev/null || true)
     if [ -n "$serial" ]; then
