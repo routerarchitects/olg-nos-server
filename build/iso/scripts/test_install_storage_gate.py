@@ -419,6 +419,11 @@ class RevisedPhase3StoragePreflightTests(unittest.TestCase):
         key, val = gate.resolve_unique_disk_match("/dev/nvme0n1", runner=unique_runner)
         self.assertEqual((key, val), ("serial", "WDC_UNIQUE_1"))
 
+        # 5. Serial containing YAML escape sequence that alters parsed value -> STORAGE_TEMPLATE_INVALID
+        with self.assertRaises(gate.StorageGateError) as ctx_esc:
+            gate.validate_and_render_template(self.fresh_tpl, "fresh", "serial", r"WDC\n123", 64 * gate.GIB)
+        self.assertEqual(ctx_esc.exception.code, "STORAGE_TEMPLATE_INVALID")
+
     def test_preserve_graph_validation_blocks_wipes_resizes_and_rogue_actions(self) -> None:
         geom = {
             1: (2048 * 512, 512 * gate.MIB),

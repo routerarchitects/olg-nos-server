@@ -623,6 +623,8 @@ def validate_and_render_template(
         or _has_glob_metacharacters(match_cfg["serial"])
     ):
         raise StorageGateError("STORAGE_TEMPLATE_INVALID", "disk-target must define exact non-glob match.serial")
+    if match_cfg["serial"] != match_value:
+        raise StorageGateError("STORAGE_TEMPLATE_INVALID", "Rendered disk serial differs from selected disk serial")
 
     if mode == "fresh":
         if by_id["disk-target"].get("preserve") is not False or not by_id["disk-target"].get("wipe"):
@@ -631,7 +633,7 @@ def validate_and_render_template(
         assert preserve_geometry is not None
         _validate_preserve_config_graph(cfg, by_id, preserve_geometry)
 
-    return raw
+    return yaml.safe_dump(doc, sort_keys=False)
 
 
 def inject_autoinstall(autoinstall_path: Path, rendered_storage_yaml: str) -> None:
