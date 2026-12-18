@@ -408,8 +408,8 @@ if ! grep -q "restart: on-failure" "$REPO_ROOT/config/docker-compose.yml"; then
   exit 1
 fi
 
-if ! grep -q 'CLOUD_ISOLATION_FAILED="true"' "$REPO_ROOT/scripts/startup_node.sh"; then
-  echo "FAIL: startup_node.sh must continue VyOS init on isolation failure" >&2
+if grep -q 'CLOUD_ISOLATION_FAILED' "$REPO_ROOT/scripts/startup_node.sh" || grep -q 'Pre-verification ucentral-client stop did not confirm isolation' "$REPO_ROOT/scripts/startup_node.sh"; then
+  echo "FAIL: startup_node.sh must fail closed immediately on ucentral-client isolation failure" >&2
   exit 1
 fi
 
