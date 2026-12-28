@@ -920,16 +920,15 @@ func runDurableEnrollStep(
 		return nil, pending, err
 	}
 
-	serverRoots := x509.NewCertPool()
-	for _, c := range birthCA.Certificates {
-		serverRoots.AddCert(c)
-	}
+	// Share the exact same strict EST server TLS trust policy (birth.ca only) as manual CLI enrollment.
+	serverRoots := buildESTServerTrustPool(birthCA)
 	if opts.ExtraRootCAs != nil {
 		serverRoots = opts.ExtraRootCAs
 	}
 
 	httpClient := &http.Client{
-		Timeout: opts.HTTPTimeout,
+		Timeout:       opts.HTTPTimeout,
+		CheckRedirect: rejectHTTPRedirect,
 		Transport: &http.Transport{
 			TLSClientConfig: &tls.Config{
 				MinVersion:   tls.VersionTLS12,

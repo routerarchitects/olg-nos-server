@@ -622,4 +622,28 @@ if command -v flock >/dev/null 2>&1; then
   wait "$WORKER_PID" 2>/dev/null || true
 fi
 
+# 17. Verify build.sh production URL label check allows /v1/devices and rejects non-prod host labels
+eval "$(awk '/^  _pki2_is_nonprod_host\(\)/{flag=1} flag{print} flag && /^  \}$/{exit}' "$REPO_ROOT/build.sh")"
+for good_url in \
+  "https://discovery.production.openlan.example/v1/devices" \
+  "https://openwifi3.routerarchitects.com:4443/v1/devices" \
+  "https://device-est.production.example/.well-known/est"; do
+  if _pki2_is_nonprod_host "$good_url"; then
+    echo "FAIL: production URL wrongly rejected as non-prod: $good_url" >&2
+    exit 1
+  fi
+done
+for bad_url in \
+  "https://discovery.qa.openlan.example/v1/devices" \
+  "https://dev.openlan.example/v1/devices" \
+  "https://staging.openlan.example/v1/devices" \
+  "https://localhost:4443/v1/devices" \
+  "https://127.0.0.1:4443/v1/devices" \
+  "https://[::1]:4443/v1/devices"; do
+  if ! _pki2_is_nonprod_host "$bad_url"; then
+    echo "FAIL: non-prod URL wrongly allowed in production: $bad_url" >&2
+    exit 1
+  fi
+done
+
 echo "PASS: pki2_startup_test.sh"

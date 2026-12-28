@@ -405,6 +405,9 @@ func StepDiscoveryFSM(ctx context.Context, opts DiscoveryOptions, rec *Discovery
 			// bypassing the DHCP relay): retain the active DHCP candidate, health monitoring,
 			// and OFFLINE timer without config rewrite, restart, or CDS lookup.
 		} else if ipChanged || opt138 != rec.LastLeaseOption138 || opt224 != rec.LastLeaseOption224 {
+			if activeIsDHCP && ipChanged {
+				next.PendingClear = true
+			}
 			next.LastLeaseOption138 = opt138
 			next.LastLeaseOption224 = opt224
 			next.AttemptedCandidates = nil
@@ -623,12 +626,12 @@ func queryCDSWithOperationalMTLS(ctx context.Context, opts DiscoveryOptions, ser
 	if err != nil {
 		return "", fmt.Errorf("load operational keypair for CDS: %w", err)
 	}
-	caPath := opts.OperationalCAPath
-	if strings.TrimSpace(caPath) == "" {
-		caPath = filepath.Join(opts.DeviceCertsDir, "operational.ca")
-	}
 	roots := opts.ExtraRootCAs
 	if roots == nil {
+		caPath, err := resolveCDSServerTrustPath(opts.OperationalCAPath, opts.DeviceCertsDir)
+		if err != nil {
+			return "", err
+		}
 		caPEM, err := os.ReadFile(caPath)
 		if err != nil {
 			return "", fmt.Errorf("read CDS CA %q: %w", caPath, err)
@@ -712,6 +715,22 @@ func computeCDSBackoff(failures int, jitterFn func(time.Duration) time.Duration)
 	// Default: ±20% jitter around base to avoid synchronized fleet retries.
 	factor := 0.8 + 0.4*rand.Float64()
 	return time.Duration(float64(base) * factor)
+}
+
+// resolveCDSServerTrustPath selects the authorized CDS server root CA bundle:
+//  1. Explicit OperationalCAPath (when configured),
+//  2. Default pinned /usr/share/olg/pki2/operational_roots.ca (when present),
+//  3. Fallback to <deviceCertsDir>/operational.ca only when no pinned bundle exists.
+func resolveCDSServerTrustPath(operationalCAPath, deviceCertsDir string) (string, error) {
+	if p := strings.TrimSpace(operationalCAPath); p != "" {
+		return p, nil
+	}
+	if _, err := os.Stat(DefaultOperationalRootsPath); err == nil {
+		return DefaultOperationalRootsPath, nil
+	} else if !os.IsNotExist(err) {
+		return "", fmt.Errorf("stat pinned operational roots %q: %w", DefaultOperationalRootsPath, err)
+	}
+	return filepath.Join(deviceCertsDir, "operational.ca"), nil
 }
 
 func formatSerialForCDS(serial string) string {

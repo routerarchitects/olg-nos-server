@@ -301,9 +301,8 @@ func runESTEnrollment(ctx context.Context, opts ESTClientOptions, isReenroll boo
 		return nil, err
 	}
 
-	// Explicit EST server TLS trust policy: accept system WebPKI roots (e.g., Let's Encrypt)
-	// and birth.ca (for private factory-PKI EST servers), while excluding operational_roots.ca
-	// from EST server TLS authentication.
+	// Strict EST server TLS trust policy: trust ONLY birth.ca (no public system WebPKI roots
+	// and no operational_roots.ca). Both manual CLI and automatic lifecycle enrollment share this helper.
 	serverRoots := buildESTServerTrustPool(birthCA)
 	if opts.ExtraRootCAs != nil {
 		// Note: ExtraRootCAs is only supplied by unit tests using httptest.NewTLSServer.
@@ -311,7 +310,8 @@ func runESTEnrollment(ctx context.Context, opts ESTClientOptions, isReenroll boo
 	}
 
 	httpClient := &http.Client{
-		Timeout: opts.HTTPTimeout,
+		Timeout:       opts.HTTPTimeout,
+		CheckRedirect: rejectHTTPRedirect,
 		Transport: &http.Transport{
 			TLSClientConfig: &tls.Config{
 				MinVersion:   tls.VersionTLS12,
@@ -690,11 +690,12 @@ func isESTAuthDenied(err error) bool {
 	return false
 }
 
+func rejectHTTPRedirect(_ *http.Request, _ []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
 func buildESTServerTrustPool(birthCA *TrustBundle) *x509.CertPool {
-	pool, err := x509.SystemCertPool()
-	if err != nil || pool == nil {
-		pool = x509.NewCertPool()
-	}
+	pool := x509.NewCertPool()
 	if birthCA != nil {
 		for _, c := range birthCA.Certificates {
 			pool.AddCert(c)
@@ -720,7 +721,8 @@ func fetchCACertsWithOperationalTLS(
 		}
 	}
 	opClient := &http.Client{
-		Timeout: timeout,
+		Timeout:       timeout,
+		CheckRedirect: rejectHTTPRedirect,
 		Transport: &http.Transport{
 			TLSClientConfig: &tls.Config{
 				MinVersion: tls.VersionTLS12,

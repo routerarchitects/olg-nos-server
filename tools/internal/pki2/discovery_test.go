@@ -329,6 +329,46 @@ func TestCDSMTLSQuery(t *testing.T) {
 	if targetHits.Load() != 0 {
 		t.Fatalf("expected 0 requests to redirect target, got %d", targetHits.Load())
 	}
+
+	// Pinned operational root bundle MUST exclude unrelated CAs present in downloaded operational.ca.
+	unrelatedCA := newTestCA(t, "Unrelated Downloaded CA", true, nil, f.now)
+	pinnedPath := filepath.Join(t.TempDir(), "operational_roots.ca")
+	if err := os.WriteFile(pinnedPath, f.rootCA.PEM, 0o444); err != nil {
+		t.Fatalf("write pinned roots: %v", err)
+	}
+	// Put unrelated CA into operational.ca alongside the valid intermediate.
+	combined := append(append([]byte(nil), f.intCA.PEM...), unrelatedCA.PEM...)
+	if err := os.WriteFile(filepath.Join(f.deviceDir, "operational.ca"), combined, 0o644); err != nil {
+		t.Fatalf("write operational.ca: %v", err)
+	}
+	unrelatedSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]string{"controller_endpoint": "evil.example.com"})
+	}))
+	srvKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	srvCert, _, _ := newTestLeaf(t, leafSpec{
+		CN:        "127.0.0.1",
+		NotBefore: f.now.Add(-time.Hour),
+		NotAfter:  f.now.AddDate(1, 0, 0),
+		KeyUsage:  x509.KeyUsageDigitalSignature,
+		ExtKU:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		SigAlg:    x509.ECDSAWithSHA256,
+		SignerKey: srvKey,
+		Parent:    unrelatedCA,
+	})
+	unrelatedSrv.TLS = &tls.Config{
+		Certificates: []tls.Certificate{{Certificate: [][]byte{srvCert.Raw}, PrivateKey: srvKey}},
+	}
+	unrelatedSrv.StartTLS()
+	defer unrelatedSrv.Close()
+
+	if _, err := queryCDSWithOperationalMTLS(context.Background(), DiscoveryOptions{
+		Serial:            f.serial,
+		DeviceCertsDir:    f.deviceDir,
+		OperationalCAPath: pinnedPath,
+		CDSBaseURL:        unrelatedSrv.URL + "/v1/devices",
+	}, f.serial); err == nil {
+		t.Fatal("expected CDS server signed by unrelated CA in operational.ca to be rejected when pinned roots are configured")
+	}
 }
 
 func TestApplyDiscoveryCandidateAndParseWSLogs(t *testing.T) {
@@ -1259,6 +1299,35 @@ func TestDiscoveryFSMSameIPRenewalOmitsOptions(t *testing.T) {
 	rec, err = StepDiscoveryFSM(context.Background(), opts, rec)
 	if err != nil || rec.LastLeaseIP != "" || rec.LastLeaseExpiry != 0 || rec.LastLeaseOption138 != "" {
 		t.Fatalf("expected RELEASE to clear all retained DHCP state, got rec=%+v err=%v", rec, err)
+	}
+
+	// 9. WAN IP change with options absent and NO fallback MUST invoke ClearCandidate.
+	clearCalls := 0
+	opts.ClearCandidate = func(context.Context) error {
+		clearCalls++
+		return nil
+	}
+	opts.VerifyOperationalCreds = func(time.Time) error { return errors.New("no creds") }
+	lease = &WANDHCPLease{
+		EventType:   "BOUND",
+		LeaseIP:     "192.168.1.10",
+		LeaseExpiry: now.Add(time.Hour).Unix(),
+		Option224:   "controller-a.example.com:15002",
+		Timestamp:   now.Unix(),
+	}
+	rec, err = StepDiscoveryFSM(context.Background(), opts, nil)
+	if err != nil || rec.State != DiscoveryStateOnline || rec.Candidate.Source != "dhcp_option_224" {
+		t.Fatalf("step 9 BOUND failed: rec=%+v err=%v", rec, err)
+	}
+	lease = &WANDHCPLease{
+		EventType:   "RENEW",
+		LeaseIP:     "192.168.2.10",
+		LeaseExpiry: now.Add(2 * time.Hour).Unix(),
+		Timestamp:   now.Add(time.Minute).Unix(),
+	}
+	rec, err = StepDiscoveryFSM(context.Background(), opts, rec)
+	if err != nil || rec.State != DiscoveryStateDiscover || rec.Candidate != nil || rec.PendingClear || clearCalls != 1 {
+		t.Fatalf("expected IP change with no options and no fallback to invoke ClearCandidate once, got rec=%+v clearCalls=%d err=%v", rec, clearCalls, err)
 	}
 }
 
