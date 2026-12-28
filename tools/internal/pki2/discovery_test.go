@@ -395,27 +395,14 @@ func TestCDSMTLSQuery(t *testing.T) {
 }
 
 func TestApplyDiscoveryCandidateAndParseWSLogs(t *testing.T) {
-	cfgPath := filepath.Join(t.TempDir(), "config.json")
-	initial := `{
-  "cloud": {
-    "url": "wss://openwifi.wlan.local:15002",
-    "tls": {
-      "ca_file": "/etc/olg/device-certs/ca.pem",
-      "server_name": "openwifi.wlan.local"
-    }
-  }
-}`
-	if err := os.WriteFile(cfgPath, []byte(initial), 0o600); err != nil {
-		t.Fatalf("WriteFile: %v", err)
-	}
-	lockPath := filepath.Join(t.TempDir(), "pki2-lifecycle.lock")
-	if err := applyDiscoveryCandidateSerialized(context.Background(), cfgPath, "", lockPath, "", "", "", DiscoveryCandidate{
+	fx := newDiscoveryAuthFixture(t, `{"cloud":{"url":"wss://openwifi.wlan.local:15002","tls":{"ca_file":"/etc/olg/device-certs/ca.pem","server_name":"openwifi.wlan.local"}}}`)
+	if err := applyDiscoveryCandidateWithDeps(context.Background(), fx.cfgPath, "", fx.deps, DiscoveryCandidate{
 		Source:   "dhcp_option_224",
 		Endpoint: "controller.corp.com:15002",
 	}); err != nil {
-		t.Fatalf("applyDiscoveryCandidateSerialized: %v", err)
+		t.Fatalf("applyDiscoveryCandidateWithDeps: %v", err)
 	}
-	raw, err := os.ReadFile(cfgPath)
+	raw, err := os.ReadFile(fx.cfgPath)
 	if err != nil {
 		t.Fatalf("ReadFile: %v", err)
 	}
@@ -583,7 +570,7 @@ if [ "$1" = "compose" ] && [ "$3" = "` + composeFile + `" ] && [ "$4" = "ps" ]; 
   echo "cid-1"
   exit 0
 fi
-if [ "$1" = "compose" ] && [ "$4" = "restart" ]; then
+	if [ "$1" = "restart" ] && [ "$2" = "cid-1" ]; then
   n=$(cat "` + restartCountFile + `")
   echo $((n + 1)) > "` + restartCountFile + `"
   if [ "$mode" = "restart-fail" ]; then
@@ -617,24 +604,40 @@ exit 1
 	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
 
 	cand := DiscoveryCandidate{Source: "dhcp_option_224", Endpoint: "new.example.com:15002"}
-	lockPath := filepath.Join(t.TempDir(), "pki2-lifecycle.lock")
+	fx := newDiscoveryAuthFixture(t, `{"cloud":{"url":"wss://old.example.com:15002","tls":{"server_name":"old.example.com"}}}`)
+	fx.deps.InspectUCentral = func(ctx context.Context, cf string) (*UCentralContainerState, error) {
+		return inspectDockerUCentral(ctx, cf, 5*time.Second)
+	}
+	fx.deps.ExpectedImageID = func(context.Context, string) (string, error) {
+		return "sha256:expected", nil
+	}
+	fx.deps.RestartContainer = restartDockerContainerByID
+	fx.deps.CheckWSURL = func(ctx context.Context, cid string) (string, error) {
+		initURL, _, err := readUCentralWSStatusFromDocker(ctx, cid)
+		return initURL, err
+	}
+	fx.writeAuth(t, func(rec *UCentralAuthRecord) {
+		rec.ContainerID = "cid-1"
+		rec.Image = "ucentral-client:latest"
+		rec.ImageID = "sha256:expected"
+	})
 
-	// 1. Inspect error must be propagated.
+	// 1. Inspect error must be propagated as deferred without modifying config.json.
 	_ = os.WriteFile(stateFile, []byte("inspect-fail"), 0o644)
-	if err := applyDiscoveryCandidateSerialized(context.Background(), cfgPath, composeFile, lockPath, "", "", "", cand); err == nil {
-		t.Fatal("expected docker inspect error to be propagated")
+	if err := applyDiscoveryCandidateWithDeps(context.Background(), fx.cfgPath, composeFile, fx.deps, cand); !errors.Is(err, errDiscoveryDeferredByLifecycle) {
+		t.Fatalf("expected deferred docker inspect error, got %v", err)
 	}
 
 	// 2. Restart failure after config write returns error.
 	_ = os.WriteFile(stateFile, []byte("restart-fail"), 0o644)
-	if err := applyDiscoveryCandidateSerialized(context.Background(), cfgPath, composeFile, lockPath, "", "", "", cand); err == nil {
+	if err := applyDiscoveryCandidateWithDeps(context.Background(), fx.cfgPath, composeFile, fx.deps, cand); err == nil {
 		t.Fatal("expected restart error on first attempt")
 	}
 
 	// 3. Even though config.json already contains new.example.com, the running container still
-	// logs old.example.com -> next call MUST retry restart!
+	// logs old.example.com -> next call MUST retry restart by verified container ID!
 	_ = os.WriteFile(stateFile, []byte("restart-ok-old-log"), 0o644)
-	if err := applyDiscoveryCandidateSerialized(context.Background(), cfgPath, composeFile, lockPath, "", "", "", cand); err != nil {
+	if err := applyDiscoveryCandidateWithDeps(context.Background(), fx.cfgPath, composeFile, fx.deps, cand); err != nil {
 		t.Fatalf("expected restart retry to succeed, got %v", err)
 	}
 	rawCount, _ := os.ReadFile(restartCountFile)
@@ -644,19 +647,13 @@ exit 1
 }
 
 func TestApplyDiscoveryCandidateBlockedByLifecycleAndSerialized(t *testing.T) {
-	dir := t.TempDir()
-	cfgPath := filepath.Join(dir, "config.json")
-	lockPath := filepath.Join(dir, "pki2-lifecycle.lock")
-	cloudStatePath := filepath.Join(dir, "cloud-state.json")
-	rebootMarkerPath := filepath.Join(dir, "reboot-required")
-	authPath := filepath.Join(dir, "ucentral-auth.json")
 	originalCfg := `{"cloud":{"url":"wss://old.example.com:15002","tls":{"server_name":"old.example.com"}}}`
-	_ = os.WriteFile(cfgPath, []byte(originalCfg), 0o600)
-
+	fx := newDiscoveryAuthFixture(t, originalCfg)
 	cand := DiscoveryCandidate{Source: "cds", Endpoint: "new.example.com:15002"}
 
 	// 1. Missing cloud-state.json must fail closed.
-	if err := applyDiscoveryCandidateSerialized(context.Background(), cfgPath, "", lockPath, cloudStatePath, rebootMarkerPath, authPath, cand); err == nil {
+	_ = os.Remove(fx.deps.CloudStatePath)
+	if err := applyDiscoveryCandidateWithDeps(context.Background(), fx.cfgPath, "", fx.deps, cand); err == nil {
 		t.Fatal("expected error when cloud-state.json is missing")
 	}
 
@@ -664,8 +661,8 @@ func TestApplyDiscoveryCandidateBlockedByLifecycleAndSerialized(t *testing.T) {
 	emptyCredsJSON, _ := json.Marshal(CloudStateRecord{
 		State: CloudStateUCentralStarted,
 	})
-	_ = os.WriteFile(cloudStatePath, emptyCredsJSON, 0o600)
-	if err := applyDiscoveryCandidateSerialized(context.Background(), cfgPath, "", lockPath, cloudStatePath, rebootMarkerPath, authPath, cand); err == nil {
+	_ = os.WriteFile(fx.deps.CloudStatePath, emptyCredsJSON, 0o600)
+	if err := applyDiscoveryCandidateWithDeps(context.Background(), fx.cfgPath, "", fx.deps, cand); err == nil {
 		t.Fatal("expected error when credentials_state is empty")
 	}
 
@@ -675,8 +672,8 @@ func TestApplyDiscoveryCandidateBlockedByLifecycleAndSerialized(t *testing.T) {
 		CredentialsState: CloudStateCredentialsReady,
 		ContainerState:   "START_FAILED",
 	})
-	_ = os.WriteFile(cloudStatePath, startFailedJSON, 0o600)
-	if err := applyDiscoveryCandidateSerialized(context.Background(), cfgPath, "", lockPath, cloudStatePath, rebootMarkerPath, authPath, cand); !errors.Is(err, errDiscoveryDeferredByLifecycle) {
+	_ = os.WriteFile(fx.deps.CloudStatePath, startFailedJSON, 0o600)
+	if err := applyDiscoveryCandidateWithDeps(context.Background(), fx.cfgPath, "", fx.deps, cand); !errors.Is(err, errDiscoveryDeferredByLifecycle) {
 		t.Fatalf("expected deferred error on START_FAILED, got %v", err)
 	}
 	imgUnavailableJSON, _ := json.Marshal(CloudStateRecord{
@@ -684,8 +681,8 @@ func TestApplyDiscoveryCandidateBlockedByLifecycleAndSerialized(t *testing.T) {
 		CredentialsState: CloudStateCredentialsReady,
 		ContainerState:   "IMAGE_UNAVAILABLE",
 	})
-	_ = os.WriteFile(cloudStatePath, imgUnavailableJSON, 0o600)
-	if err := applyDiscoveryCandidateSerialized(context.Background(), cfgPath, "", lockPath, cloudStatePath, rebootMarkerPath, authPath, cand); !errors.Is(err, errDiscoveryDeferredByLifecycle) {
+	_ = os.WriteFile(fx.deps.CloudStatePath, imgUnavailableJSON, 0o600)
+	if err := applyDiscoveryCandidateWithDeps(context.Background(), fx.cfgPath, "", fx.deps, cand); !errors.Is(err, errDiscoveryDeferredByLifecycle) {
 		t.Fatalf("expected deferred error on IMAGE_UNAVAILABLE, got %v", err)
 	}
 
@@ -694,72 +691,57 @@ func TestApplyDiscoveryCandidateBlockedByLifecycleAndSerialized(t *testing.T) {
 		State:            CloudStateEnrollmentBlocked,
 		CredentialsState: CloudStateEnrollmentPending,
 	})
-	_ = os.WriteFile(cloudStatePath, blockedJSON, 0o600)
-	if err := applyDiscoveryCandidateSerialized(context.Background(), cfgPath, "", lockPath, cloudStatePath, rebootMarkerPath, authPath, cand); err == nil {
+	_ = os.WriteFile(fx.deps.CloudStatePath, blockedJSON, 0o600)
+	if err := applyDiscoveryCandidateWithDeps(context.Background(), fx.cfgPath, "", fx.deps, cand); err == nil {
 		t.Fatal("expected error when lifecycle state is ENROLLMENT_BLOCKED")
 	}
-	afterBlocked, _ := os.ReadFile(cfgPath)
+	afterBlocked, _ := os.ReadFile(fx.cfgPath)
 	if string(afterBlocked) != originalCfg {
 		t.Fatalf("config.json must not be modified when lifecycle blocks onboarding, got %s", string(afterBlocked))
 	}
 
-	// 5. Missing ucentral-auth.json must fail closed even when cloud-state.json says UCENTRAL_STARTED.
+	// 5. Present reboot-required marker must fail closed even when cloud-state.json and auth are READY.
 	readyJSON, _ := json.Marshal(CloudStateRecord{
 		State:            CloudStateUCentralStarted,
 		CredentialsState: CloudStateCredentialsReady,
 		ContainerState:   CloudStateUCentralStarted,
 		Serial:           "089798eeb450",
 	})
-	_ = os.WriteFile(cloudStatePath, readyJSON, 0o600)
-	if err := applyDiscoveryCandidateSerialized(context.Background(), cfgPath, "", lockPath, cloudStatePath, rebootMarkerPath, authPath, cand); !errors.Is(err, errDiscoveryDeferredByLifecycle) {
-		t.Fatalf("expected deferred error when ucentral-auth.json is missing, got %v", err)
-	}
-
-	// Write a valid authorization record.
-	validAuthJSON, _ := json.Marshal(UCentralAuthRecord{
-		BootID:                "boot-1",
-		ExecutionID:           "exec-1",
-		Serial:                "089798eeb450",
-		CredentialFingerprint: "abc123",
-		Image:                 "ucentral-client:latest",
-	})
-	_ = os.WriteFile(authPath, validAuthJSON, 0o600)
-
-	// 6. Present reboot-required marker must fail closed even when cloud-state.json and auth are READY.
-	_ = os.WriteFile(rebootMarkerPath, []byte("reset in progress\n"), 0o600)
-	if err := applyDiscoveryCandidateSerialized(context.Background(), cfgPath, "", lockPath, cloudStatePath, rebootMarkerPath, authPath, cand); err == nil {
+	_ = os.WriteFile(fx.deps.CloudStatePath, readyJSON, 0o600)
+	_ = os.WriteFile(fx.deps.RebootRequiredPath, []byte("reset in progress\n"), 0o600)
+	if err := applyDiscoveryCandidateWithDeps(context.Background(), fx.cfgPath, "", fx.deps, cand); err == nil {
 		t.Fatal("expected error when reboot-required marker is present")
 	}
-	_ = os.Remove(rebootMarkerPath)
+	_ = os.Remove(fx.deps.RebootRequiredPath)
 
-	// 7. Holding the lifecycle lock blocks applyDiscoveryCandidateSerialized until released.
-	unlock, err := acquireFileLock(lockPath)
+	// 6. Holding the lifecycle lock blocks applyDiscoveryCandidateWithDeps until released.
+	unlock, err := acquireFileLock(fx.deps.LifecycleLockPath)
 	if err != nil {
 		t.Fatalf("acquireFileLock: %v", err)
 	}
 
 	done := make(chan error, 1)
 	go func() {
-		done <- applyDiscoveryCandidateSerialized(context.Background(), cfgPath, "", lockPath, cloudStatePath, rebootMarkerPath, authPath, cand)
+		done <- applyDiscoveryCandidateWithDeps(context.Background(), fx.cfgPath, "", fx.deps, cand)
 	}()
 
 	select {
 	case err := <-done:
 		unlock()
-		t.Fatalf("expected applyDiscoveryCandidateSerialized to wait for lifecycle lock, returned early: %v", err)
+		t.Fatalf("expected applyDiscoveryCandidateWithDeps to wait for lifecycle lock, returned early: %v", err)
 	case <-time.After(100 * time.Millisecond):
 	}
 
 	unlock()
 	if err := <-done; err != nil {
-		t.Fatalf("expected applyDiscoveryCandidateSerialized to succeed after lock release: %v", err)
+		t.Fatalf("expected applyDiscoveryCandidateWithDeps to succeed after lock release: %v", err)
 	}
-	afterOK, _ := os.ReadFile(cfgPath)
+	afterOK, _ := os.ReadFile(fx.cfgPath)
 	if !strings.Contains(string(afterOK), "wss://new.example.com:15002") {
 		t.Fatalf("expected config.json to be updated after lock release, got %s", string(afterOK))
 	}
 
-	// 6. Deferral from lifecycle does NOT mark candidate as attempted in StepDiscoveryFSM.
+	// 7. Deferral from lifecycle does NOT mark candidate as attempted in StepDiscoveryFSM.
 	now := time.Now().UTC()
 	lease := &WANDHCPLease{
 		EventType:   "BOUND",
@@ -769,9 +751,9 @@ func TestApplyDiscoveryCandidateBlockedByLifecycleAndSerialized(t *testing.T) {
 		Timestamp:   now.Add(-time.Minute).Unix(),
 	}
 	opts := DiscoveryOptions{
-		DiscoveryStatePath:     filepath.Join(dir, "discovery.state.json"),
-		FlashGatewayPath:       filepath.Join(dir, "no-flash"),
-		ImageDetailsPath:       filepath.Join(dir, "no-img"),
+		DiscoveryStatePath:     filepath.Join(fx.dir, "discovery.state.json"),
+		FlashGatewayPath:       filepath.Join(fx.dir, "no-flash"),
+		ImageDetailsPath:       filepath.Join(fx.dir, "no-img"),
 		LocalFQDN:              "",
 		DNSResolver:            func(context.Context, string) ([]string, error) { return nil, errors.New("no dns") },
 		Now:                    func() time.Time { return now },
@@ -1038,31 +1020,15 @@ func TestDiscoveryFSMPendingClearRetryAndStartStoppedClient(t *testing.T) {
 	dir := t.TempDir()
 	binDir := filepath.Join(dir, "bin")
 	_ = os.MkdirAll(binDir, 0o755)
-	cfgPath := filepath.Join(dir, "config.json")
 	composeFile := filepath.Join(dir, "docker-compose.yml")
-	lockPath := filepath.Join(dir, "pki2-lifecycle.lock")
-	cloudStatePath := filepath.Join(dir, "cloud-state.json")
-	rebootMarkerPath := filepath.Join(dir, "reboot-required")
-	authPath := filepath.Join(dir, "ucentral-auth.json")
+	_ = os.WriteFile(composeFile, []byte("services: {}\n"), 0o644)
 	upLog := filepath.Join(dir, "up.log")
 
-	_ = os.WriteFile(cfgPath, []byte(`{"cloud":{"tls":{"ca_file":"/etc/olg/device-certs/ca.pem"}}}`), 0o600)
-	_ = os.WriteFile(composeFile, []byte("services: {}\n"), 0o644)
-	readyJSON, _ := json.Marshal(CloudStateRecord{
-		State:            CloudStateUCentralStarted,
-		CredentialsState: CloudStateCredentialsReady,
-		ContainerState:   CloudStateUCentralStarted,
-		Serial:           "089798eeb450",
-	})
-	_ = os.WriteFile(cloudStatePath, readyJSON, 0o600)
-	authJSON, _ := json.Marshal(UCentralAuthRecord{
-		BootID:                "boot-1",
-		ExecutionID:           "exec-1",
-		Serial:                "089798eeb450",
-		CredentialFingerprint: "abc123",
-		Image:                 "ucentral-client:latest",
-	})
-	_ = os.WriteFile(authPath, authJSON, 0o600)
+	fx := newDiscoveryAuthFixture(t, `{"cloud":{"tls":{"ca_file":"/etc/olg/device-certs/ca.pem"}}}`)
+	fx.deps.InspectUCentral = func(ctx context.Context, cf string) (*UCentralContainerState, error) {
+		return inspectDockerUCentral(ctx, cf, 5*time.Second)
+	}
+	fx.deps.RequestReconcile = func(context.Context) {}
 
 	dockerScript := `#!/bin/sh
 if [ "$1" = "compose" ] && [ "$4" = "ps" ]; then
@@ -1079,7 +1045,7 @@ exit 0
 	t.Setenv("PATH", binDir)
 
 	cand := DiscoveryCandidate{Source: "dhcp_option_224", Endpoint: "new.example.com:15002"}
-	err = applyDiscoveryCandidateSerialized(context.Background(), cfgPath, composeFile, lockPath, cloudStatePath, rebootMarkerPath, authPath, cand)
+	err = applyDiscoveryCandidateWithDeps(context.Background(), fx.cfgPath, composeFile, fx.deps, cand)
 	if !errors.Is(err, errDiscoveryDeferredByLifecycle) {
 		t.Fatalf("expected errDiscoveryDeferredByLifecycle when container stopped, got %v", err)
 	}
@@ -1464,4 +1430,379 @@ exit 1
 	if err != nil || u != "wss://other.example.com:15002" || st != "connecting" {
 		t.Fatalf("restart did not reset cached state: url=%q state=%q err=%v", u, st, err)
 	}
+}
+
+type discoveryAuthFixture struct {
+	dir       string
+	deviceDir string
+	cfgPath   string
+	bootCtx   BootPKI2Context
+	deps      discoveryApplyDeps
+}
+
+func newDiscoveryAuthFixture(t *testing.T, initialCfg string) *discoveryAuthFixture {
+	t.Helper()
+	dir := t.TempDir()
+	deviceDir := filepath.Join(dir, "device-certs")
+	_ = os.MkdirAll(filepath.Join(deviceDir, "001"), 0o755)
+	_ = os.WriteFile(filepath.Join(deviceDir, "001", "operational.pem"), []byte("cert-v1\n"), 0o600)
+	_ = os.WriteFile(filepath.Join(deviceDir, "001", "operational.ca"), []byte("ca-v1\n"), 0o600)
+	_ = os.WriteFile(filepath.Join(deviceDir, "001", "key.pem"), []byte("key-v1\n"), 0o600)
+	_ = os.Symlink("001", filepath.Join(deviceDir, "current"))
+	_ = os.Symlink("current/operational.pem", filepath.Join(deviceDir, "operational.pem"))
+	_ = os.Symlink("current/operational.ca", filepath.Join(deviceDir, "operational.ca"))
+	_ = os.Symlink("current/key.pem", filepath.Join(deviceDir, "key.pem"))
+	_ = os.Symlink("operational.pem", filepath.Join(deviceDir, "cert.pem"))
+	_ = os.Symlink("operational.ca", filepath.Join(deviceDir, "ca.pem"))
+
+	cfgPath := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(cfgPath, []byte(initialCfg), 0o600); err != nil {
+		t.Fatalf("WriteFile config.json: %v", err)
+	}
+
+	bootCtx := BootPKI2Context{
+		BootID:             "boot-1",
+		ExecutionID:        "exec-1",
+		FactoryVerified:    true,
+		Serial:             "089798eeb450",
+		IsolationConfirmed: true,
+		FactoryDir:         filepath.Join(dir, "factory"),
+		DeviceCertsDir:     deviceDir,
+		UCentralImage:      "ucentral-client:latest",
+		LocalState:         "READY",
+	}
+	localStatePath := filepath.Join(dir, "local-state.json")
+	bootCtxPath := filepath.Join(dir, "boot-pki2-context.json")
+	cloudStatePath := filepath.Join(dir, "cloud-state.json")
+	authPath := filepath.Join(dir, "ucentral-auth.json")
+	rebootPath := filepath.Join(dir, "reboot-required")
+
+	lsRaw, _ := json.Marshal(LocalStateRecord{State: "READY"})
+	_ = os.WriteFile(localStatePath, lsRaw, 0o600)
+	bcRaw, _ := json.Marshal(bootCtx)
+	_ = os.WriteFile(bootCtxPath, bcRaw, 0o600)
+	csRaw, _ := json.Marshal(CloudStateRecord{
+		State:            CloudStateUCentralStarted,
+		CredentialsState: CloudStateCredentialsReady,
+		ContainerState:   CloudStateUCentralStarted,
+		Serial:           "089798eeb450",
+	})
+	_ = os.WriteFile(cloudStatePath, csRaw, 0o600)
+
+	f := &discoveryAuthFixture{
+		dir:       dir,
+		deviceDir: deviceDir,
+		cfgPath:   cfgPath,
+		bootCtx:   bootCtx,
+		deps: discoveryApplyDeps{
+			LifecycleLockPath:  filepath.Join(dir, "pki2-lifecycle.lock"),
+			AuthLockPath:       filepath.Join(dir, "pki2-auth.lock"),
+			LocalStatePath:     localStatePath,
+			BootContextPath:    bootCtxPath,
+			CloudStatePath:     cloudStatePath,
+			RebootRequiredPath: rebootPath,
+			UCentralAuthPath:   authPath,
+			ReadBootID:         func() (string, error) { return "boot-1", nil },
+			Now:                time.Now,
+			VerifyOperational: func(OperationalVerificationOptions) (*OperationalVerificationResult, error) {
+				return &OperationalVerificationResult{Serial: "089798eeb450"}, nil
+			},
+			InspectUCentral: func(context.Context, string) (*UCentralContainerState, error) {
+				return &UCentralContainerState{
+					Running:     true,
+					ContainerID: "cid-1",
+					Image:       "ucentral-client:latest",
+					ImageID:     "sha256:expected",
+				}, nil
+			},
+			ExpectedImageID:  func(context.Context, string) (string, error) { return "sha256:expected", nil },
+			RestartContainer: func(context.Context, string) error { return nil },
+			RequestReconcile: func(context.Context) {},
+			CheckWSURL:       func(context.Context, string) (string, error) { return "wss://old.example.com:15002", nil },
+		},
+	}
+	f.writeAuth(t, nil)
+	return f
+}
+
+func (f *discoveryAuthFixture) writeAuth(t *testing.T, mutate func(*UCentralAuthRecord)) {
+	t.Helper()
+	fp, gen := computeOperationalFingerprint(f.deviceDir)
+	rec := UCentralAuthRecord{
+		BootID:                f.bootCtx.BootID,
+		ExecutionID:           f.bootCtx.ExecutionID,
+		Serial:                f.bootCtx.Serial,
+		CredentialFingerprint: fp,
+		CredentialGeneration:  gen,
+		Image:                 f.bootCtx.UCentralImage,
+		ImageID:               "sha256:expected",
+		ContainerID:           "cid-1",
+	}
+	if mutate != nil {
+		mutate(&rec)
+	}
+	raw, _ := json.Marshal(rec)
+	if err := os.WriteFile(f.deps.UCentralAuthPath, raw, 0o600); err != nil {
+		t.Fatalf("write auth record: %v", err)
+	}
+}
+
+func TestApplyDiscoveryCandidateStaleAuthLeavesConfigUntouched(t *testing.T) {
+	originalCfg := `{"cloud":{"url":"wss://old.example.com:15002","tls":{"server_name":"old.example.com"}}}`
+	cand := DiscoveryCandidate{Source: "dhcp_option_224", Endpoint: "new.example.com:15002"}
+
+	cases := []struct {
+		name   string
+		mutate func(*testing.T, *discoveryAuthFixture)
+	}{
+		{"live boot_id mismatch", func(_ *testing.T, f *discoveryAuthFixture) {
+			f.deps.ReadBootID = func() (string, error) { return "boot-other", nil }
+		}},
+		{"auth execution_id mismatch", func(t *testing.T, f *discoveryAuthFixture) {
+			f.writeAuth(t, func(r *UCentralAuthRecord) { r.ExecutionID = "exec-stale" })
+		}},
+		{"auth serial mismatch", func(t *testing.T, f *discoveryAuthFixture) {
+			f.writeAuth(t, func(r *UCentralAuthRecord) { r.Serial = "deadbeef0001" })
+		}},
+		{"credential generation mismatch", func(t *testing.T, f *discoveryAuthFixture) {
+			f.writeAuth(t, func(r *UCentralAuthRecord) { r.CredentialGeneration = "000" })
+		}},
+		{"credential fingerprint mismatch", func(t *testing.T, f *discoveryAuthFixture) {
+			f.writeAuth(t, func(r *UCentralAuthRecord) { r.CredentialFingerprint = "stale-fp" })
+		}},
+		{"invalid operational credentials", func(_ *testing.T, f *discoveryAuthFixture) {
+			f.deps.VerifyOperational = func(OperationalVerificationOptions) (*OperationalVerificationResult, error) {
+				return nil, errors.New("cert expired")
+			}
+		}},
+		{"container_id mismatch (C2 replaced C1)", func(_ *testing.T, f *discoveryAuthFixture) {
+			f.deps.InspectUCentral = func(context.Context, string) (*UCentralContainerState, error) {
+				return &UCentralContainerState{
+					Running:     true,
+					ContainerID: "cid-2",
+					Image:       "ucentral-client:latest",
+					ImageID:     "sha256:expected",
+				}, nil
+			}
+		}},
+		{"image reference mismatch", func(_ *testing.T, f *discoveryAuthFixture) {
+			f.deps.InspectUCentral = func(context.Context, string) (*UCentralContainerState, error) {
+				return &UCentralContainerState{
+					Running:     true,
+					ContainerID: "cid-1",
+					Image:       "evil/ucentral-client:latest",
+					ImageID:     "sha256:expected",
+				}, nil
+			}
+		}},
+		{"image_id mismatch", func(_ *testing.T, f *discoveryAuthFixture) {
+			f.deps.InspectUCentral = func(context.Context, string) (*UCentralContainerState, error) {
+				return &UCentralContainerState{
+					Running:     true,
+					ContainerID: "cid-1",
+					Image:       "ucentral-client:latest",
+					ImageID:     "sha256:different",
+				}, nil
+			}
+		}},
+		{"missing auth record", func(_ *testing.T, f *discoveryAuthFixture) {
+			_ = os.Remove(f.deps.UCentralAuthPath)
+		}},
+		{"docker inspect error", func(_ *testing.T, f *discoveryAuthFixture) {
+			f.deps.InspectUCentral = func(context.Context, string) (*UCentralContainerState, error) {
+				return nil, errors.New("docker daemon unavailable")
+			}
+		}},
+		{"local state not READY", func(_ *testing.T, f *discoveryAuthFixture) {
+			raw, _ := json.Marshal(LocalStateRecord{State: "INITIALIZING"})
+			_ = os.WriteFile(f.deps.LocalStatePath, raw, 0o600)
+		}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newDiscoveryAuthFixture(t, originalCfg)
+			restarts := 0
+			fx.deps.RestartContainer = func(context.Context, string) error {
+				restarts++
+				return nil
+			}
+			tc.mutate(t, fx)
+			err := applyDiscoveryCandidateWithDeps(context.Background(), fx.cfgPath, "docker-compose.yml", fx.deps, cand)
+			if !errors.Is(err, errDiscoveryDeferredByLifecycle) {
+				t.Fatalf("expected errDiscoveryDeferredByLifecycle, got %v", err)
+			}
+			if restarts != 0 {
+				t.Fatalf("expected 0 restarts, got %d", restarts)
+			}
+			after, _ := os.ReadFile(fx.cfgPath)
+			if string(after) != originalCfg {
+				t.Fatalf("config.json must be byte-for-byte unchanged, got %s", string(after))
+			}
+		})
+	}
+}
+
+func TestApplyDiscoveryCandidateRacesAndVerifiedContainerRestart(t *testing.T) {
+	originalCfg := `{"cloud":{"url":"wss://old.example.com:15002","tls":{"server_name":"old.example.com"}}}`
+	cand := DiscoveryCandidate{Source: "dhcp_option_224", Endpoint: "new.example.com:15002"}
+
+	// 1. C1 replaced by C2 between pre-apply inspect and restart -> zero restarts, deferred.
+	t.Run("container swapped before restart", func(t *testing.T) {
+		fx := newDiscoveryAuthFixture(t, originalCfg)
+		inspectCalls := 0
+		restarts := 0
+		reconciled := 0
+		fx.deps.InspectUCentral = func(context.Context, string) (*UCentralContainerState, error) {
+			inspectCalls++
+			cid := "cid-1"
+			if inspectCalls >= 2 {
+				cid = "cid-2"
+			}
+			return &UCentralContainerState{
+				Running:     true,
+				ContainerID: cid,
+				Image:       "ucentral-client:latest",
+				ImageID:     "sha256:expected",
+			}, nil
+		}
+		fx.deps.RestartContainer = func(context.Context, string) error {
+			restarts++
+			return nil
+		}
+		fx.deps.RequestReconcile = func(context.Context) { reconciled++ }
+
+		err := applyDiscoveryCandidateWithDeps(context.Background(), fx.cfgPath, "docker-compose.yml", fx.deps, cand)
+		if !errors.Is(err, errDiscoveryDeferredByLifecycle) {
+			t.Fatalf("expected errDiscoveryDeferredByLifecycle, got %v", err)
+		}
+		if restarts != 0 {
+			t.Fatalf("expected 0 restarts when C1 swapped with C2, got %d", restarts)
+		}
+		if reconciled != 1 {
+			t.Fatalf("expected reconcile request, got %d", reconciled)
+		}
+	})
+
+	// 2. Execution ID superseded between pre-apply inspect and restart -> zero restarts.
+	t.Run("execution superseded before restart", func(t *testing.T) {
+		fx := newDiscoveryAuthFixture(t, originalCfg)
+		inspectCalls := 0
+		restarts := 0
+		fx.deps.InspectUCentral = func(context.Context, string) (*UCentralContainerState, error) {
+			inspectCalls++
+			// Supersede execution_id on the config-check window.
+			bc := fx.bootCtx
+			bc.ExecutionID = "exec-2"
+			raw, _ := json.Marshal(bc)
+			_ = os.WriteFile(fx.deps.BootContextPath, raw, 0o600)
+			return &UCentralContainerState{
+				Running:     true,
+				ContainerID: "cid-1",
+				Image:       "ucentral-client:latest",
+				ImageID:     "sha256:expected",
+			}, nil
+		}
+		fx.deps.RestartContainer = func(context.Context, string) error {
+			restarts++
+			return nil
+		}
+
+		err := applyDiscoveryCandidateWithDeps(context.Background(), fx.cfgPath, "docker-compose.yml", fx.deps, cand)
+		if !errors.Is(err, errDiscoveryDeferredByLifecycle) {
+			t.Fatalf("expected errDiscoveryDeferredByLifecycle, got %v", err)
+		}
+		if restarts != 0 {
+			t.Fatalf("expected 0 restarts on superseded execution, got %d", restarts)
+		}
+	})
+
+	// 3. Reset marker written before restart -> zero restarts, no reconcile.
+	t.Run("reset before restart", func(t *testing.T) {
+		fx := newDiscoveryAuthFixture(t, originalCfg)
+		restarts := 0
+		reconciled := 0
+		fx.deps.InspectUCentral = func(context.Context, string) (*UCentralContainerState, error) {
+			_ = os.WriteFile(fx.deps.RebootRequiredPath, []byte("reset\n"), 0o600)
+			return &UCentralContainerState{
+				Running:     true,
+				ContainerID: "cid-1",
+				Image:       "ucentral-client:latest",
+				ImageID:     "sha256:expected",
+			}, nil
+		}
+		fx.deps.RestartContainer = func(context.Context, string) error {
+			restarts++
+			return nil
+		}
+		fx.deps.RequestReconcile = func(context.Context) { reconciled++ }
+
+		err := applyDiscoveryCandidateWithDeps(context.Background(), fx.cfgPath, "docker-compose.yml", fx.deps, cand)
+		if !errors.Is(err, errDiscoveryDeferredByLifecycle) {
+			t.Fatalf("expected errDiscoveryDeferredByLifecycle, got %v", err)
+		}
+		if restarts != 0 || reconciled != 0 {
+			t.Fatalf("expected 0 restarts and 0 reconciles during reset, got restarts=%d reconciled=%d", restarts, reconciled)
+		}
+	})
+
+	// 4. Happy path: A -> B updates config once and restarts verified cid-1; repeating healthy B does 0 restarts.
+	t.Run("happy path and idempotent healthy repeat", func(t *testing.T) {
+		fx := newDiscoveryAuthFixture(t, originalCfg)
+		var restartedIDs []string
+		fx.deps.RestartContainer = func(_ context.Context, cid string) error {
+			restartedIDs = append(restartedIDs, cid)
+			return nil
+		}
+		fx.deps.CheckWSURL = func(context.Context, string) (string, error) {
+			return "wss://new.example.com:15002", nil
+		}
+
+		if err := applyDiscoveryCandidateWithDeps(context.Background(), fx.cfgPath, "docker-compose.yml", fx.deps, cand); err != nil {
+			t.Fatalf("expected apply A->B to succeed, got %v", err)
+		}
+		if len(restartedIDs) != 1 || restartedIDs[0] != "cid-1" {
+			t.Fatalf("expected single restart of cid-1, got %v", restartedIDs)
+		}
+
+		// Repeat same healthy endpoint: 0 additional restarts.
+		if err := applyDiscoveryCandidateWithDeps(context.Background(), fx.cfgPath, "docker-compose.yml", fx.deps, cand); err != nil {
+			t.Fatalf("expected repeat apply B->B to succeed, got %v", err)
+		}
+		if len(restartedIDs) != 1 {
+			t.Fatalf("expected 0 extra restarts on healthy repeat, got %v", restartedIDs)
+		}
+	})
+
+	// 5. RequestReconcile executes strictly after both LifecycleLockPath and AuthLockPath are released.
+	t.Run("reconcile runs outside locks", func(t *testing.T) {
+		fx := newDiscoveryAuthFixture(t, originalCfg)
+		fx.deps.InspectUCentral = func(context.Context, string) (*UCentralContainerState, error) {
+			return &UCentralContainerState{Running: false}, nil
+		}
+		reconciled := false
+		fx.deps.RequestReconcile = func(context.Context) {
+			reconciled = true
+			u1, err := acquireFileLock(fx.deps.LifecycleLockPath)
+			if err != nil {
+				t.Errorf("LifecycleLockPath still held during RequestReconcile: %v", err)
+			} else {
+				u1()
+			}
+			u2, err := acquireFileLock(fx.deps.AuthLockPath)
+			if err != nil {
+				t.Errorf("AuthLockPath still held during RequestReconcile: %v", err)
+			} else {
+				u2()
+			}
+		}
+
+		err := applyDiscoveryCandidateWithDeps(context.Background(), fx.cfgPath, "docker-compose.yml", fx.deps, cand)
+		if !errors.Is(err, errDiscoveryDeferredByLifecycle) {
+			t.Fatalf("expected errDiscoveryDeferredByLifecycle, got %v", err)
+		}
+		if !reconciled {
+			t.Fatal("expected RequestReconcile to be called")
+		}
+	})
 }

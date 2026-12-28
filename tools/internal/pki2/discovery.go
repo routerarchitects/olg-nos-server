@@ -830,93 +830,314 @@ func normalizeCandidateURL(endpoint string) (string, string, error) {
 	return u.String(), host, nil
 }
 
-// DefaultApplyDiscoveryCandidate updates ucentral-client's config.json (`cloud.url` and `cloud.tls.server_name`)
-// and restarts the running ucentral-client container under the shared PKI lifecycle lock.
-// If PKI lifecycle has blocked cloud onboarding or credentials are not ready, config updates and restarts are refused.
-func DefaultApplyDiscoveryCandidate(ctx context.Context, configPath, composeFile string, candidate DiscoveryCandidate) error {
-	return applyDiscoveryCandidateSerialized(ctx, configPath, composeFile, DefaultLifecycleLockPath, DefaultCloudStatePath, DefaultRebootRequiredPath, DefaultUCentralAuthPath, candidate)
+type discoveryApplyDeps struct {
+	LifecycleLockPath  string
+	AuthLockPath       string
+	LocalStatePath     string
+	BootContextPath    string
+	CloudStatePath     string
+	RebootRequiredPath string
+	UCentralAuthPath   string
+	ReadBootID         func() (string, error)
+	Now                func() time.Time
+	VerifyOperational  func(OperationalVerificationOptions) (*OperationalVerificationResult, error)
+	InspectUCentral    func(ctx context.Context, composeFile string) (*UCentralContainerState, error)
+	ExpectedImageID    func(ctx context.Context, image string) (string, error)
+	RestartContainer   func(ctx context.Context, containerID string) error
+	RequestReconcile   func(ctx context.Context)
+	CheckWSURL         func(ctx context.Context, containerID string) (string, error)
 }
 
-func applyDiscoveryCandidateSerialized(ctx context.Context, configPath, composeFile, lockPath, cloudStatePath, rebootMarkerPath, authPath string, candidate DiscoveryCandidate) error {
+func defaultDiscoveryApplyDeps() discoveryApplyDeps {
+	return discoveryApplyDeps{
+		LifecycleLockPath:  DefaultLifecycleLockPath,
+		AuthLockPath:       DefaultAuthLockPath,
+		LocalStatePath:     DefaultLocalStatePath,
+		BootContextPath:    DefaultBootContextPath,
+		CloudStatePath:     DefaultCloudStatePath,
+		RebootRequiredPath: DefaultRebootRequiredPath,
+		UCentralAuthPath:   DefaultUCentralAuthPath,
+		Now:                time.Now,
+		VerifyOperational:  VerifyOperationalCredentials,
+		InspectUCentral: func(ctx context.Context, composeFile string) (*UCentralContainerState, error) {
+			return inspectDockerUCentral(ctx, composeFile, 5*time.Second)
+		},
+		ExpectedImageID: func(ctx context.Context, image string) (string, error) {
+			return inspectDockerImageID(ctx, image, 5*time.Second)
+		},
+		RestartContainer: restartDockerContainerByID,
+		RequestReconcile: requestLifecycleReconcile,
+		CheckWSURL: func(ctx context.Context, containerID string) (string, error) {
+			initURL, _, err := readUCentralWSStatusFromDocker(ctx, containerID)
+			return initURL, err
+		},
+	}
+}
+
+func (d discoveryApplyDeps) withDefaults() discoveryApplyDeps {
+	def := defaultDiscoveryApplyDeps()
+	if strings.TrimSpace(d.LifecycleLockPath) == "" {
+		d.LifecycleLockPath = def.LifecycleLockPath
+	}
+	if strings.TrimSpace(d.AuthLockPath) == "" {
+		d.AuthLockPath = def.AuthLockPath
+	}
+	if strings.TrimSpace(d.LocalStatePath) == "" {
+		d.LocalStatePath = def.LocalStatePath
+	}
+	if strings.TrimSpace(d.BootContextPath) == "" {
+		d.BootContextPath = def.BootContextPath
+	}
+	if strings.TrimSpace(d.CloudStatePath) == "" {
+		d.CloudStatePath = def.CloudStatePath
+	}
+	if strings.TrimSpace(d.RebootRequiredPath) == "" {
+		d.RebootRequiredPath = def.RebootRequiredPath
+	}
+	if strings.TrimSpace(d.UCentralAuthPath) == "" {
+		d.UCentralAuthPath = def.UCentralAuthPath
+	}
+	if d.Now == nil {
+		d.Now = def.Now
+	}
+	if d.VerifyOperational == nil {
+		d.VerifyOperational = def.VerifyOperational
+	}
+	if d.InspectUCentral == nil {
+		d.InspectUCentral = def.InspectUCentral
+	}
+	if d.ExpectedImageID == nil {
+		d.ExpectedImageID = def.ExpectedImageID
+	}
+	if d.RestartContainer == nil {
+		d.RestartContainer = def.RestartContainer
+	}
+	if d.RequestReconcile == nil {
+		d.RequestReconcile = def.RequestReconcile
+	}
+	if d.CheckWSURL == nil {
+		d.CheckWSURL = def.CheckWSURL
+	}
+	return d
+}
+
+func restartDockerContainerByID(ctx context.Context, containerID string) error {
+	cid := strings.TrimSpace(containerID)
+	if cid == "" {
+		return errors.New("restart ucentral-client: empty verified container ID")
+	}
+	rCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	if out, err := exec.CommandContext(rCtx, "docker", "restart", cid).CombinedOutput(); err != nil {
+		return fmt.Errorf("restart ucentral-client container %q after discovery update: %w (%s)", cid, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func requestLifecycleReconcile(ctx context.Context) {
+	if _, lookErr := exec.LookPath("systemctl"); lookErr != nil {
+		return
+	}
+	tCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	_ = exec.CommandContext(tCtx, "systemctl", "start", "--no-block", "olg-pki2.service").Run()
+}
+
+// DefaultApplyDiscoveryCandidate updates ucentral-client's config.json (`cloud.url` and `cloud.tls.server_name`)
+// and restarts the verified running ucentral-client container under the shared PKI lifecycle and auth locks.
+// If PKI lifecycle has blocked cloud onboarding, authorization is stale/unverifiable, or the container is
+// not running, config.json is left untouched and reconciliation is requested.
+func DefaultApplyDiscoveryCandidate(ctx context.Context, configPath, composeFile string, candidate DiscoveryCandidate) error {
+	return applyDiscoveryCandidateWithDeps(ctx, configPath, composeFile, defaultDiscoveryApplyDeps(), candidate)
+}
+
+func applyDiscoveryCandidateWithDeps(ctx context.Context, configPath, composeFile string, deps discoveryApplyDeps, candidate DiscoveryCandidate) error {
 	targetURL, hostName, err := normalizeCandidateURL(candidate.Endpoint)
 	if err != nil {
 		return err
 	}
-	if strings.TrimSpace(lockPath) == "" {
-		lockPath = DefaultLifecycleLockPath
-	}
-	return withAuthLock(lockPath, 10*time.Second, func() error {
-		if err := checkLifecycleAllowsDiscoveryApply(cloudStatePath, rebootMarkerPath, authPath); err != nil {
-			return err
-		}
-		raw, err := os.ReadFile(configPath)
-		if err != nil {
-			return fmt.Errorf("read ucentral config %q: %w", configPath, err)
-		}
-		var cfg map[string]any
-		if err := json.Unmarshal(raw, &cfg); err != nil {
-			return fmt.Errorf("parse ucentral config %q: %w", configPath, err)
-		}
-		cloudMap, ok := cfg["cloud"].(map[string]any)
-		if !ok {
-			cloudMap = map[string]any{}
-			cfg["cloud"] = cloudMap
-		}
-		tlsMap, ok := cloudMap["tls"].(map[string]any)
-		if !ok {
-			tlsMap = map[string]any{}
-			cloudMap["tls"] = tlsMap
-		}
-		curURL, _ := cloudMap["url"].(string)
-		curSN, _ := tlsMap["server_name"].(string)
-		configChanged := curURL != targetURL || curSN != hostName
-		if configChanged {
-			cloudMap["url"] = targetURL
-			tlsMap["server_name"] = hostName
+	deps = deps.withDefaults()
+	lifeOpts := (LifecycleOptions{
+		LocalStatePath:     deps.LocalStatePath,
+		BootContextPath:    deps.BootContextPath,
+		CloudStatePath:     deps.CloudStatePath,
+		RebootRequiredPath: deps.RebootRequiredPath,
+		UCentralAuthPath:   deps.UCentralAuthPath,
+		ReadBootID:         deps.ReadBootID,
+		Now:                deps.Now,
+		VerifyOperational:  deps.VerifyOperational,
+	}).withDefaults()
 
-			updated, err := json.MarshalIndent(cfg, "", "  ")
-			if err != nil {
+	shouldReconcile := false
+	applyErr := withAuthLock(deps.LifecycleLockPath, 10*time.Second, func() error {
+		return withAuthLock(deps.AuthLockPath, 5*time.Second, func() error {
+			// 1. Pre-apply authorization checks — must all pass BEFORE touching config.json.
+			if err := checkCloudStateAllowsDiscoveryApply(deps.CloudStatePath, deps.RebootRequiredPath); err != nil {
 				return err
 			}
-			if err := writeAtomicFile(configPath, append(updated, '\n'), 0o600); err != nil {
-				return fmt.Errorf("write ucentral config %q: %w", configPath, err)
+			bootCtx, _, err := validateCurrentAuthorization(ctx, lifeOpts, "")
+			if err != nil {
+				shouldReconcile = !isResetActive(deps.RebootRequiredPath)
+				return fmt.Errorf("%w: %v", errDiscoveryDeferredByLifecycle, err)
 			}
-		}
+			verifiedExecID := bootCtx.ExecutionID
+			factoryDir := firstNonEmpty(bootCtx.FactoryDir, DefaultFactoryDir)
+			deviceDir := firstNonEmpty(bootCtx.DeviceCertsDir, DefaultDeviceCertsDir)
+			opCAPath := firstNonEmpty(bootCtx.OperationalCAPath)
+			ucentralImage := firstNonEmpty(bootCtx.UCentralImage, DefaultUCentralImage)
 
-		if strings.TrimSpace(composeFile) != "" {
-			st, iErr := inspectDockerUCentral(ctx, composeFile, 5*time.Second)
-			if iErr != nil {
-				return fmt.Errorf("inspect ucentral-client before apply: %w", iErr)
+			credsValid := verifyInstalledOperationalAndConsumerPaths(lifeOpts, factoryDir, deviceDir, opCAPath, bootCtx.Serial, deps.Now()) == nil
+			if !credsValid {
+				shouldReconcile = true
+				return fmt.Errorf("%w: installed operational credentials invalid or unreadable", errDiscoveryDeferredByLifecycle)
 			}
-			if st != nil && st.Running {
+
+			var verifiedContainerID string
+			var expectedImageID string
+			if strings.TrimSpace(composeFile) != "" {
+				st, iErr := deps.InspectUCentral(ctx, composeFile)
+				if iErr != nil {
+					shouldReconcile = true
+					return fmt.Errorf("%w: inspect ucentral-client before apply: %v", errDiscoveryDeferredByLifecycle, iErr)
+				}
+				if st == nil || !st.Running {
+					// Discovery must never start a stopped/missing ucentral-client container directly.
+					shouldReconcile = true
+					return fmt.Errorf("%w: ucentral-client is not running; requested lifecycle reconciliation", errDiscoveryDeferredByLifecycle)
+				}
+				var idErr error
+				expectedImageID, idErr = deps.ExpectedImageID(ctx, ucentralImage)
+				if idErr != nil {
+					shouldReconcile = true
+					return fmt.Errorf("%w: inspect expected image %q before apply: %v", errDiscoveryDeferredByLifecycle, ucentralImage, idErr)
+				}
+				if _, authErr := verifyAuthorizedRunningContainer(
+					deps.UCentralAuthPath,
+					bootCtx,
+					verifiedExecID,
+					deviceDir,
+					ucentralImage,
+					expectedImageID,
+					st,
+					credsValid,
+				); authErr != nil {
+					shouldReconcile = true
+					return fmt.Errorf("%w: %v", errDiscoveryDeferredByLifecycle, authErr)
+				}
+				verifiedContainerID = strings.TrimSpace(st.ContainerID)
+			}
+
+			// 2. Write active config.json only after all authorization gates pass.
+			raw, err := os.ReadFile(configPath)
+			if err != nil {
+				return fmt.Errorf("read ucentral config %q: %w", configPath, err)
+			}
+			var cfg map[string]any
+			if err := json.Unmarshal(raw, &cfg); err != nil {
+				return fmt.Errorf("parse ucentral config %q: %w", configPath, err)
+			}
+			cloudMap, ok := cfg["cloud"].(map[string]any)
+			if !ok {
+				cloudMap = map[string]any{}
+				cfg["cloud"] = cloudMap
+			}
+			tlsMap, ok := cloudMap["tls"].(map[string]any)
+			if !ok {
+				tlsMap = map[string]any{}
+				cloudMap["tls"] = tlsMap
+			}
+			curURL, _ := cloudMap["url"].(string)
+			curSN, _ := tlsMap["server_name"].(string)
+			configChanged := curURL != targetURL || curSN != hostName
+			if configChanged {
+				cloudMap["url"] = targetURL
+				tlsMap["server_name"] = hostName
+
+				updated, err := json.MarshalIndent(cfg, "", "  ")
+				if err != nil {
+					return err
+				}
+				if err := writeAtomicFile(configPath, append(updated, '\n'), 0o600); err != nil {
+					return fmt.Errorf("write ucentral config %q: %w", configPath, err)
+				}
+			}
+
+			// 3. Restart the verified container ID (never by Compose service name) and re-verify identity.
+			if verifiedContainerID != "" {
 				needsRestart := configChanged
 				if !needsRestart {
-					initURL, _, scanErr := readUCentralWSStatusFromDocker(ctx, st.ContainerID)
+					initURL, scanErr := deps.CheckWSURL(ctx, verifiedContainerID)
 					if scanErr != nil || initURL != targetURL {
 						needsRestart = true
 					}
 				}
 				if needsRestart {
-					rCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-					defer cancel()
-					if out, rErr := exec.CommandContext(rCtx, "docker", "compose", "-f", composeFile, "restart", "ucentral-client").CombinedOutput(); rErr != nil {
-						return fmt.Errorf("restart ucentral-client after discovery update: %w (%s)", rErr, strings.TrimSpace(string(out)))
+					// Recheck reset, execution ID, and container identity right before restarting.
+					if reBootCtx, _, reErr := validateCurrentAuthorization(ctx, lifeOpts, verifiedExecID); reErr != nil {
+						shouldReconcile = !isResetActive(deps.RebootRequiredPath)
+						return fmt.Errorf("%w: authorization changed before restart: %v", errDiscoveryDeferredByLifecycle, reErr)
+					} else {
+						stPre, pErr := deps.InspectUCentral(ctx, composeFile)
+						if pErr != nil {
+							shouldReconcile = true
+							return fmt.Errorf("%w: re-inspect ucentral-client before restart: %v", errDiscoveryDeferredByLifecycle, pErr)
+						}
+						if stPre == nil || !stPre.Running || strings.TrimSpace(stPre.ContainerID) != verifiedContainerID {
+							shouldReconcile = true
+							return fmt.Errorf("%w: ucentral-client container changed before restart", errDiscoveryDeferredByLifecycle)
+						}
+						preCredsValid := verifyInstalledOperationalAndConsumerPaths(lifeOpts, factoryDir, deviceDir, opCAPath, reBootCtx.Serial, deps.Now()) == nil
+						if _, aErr := verifyAuthorizedRunningContainer(
+							deps.UCentralAuthPath,
+							reBootCtx,
+							verifiedExecID,
+							deviceDir,
+							ucentralImage,
+							expectedImageID,
+							stPre,
+							preCredsValid,
+						); aErr != nil {
+							shouldReconcile = true
+							return fmt.Errorf("%w: authorization stale before restart: %v", errDiscoveryDeferredByLifecycle, aErr)
+						}
+					}
+					if err := deps.RestartContainer(ctx, verifiedContainerID); err != nil {
+						return err
+					}
+					// Verify container identity after restart before reporting success.
+					stPost, postErr := deps.InspectUCentral(ctx, composeFile)
+					if postErr != nil {
+						shouldReconcile = true
+						return fmt.Errorf("%w: verify ucentral-client after restart: %v", errDiscoveryDeferredByLifecycle, postErr)
+					}
+					if stPost == nil || !stPost.Running || strings.TrimSpace(stPost.ContainerID) != verifiedContainerID {
+						shouldReconcile = true
+						return fmt.Errorf("%w: ucentral-client container changed or stopped after restart", errDiscoveryDeferredByLifecycle)
+					}
+					if _, aErr := verifyAuthorizedRunningContainer(
+						deps.UCentralAuthPath,
+						bootCtx,
+						verifiedExecID,
+						deviceDir,
+						ucentralImage,
+						expectedImageID,
+						stPost,
+						true,
+					); aErr != nil {
+						shouldReconcile = true
+						return fmt.Errorf("%w: authorization invalid after restart: %v", errDiscoveryDeferredByLifecycle, aErr)
 					}
 				}
-			} else {
-				// Discovery must never start a stopped/missing ucentral-client container directly.
-				// Request lifecycle reconciliation (best-effort) so olg-pki2 validates boot,
-				// execution, serial, credentials, and expected image before starting it.
-				if _, lookErr := exec.LookPath("systemctl"); lookErr == nil {
-					tCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-					_ = exec.CommandContext(tCtx, "systemctl", "start", "--no-block", "olg-pki2.service").Run()
-					cancel()
-				}
-				return fmt.Errorf("%w: ucentral-client is not running; requested lifecycle reconciliation", errDiscoveryDeferredByLifecycle)
 			}
-		}
-		return nil
+			return nil
+		})
 	})
+
+	// Request lifecycle reconciliation strictly outside locks so lifecycle is never blocked waiting on us.
+	if shouldReconcile && !isResetActive(deps.RebootRequiredPath) && deps.RequestReconcile != nil {
+		deps.RequestReconcile(ctx)
+	}
+	return applyErr
 }
 
 // DefaultClearDiscoveryCandidate clears `cloud.url` and `cloud.tls.server_name` in config.json
@@ -983,7 +1204,7 @@ func clearDiscoveryCandidateSerialized(ctx context.Context, configPath, composeF
 	})
 }
 
-func checkLifecycleAllowsDiscoveryApply(cloudStatePath, rebootMarkerPath, authPath string) error {
+func checkCloudStateAllowsDiscoveryApply(cloudStatePath, rebootMarkerPath string) error {
 	if strings.TrimSpace(rebootMarkerPath) != "" {
 		if _, err := os.Stat(rebootMarkerPath); err == nil {
 			return fmt.Errorf("%w: blocked by reboot-required/reset marker %q", errDiscoveryDeferredByLifecycle, rebootMarkerPath)
@@ -991,41 +1212,25 @@ func checkLifecycleAllowsDiscoveryApply(cloudStatePath, rebootMarkerPath, authPa
 			return fmt.Errorf("%w: stat reboot-required marker %q: %v", errDiscoveryDeferredByLifecycle, rebootMarkerPath, err)
 		}
 	}
-	var cs CloudStateRecord
-	if strings.TrimSpace(cloudStatePath) != "" {
-		raw, err := os.ReadFile(cloudStatePath)
-		if err != nil {
-			return fmt.Errorf("%w: read lifecycle cloud state %q: %v", errDiscoveryDeferredByLifecycle, cloudStatePath, err)
-		}
-		if err := json.Unmarshal(raw, &cs); err != nil {
-			return fmt.Errorf("%w: parse lifecycle cloud state %q: %v", errDiscoveryDeferredByLifecycle, cloudStatePath, err)
-		}
-		if cs.State == CloudStateEnrollmentBlocked || cs.State == CloudStateIsolationFailure {
-			return fmt.Errorf("%w: blocked by PKI lifecycle state %q", errDiscoveryDeferredByLifecycle, cs.State)
-		}
-		if cs.CredentialsState != CloudStateCredentialsReady {
-			return fmt.Errorf("%w: operational credentials not ready (credentials_state=%q)", errDiscoveryDeferredByLifecycle, cs.CredentialsState)
-		}
-		if cs.ContainerState != CloudStateUCentralStarted {
-			return fmt.Errorf("%w: ucentral container not authorized/started (container_state=%q)", errDiscoveryDeferredByLifecycle, cs.ContainerState)
-		}
+	if strings.TrimSpace(cloudStatePath) == "" {
+		return fmt.Errorf("%w: cloud-state path is empty", errDiscoveryDeferredByLifecycle)
 	}
-	if strings.TrimSpace(authPath) != "" {
-		authRaw, err := os.ReadFile(authPath)
-		if err != nil {
-			return fmt.Errorf("%w: read lifecycle authorization %q: %v", errDiscoveryDeferredByLifecycle, authPath, err)
-		}
-		var auth UCentralAuthRecord
-		if err := json.Unmarshal(authRaw, &auth); err != nil {
-			return fmt.Errorf("%w: parse lifecycle authorization %q: %v", errDiscoveryDeferredByLifecycle, authPath, err)
-		}
-		if strings.TrimSpace(auth.BootID) == "" || strings.TrimSpace(auth.ExecutionID) == "" ||
-			strings.TrimSpace(auth.Serial) == "" || strings.TrimSpace(auth.CredentialFingerprint) == "" {
-			return fmt.Errorf("%w: incomplete lifecycle authorization record %q", errDiscoveryDeferredByLifecycle, authPath)
-		}
-		if strings.TrimSpace(cs.Serial) != "" && !strings.EqualFold(strings.TrimSpace(cs.Serial), strings.TrimSpace(auth.Serial)) {
-			return fmt.Errorf("%w: lifecycle authorization serial %q does not match cloud state serial %q", errDiscoveryDeferredByLifecycle, auth.Serial, cs.Serial)
-		}
+	raw, err := os.ReadFile(cloudStatePath)
+	if err != nil {
+		return fmt.Errorf("%w: read lifecycle cloud state %q: %v", errDiscoveryDeferredByLifecycle, cloudStatePath, err)
+	}
+	var cs CloudStateRecord
+	if err := json.Unmarshal(raw, &cs); err != nil {
+		return fmt.Errorf("%w: parse lifecycle cloud state %q: %v", errDiscoveryDeferredByLifecycle, cloudStatePath, err)
+	}
+	if cs.State == CloudStateEnrollmentBlocked || cs.State == CloudStateIsolationFailure {
+		return fmt.Errorf("%w: blocked by PKI lifecycle state %q", errDiscoveryDeferredByLifecycle, cs.State)
+	}
+	if cs.CredentialsState != CloudStateCredentialsReady {
+		return fmt.Errorf("%w: operational credentials not ready (credentials_state=%q)", errDiscoveryDeferredByLifecycle, cs.CredentialsState)
+	}
+	if cs.ContainerState != CloudStateUCentralStarted {
+		return fmt.Errorf("%w: ucentral container not authorized/started (container_state=%q)", errDiscoveryDeferredByLifecycle, cs.ContainerState)
 	}
 	return nil
 }

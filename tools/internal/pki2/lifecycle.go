@@ -414,8 +414,6 @@ func runLifecycleStep(ctx context.Context, opts LifecycleOptions, failureAttempt
 	credsValid := verifyInstalledOperationalAndConsumerPaths(opts, factoryDir, deviceDir, opCAPath, bootCtx.Serial, now) == nil
 	if containerState != nil && containerState.Running {
 		// Container is already running: preserve it ONLY if runtime auth + credentials + image match.
-		authRec, authErr := loadUCentralAuthRecord(opts.UCentralAuthPath)
-		curFP, curGen := computeOperationalFingerprint(deviceDir)
 		expectedImageID, idErr := opts.ExpectedImageID(ctx, ucentralImage)
 		if idErr != nil {
 			_ = os.Remove(opts.UCentralAuthPath)
@@ -436,28 +434,16 @@ func runLifecycleStep(ctx context.Context, opts LifecycleOptions, failureAttempt
 			})
 			return false, backoff, failureAttempt + 1, retErr
 		}
-		imageMatches := strings.TrimSpace(authRecImage(authRec)) != "" &&
-			strings.TrimSpace(containerState.Image) != "" &&
-			strings.TrimSpace(authRecImage(authRec)) == ucentralImage &&
-			strings.TrimSpace(containerState.Image) == ucentralImage
-		if imageMatches && expectedImageID != "" {
-			imageMatches = strings.TrimSpace(authRec.ImageID) != "" &&
-				strings.TrimSpace(containerState.ImageID) != "" &&
-				strings.TrimSpace(authRec.ImageID) == expectedImageID &&
-				strings.TrimSpace(containerState.ImageID) == expectedImageID
-		} else if imageMatches && (strings.TrimSpace(authRec.ImageID) != "" || strings.TrimSpace(containerState.ImageID) != "") {
-			imageMatches = strings.TrimSpace(authRec.ImageID) != "" &&
-				strings.TrimSpace(containerState.ImageID) != "" &&
-				strings.TrimSpace(authRec.ImageID) == strings.TrimSpace(containerState.ImageID)
-		}
-		if credsValid && authErr == nil &&
-			authRec.BootID == bootCtx.BootID &&
-			authRec.ExecutionID == expectedExecID &&
-			authRec.Serial == bootCtx.Serial &&
-			authRec.ContainerID == containerState.ContainerID &&
-			imageMatches &&
-			authRec.CredentialFingerprint == curFP &&
-			authRec.CredentialGeneration == curGen {
+		if _, authErr := verifyAuthorizedRunningContainer(
+			opts.UCentralAuthPath,
+			bootCtx,
+			expectedExecID,
+			deviceDir,
+			ucentralImage,
+			expectedImageID,
+			containerState,
+			credsValid,
+		); authErr == nil {
 			_ = os.Remove(filepath.Join(deviceDir, PendingEnrollFileName))
 			_ = writeCloudState(opts.CloudStatePath, CloudStateRecord{
 				State:             CloudStateUCentralStarted,
@@ -1508,6 +1494,77 @@ func validateCurrentAuthorization(
 	}
 	bootCtx.Serial = normSerial
 	return &bootCtx, false, nil
+}
+
+// verifyAuthorizedRunningContainer validates that a running ucentral-client container matches
+// the current verified boot context, execution ID, serial, active operational credentials,
+// expected image reference/ID, and persisted ucentral-auth.json record.
+// This check is purely local and performs no EST or network calls.
+func verifyAuthorizedRunningContainer(
+	authPath string,
+	bootCtx *BootPKI2Context,
+	expectedExecID string,
+	deviceDir string,
+	ucentralImage string,
+	expectedImageID string,
+	containerState *UCentralContainerState,
+	credsValid bool,
+) (*UCentralAuthRecord, error) {
+	if bootCtx == nil {
+		return nil, errors.New("missing verified boot context")
+	}
+	if !credsValid {
+		return nil, errors.New("installed operational credentials are invalid")
+	}
+	if containerState == nil || !containerState.Running || strings.TrimSpace(containerState.ContainerID) == "" {
+		return nil, errors.New("ucentral-client container is not running")
+	}
+	authRec, err := loadUCentralAuthRecord(authPath)
+	if err != nil {
+		return nil, fmt.Errorf("read lifecycle authorization %q: %w", authPath, err)
+	}
+	if strings.TrimSpace(authRec.BootID) == "" || strings.TrimSpace(authRec.ExecutionID) == "" ||
+		strings.TrimSpace(authRec.Serial) == "" || strings.TrimSpace(authRec.CredentialFingerprint) == "" ||
+		strings.TrimSpace(authRec.ContainerID) == "" {
+		return nil, fmt.Errorf("incomplete lifecycle authorization record %q", authPath)
+	}
+	if authRec.BootID != bootCtx.BootID {
+		return nil, fmt.Errorf("authorization boot_id %q does not match context boot_id %q", authRec.BootID, bootCtx.BootID)
+	}
+	if authRec.ExecutionID != expectedExecID {
+		return nil, fmt.Errorf("authorization execution_id %q does not match expected %q", authRec.ExecutionID, expectedExecID)
+	}
+	if authRec.Serial != bootCtx.Serial {
+		return nil, fmt.Errorf("authorization serial %q does not match context serial %q", authRec.Serial, bootCtx.Serial)
+	}
+	if authRec.ContainerID != containerState.ContainerID {
+		return nil, fmt.Errorf("authorization container_id %q does not match live container_id %q", authRec.ContainerID, containerState.ContainerID)
+	}
+	recImg := strings.TrimSpace(authRecImage(authRec))
+	obsImg := strings.TrimSpace(containerState.Image)
+	if recImg == "" || obsImg == "" || recImg != ucentralImage || obsImg != ucentralImage {
+		return nil, fmt.Errorf("container image mismatch (auth=%q live=%q expected=%q)", recImg, obsImg, ucentralImage)
+	}
+	expID := strings.TrimSpace(expectedImageID)
+	recID := strings.TrimSpace(authRec.ImageID)
+	obsID := strings.TrimSpace(containerState.ImageID)
+	if expID != "" {
+		if recID == "" || obsID == "" || recID != expID || obsID != expID {
+			return nil, fmt.Errorf("container image_id mismatch (auth=%q live=%q expected=%q)", recID, obsID, expID)
+		}
+	} else if recID != "" || obsID != "" {
+		if recID == "" || obsID == "" || recID != obsID {
+			return nil, fmt.Errorf("container image_id mismatch (auth=%q live=%q)", recID, obsID)
+		}
+	}
+	curFP, curGen := computeOperationalFingerprint(deviceDir)
+	if authRec.CredentialFingerprint != curFP {
+		return nil, errors.New("authorization credential fingerprint does not match active credentials")
+	}
+	if authRec.CredentialGeneration != curGen {
+		return nil, fmt.Errorf("authorization credential generation %q does not match active %q", authRec.CredentialGeneration, curGen)
+	}
+	return authRec, nil
 }
 
 func readSafeRegularJSONFile(path string) ([]byte, error) {

@@ -66,11 +66,51 @@ if [ -z "$TARGET_ROOT" ]; then
     fi
   fi
   COMPOSE_FILE="${OLG_RESET_COMPOSE_FILE:-/opt/olg/docker-compose.yml}"
-  if [ -f "$COMPOSE_FILE" ] && command -v docker >/dev/null 2>&1; then
-    if ! pki2_stop_ucentral_client "$COMPOSE_FILE"; then
-      log_error "Failed to stop ucentral-client; aborting reset without deleting operational state."
+  if [ ! -f "$COMPOSE_FILE" ]; then
+    log_error "Compose file $COMPOSE_FILE missing; cannot confirm ucentral-client/nats-server are stopped. Aborting reset."
+    exit 1
+  fi
+  if ! command -v docker >/dev/null 2>&1; then
+    log_error "docker CLI missing; cannot confirm ucentral-client/nats-server are stopped. Aborting reset."
+    exit 1
+  fi
+  if ! pki2_stop_ucentral_client "$COMPOSE_FILE"; then
+    log_error "Failed to stop ucentral-client; aborting reset without deleting operational state."
+    exit 1
+  fi
+
+  # Stop nats-server before removing KV_discovery_state from disk so a live broker cannot hold
+  # open files or accept new leases from vyos-nats-agent during cleanup.
+  NATS_STOP_TIMEOUT="${OLG_NATS_STOP_TIMEOUT_SECS:-15}"
+  if command -v timeout >/dev/null 2>&1; then
+    if ! timeout "$NATS_STOP_TIMEOUT" docker compose -f "$COMPOSE_FILE" stop nats-server >/dev/null 2>&1; then
+      log_error "Failed or timed out stopping nats-server; aborting reset without deleting operational state."
       exit 1
     fi
+  else
+    if ! docker compose -f "$COMPOSE_FILE" stop nats-server >/dev/null 2>&1; then
+      log_error "Failed to stop nats-server; aborting reset without deleting operational state."
+      exit 1
+    fi
+  fi
+  if ! nats_cid=$(docker compose -f "$COMPOSE_FILE" ps -q -a nats-server 2>/dev/null); then
+    log_error "Failed to inspect nats-server via docker compose ps; aborting reset without deleting operational state."
+    exit 1
+  fi
+  nats_cid="${nats_cid%%$'\n'*}"
+  if [ -n "$nats_cid" ]; then
+    if ! nats_status=$(docker inspect --format '{{.State.Status}}' "$nats_cid" 2>/dev/null); then
+      log_error "Failed to inspect nats-server container status ($nats_cid); aborting reset without deleting operational state."
+      exit 1
+    fi
+    case "$nats_status" in
+      exited|created|dead|stopped)
+        ;;
+      *)
+        log_error "nats-server container ($nats_cid) is not stopped (status=${nats_status}); aborting reset without deleting operational state."
+        exit 1
+        ;;
+    esac
   fi
 fi
 
@@ -89,7 +129,14 @@ rm -f  "${TARGET_ROOT}/run/olg/local-state.json"
 # Remove only the persisted discovery_state JetStream KV stream so pre-reset DHCP leases
 # cannot survive factory reset while preserving OLG_CERTS and unrelated streams (e.g. cfg_desired).
 if [ -d "${TARGET_ROOT}/opt/olg/data/nats" ]; then
-  find "${TARGET_ROOT}/opt/olg/data/nats" -type d -name "KV_discovery_state" -exec rm -rf {} +
+  if ! find "${TARGET_ROOT}/opt/olg/data/nats" -type d -name "KV_discovery_state" -exec rm -rf {} +; then
+    log_error "Failed to remove persisted KV_discovery_state stream directory."
+    exit 1
+  fi
+  if [ -n "$(find "${TARGET_ROOT}/opt/olg/data/nats" -type d -name "KV_discovery_state" 2>/dev/null)" ]; then
+    log_error "Persisted KV_discovery_state stream directory still exists after cleanup."
+    exit 1
+  fi
 fi
 
 echo "OLG operational state cleared; /etc/olg/factory preserved. Full system reboot is required."

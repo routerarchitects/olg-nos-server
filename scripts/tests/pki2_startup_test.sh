@@ -680,4 +680,14 @@ if [ ! -f "$RST_ROOT/etc/olg/factory/birth.crt" ]; then
   exit 1
 fi
 
+# 19. Verify live reset stops ucentral-client then nats-server and aborts if NATS is still running
+if ! grep -q 'docker compose -f "\$COMPOSE_FILE" stop nats-server' "$REPO_ROOT/scripts/reset_appliance.sh"; then
+  echo "FAIL: reset_appliance.sh must stop nats-server before removing KV_discovery_state" >&2
+  exit 1
+fi
+if ! grep -q "docker inspect --format '{{.State.Status}}'" "$REPO_ROOT/scripts/reset_appliance.sh"; then
+  echo "FAIL: reset_appliance.sh must verify nats-server container status after stop" >&2
+  exit 1
+fi
+
 echo "PASS: pki2_startup_test.sh"
