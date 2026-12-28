@@ -1954,6 +1954,48 @@ build_vyos() {
     log "Injected /etc/udev/rules.d/70-persistent-net.rules from template."
   fi
 
+  # 5. PKI 2.0 Phase 5 DHCP discovery exit hook
+  if [ -f "${SCRIPT_DIR}/scripts/vyos/olg-discovery" ]; then
+    sudo mkdir -p "$root_target/etc/dhcp/dhclient-exit-hooks.d"
+    sudo cp -f "${SCRIPT_DIR}/scripts/vyos/olg-discovery" "$root_target/etc/dhcp/dhclient-exit-hooks.d/olg-discovery"
+    sudo chmod 0755 "$root_target/etc/dhcp/dhclient-exit-hooks.d/olg-discovery"
+    log "Injected /etc/dhcp/dhclient-exit-hooks.d/olg-discovery."
+  fi
+
+  # 6. Request DHCPv4 Options 138 (CAPWAP AC IPv4) and 224 (OLG controller FQDN) in Option 55
+  local dhclient_tpl="$root_target/usr/share/vyos/templates/dhcp-client/ipv4.j2"
+  if [ -f "$dhclient_tpl" ]; then
+    sudo python3 - "$dhclient_tpl" <<'EOF_DHCP_TPL'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+orig = s
+anchor_def = "option rfc3442-classless-static-routes code 121 = array of unsigned integer 8;\n"
+anchor_req = "rfc3442-classless-static-routes, domain-name, interface-mtu;"
+if "option capwap-ac code 138" not in s:
+    if anchor_def not in s:
+        sys.exit(f"ERROR: expected option 121 definition anchor not found in {p}")
+    s = s.replace(
+        anchor_def,
+        anchor_def
+        + "option capwap-ac code 138 = array of ip-address;\n"
+        + "option olg-controller-fqdn code 224 = text;\n",
+        1,
+    )
+if "capwap-ac, olg-controller-fqdn" not in s:
+    if anchor_req not in s:
+        sys.exit(f"ERROR: expected request list anchor not found in {p}")
+    s = s.replace(
+        anchor_req,
+        "rfc3442-classless-static-routes, domain-name, interface-mtu,\n        capwap-ac, olg-controller-fqdn;",
+        1,
+    )
+if s != orig:
+    open(p, "w").write(s)
+EOF_DHCP_TPL
+    log "Patched $dhclient_tpl to request DHCPv4 Options 138 and 224."
+  fi
+
   # Enable serial console on ttyS0 for 'virsh console' with unblocked agetty
   sudo mkdir -p "$root_target/etc/systemd/system/serial-getty@ttyS0.service.d"
   cat <<'EOF_GETTY' | sudo tee "$root_target/etc/systemd/system/serial-getty@ttyS0.service.d/override.conf" >/dev/null

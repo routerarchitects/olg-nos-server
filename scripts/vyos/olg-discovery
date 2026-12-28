@@ -10,20 +10,52 @@ fi
 # If the WAN port is enslaved to a bridge (e.g. br0), resolve the bridge master from sysfs.
 # If WAN identity cannot be established, fail closed and do not publish discovery state.
 expected_wan=""
+expected_wan_mac=""
+expected_host_port=""
 for map_file in "${OLG_INTERFACE_MAP_FILE:-/etc/olg/secrets/interface_map.json}" "/etc/ucentral/interface_map.json"; do
     if [ -r "$map_file" ] && command -v jq >/dev/null 2>&1; then
         expected_wan=$(jq -r 'first(.mappings[]? | select(.role == "wan") | .vyos_port) // empty' "$map_file" 2>/dev/null || true)
-        if [ -n "$expected_wan" ]; then
+        expected_wan_mac=$(jq -r 'first(.mappings[]? | select(.role == "wan") | .mac_address) // empty' "$map_file" 2>/dev/null || true)
+        expected_host_port=$(jq -r 'first(.mappings[]? | select(.role == "wan") | .host_port) // empty' "$map_file" 2>/dev/null || true)
+        if [ -n "$expected_wan" ] || [ -n "$expected_wan_mac" ] || [ -n "$expected_host_port" ]; then
             break
         fi
     fi
 done
 
+sys_net_dir="${OLG_SYS_CLASS_NET:-/sys/class/net}"
+# On VyOS, interface_map.json vyos_port may be a logical name (e.g. "wan") rather than the
+# kernel netdev name (e.g. "eth0"). Fall back to matching the WAN mac_address or host_port.
+if [ -n "$expected_wan" ] && [ ! -e "${sys_net_dir}/${expected_wan}" ]; then
+    resolved_if=""
+    if [ -n "$expected_wan_mac" ]; then
+        target_mac=$(printf '%s' "$expected_wan_mac" | tr '[:upper:]' '[:lower:]')
+        for addr_file in "${sys_net_dir}"/*/address; do
+            [ -r "$addr_file" ] || continue
+            dev_dir=$(dirname "$addr_file")
+            dev_name=$(basename "$dev_dir")
+            case "$dev_name" in
+                lo|mgmt*|br*) continue ;;
+            esac
+            dev_mac=$(tr '[:upper:]' '[:lower:]' < "$addr_file" 2>/dev/null || true)
+            if [ "$dev_mac" = "$target_mac" ]; then
+                resolved_if="$dev_name"
+                break
+            fi
+        done
+    fi
+    if [ -z "$resolved_if" ] && [ -n "$expected_host_port" ] && [ -e "${sys_net_dir}/${expected_host_port}" ]; then
+        resolved_if="$expected_host_port"
+    fi
+    if [ -n "$resolved_if" ]; then
+        expected_wan="$resolved_if"
+    fi
+fi
+
 if [ -z "$expected_wan" ]; then
     return 0 2>/dev/null || exit 0
 fi
 
-sys_net_dir="${OLG_SYS_CLASS_NET:-/sys/class/net}"
 if [ -e "${sys_net_dir}/${expected_wan}/master" ]; then
     master_path=$(readlink "${sys_net_dir}/${expected_wan}/master" 2>/dev/null || true)
     if [ -n "$master_path" ]; then
@@ -64,7 +96,7 @@ else
     lease_expiry=$((now_ts + lease_secs))
     lease_ip="${new_ip_address:-}"
     opt138="${new_option_138:-${new_capwap_ac:-}}"
-    opt224="${new_option_224:-}"
+    opt224="${new_option_224:-${new_olg_controller_fqdn:-}}"
 fi
 
 json_escape() {
