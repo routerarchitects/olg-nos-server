@@ -569,13 +569,57 @@ if [ ! -f "$DISC_STATE_DIR/wan_dhcp_lease.json" ] || ! grep -q "bridged.example.
 fi
 
 # 15. Phase 5 Finding 6: discovery_state bucket failure must not exit startup_node.sh and must retry in background
-if grep -A 22 'bucket "discovery_state"' "$REPO_ROOT/scripts/startup_node.sh" | grep -q 'exit 1'; then
+if grep -A 24 'bucket "discovery_state"' "$REPO_ROOT/scripts/startup_node.sh" | grep -q 'exit 1'; then
   echo "FAIL: startup_node.sh must not abort local startup if discovery_state bucket provisioning fails" >&2
   exit 1
 fi
-if ! grep -A 22 'bucket "discovery_state"' "$REPO_ROOT/scripts/startup_node.sh" | grep -q 'delay=$((delay \* 2))'; then
+if ! grep -A 24 'bucket "discovery_state"' "$REPO_ROOT/scripts/startup_node.sh" | grep -q 'delay=$((delay \* 2))'; then
   echo "FAIL: startup_node.sh must retry discovery_state bucket provisioning with bounded backoff" >&2
   exit 1
+fi
+if ! grep -A 12 'retrying in background' "$REPO_ROOT/scripts/startup_node.sh" | grep -q 'exec 9>&-'; then
+  echo "FAIL: discovery_state retry subshell must close inherited fd 9 with 'exec 9>&-'" >&2
+  exit 1
+fi
+if grep -A 24 'retrying in background' "$REPO_ROOT/scripts/startup_node.sh" | grep -q 'flock -u'; then
+  echo "FAIL: discovery_state retry subshell must not run 'flock -u' (would unlock parent)" >&2
+  exit 1
+fi
+
+# 16. Verify fd 9 is NOT inherited by the background retry subshell (parent keeps lock; released on parent exit)
+if command -v flock >/dev/null 2>&1; then
+  FD9_LOCK="$TMP_DIR/orchestrator.lock"
+  FD9_PID_FILE="$TMP_DIR/retry_worker.pid"
+  FD9_PARENT_DONE="$TMP_DIR/parent_done"
+  bash -c '
+    exec 9>"$1"
+    flock -n 9 || exit 2
+    (
+      exec 9>&-
+      sleep 5
+    ) </dev/null >/dev/null 2>&1 &
+    worker_pid=$!
+    echo "$worker_pid" > "$2"
+    # While parent holds fd 9, a competing flock must fail
+    if flock -n "$1" true 2>/dev/null; then
+      kill "$worker_pid" 2>/dev/null || true
+      exit 3
+    fi
+    touch "$3"
+    # Parent exits now; worker is still sleeping for 5s
+  ' _ "$FD9_LOCK" "$FD9_PID_FILE" "$FD9_PARENT_DONE"
+  WORKER_PID=$(cat "$FD9_PID_FILE")
+  if [ ! -f "$FD9_PARENT_DONE" ] || ! kill -0 "$WORKER_PID" 2>/dev/null; then
+    echo "FAIL: expected retry worker (pid=$WORKER_PID) still running after parent exit" >&2
+    exit 1
+  fi
+  if ! flock -n "$FD9_LOCK" true; then
+    kill "$WORKER_PID" 2>/dev/null || true
+    echo "FAIL: lock still held after parent exited while retry worker was running" >&2
+    exit 1
+  fi
+  kill "$WORKER_PID" 2>/dev/null || true
+  wait "$WORKER_PID" 2>/dev/null || true
 fi
 
 echo "PASS: pki2_startup_test.sh"

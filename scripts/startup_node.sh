@@ -1079,6 +1079,7 @@ if ! "$KV_INIT_BIN" \
     --ensure-bucket; then
   log_warn "Failed to provision cloud discovery KV bucket 'discovery_state'; continuing local VyOS startup and retrying in background."
   (
+    exec 9>&-
     delay=5
     while ! "$KV_INIT_BIN" \
         --server "tls://127.0.0.1:4222" \
