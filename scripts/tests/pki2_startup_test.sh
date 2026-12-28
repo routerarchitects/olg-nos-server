@@ -646,4 +646,38 @@ for bad_url in \
   fi
 done
 
+# 18. Verify reset_appliance.sh clears KV_discovery_state and /run/olg/discovery.state.json
+# while preserving OLG_CERTS and unrelated JetStream streams (e.g. KV_cfg_desired).
+RST_ROOT="$TMP_DIR/reset_root"
+mkdir -p \
+  "$RST_ROOT/etc/olg/factory" \
+  "$RST_ROOT/etc/olg/device-certs" \
+  "$RST_ROOT/etc/olg/client" \
+  "$RST_ROOT/run/olg" \
+  "$RST_ROOT/opt/olg/data/nats/jetstream/\$G/streams/KV_discovery_state/msgs" \
+  "$RST_ROOT/opt/olg/data/nats/jetstream/\$G/streams/KV_cfg_desired/msgs"
+echo "birth" > "$RST_ROOT/etc/olg/factory/birth.crt"
+echo "op" > "$RST_ROOT/etc/olg/device-certs/operational.pem"
+echo "disc" > "$RST_ROOT/run/olg/discovery.state.json"
+echo "lease" > "$RST_ROOT/opt/olg/data/nats/jetstream/\$G/streams/KV_discovery_state/msgs/1.blk"
+echo "cfg" > "$RST_ROOT/opt/olg/data/nats/jetstream/\$G/streams/KV_cfg_desired/msgs/1.blk"
+
+bash "$REPO_ROOT/scripts/reset_appliance.sh" --target-root "$RST_ROOT" --no-reboot >/dev/null
+if [ -e "$RST_ROOT/opt/olg/data/nats/jetstream/\$G/streams/KV_discovery_state" ]; then
+  echo "FAIL: reset_appliance.sh must remove KV_discovery_state stream directory" >&2
+  exit 1
+fi
+if [ -e "$RST_ROOT/run/olg/discovery.state.json" ]; then
+  echo "FAIL: reset_appliance.sh must remove /run/olg/discovery.state.json" >&2
+  exit 1
+fi
+if [ ! -f "$RST_ROOT/opt/olg/data/nats/jetstream/\$G/streams/KV_cfg_desired/msgs/1.blk" ]; then
+  echo "FAIL: reset_appliance.sh must preserve unrelated KV_cfg_desired stream" >&2
+  exit 1
+fi
+if [ ! -f "$RST_ROOT/etc/olg/factory/birth.crt" ]; then
+  echo "FAIL: reset_appliance.sh must preserve /etc/olg/factory (OLG_CERTS)" >&2
+  exit 1
+fi
+
 echo "PASS: pki2_startup_test.sh"

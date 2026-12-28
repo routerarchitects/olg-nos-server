@@ -52,6 +52,10 @@ fi
 # 3. Quiesce credential-consuming services before deleting operational state.
 if [ -z "$TARGET_ROOT" ]; then
   if command -v systemctl >/dev/null 2>&1; then
+    if ! systemctl stop olg-pki2-discovery >/dev/null 2>&1 || systemctl is-active --quiet olg-pki2-discovery 2>/dev/null; then
+      log_error "Failed to stop olg-pki2-discovery; aborting reset without deleting operational state."
+      exit 1
+    fi
     if ! systemctl stop olg-pki2 >/dev/null 2>&1 || systemctl is-active --quiet olg-pki2 2>/dev/null; then
       log_error "Failed to stop olg-pki2; aborting reset without deleting operational state."
       exit 1
@@ -74,6 +78,7 @@ fi
 rm -rf "${TARGET_ROOT}/etc/olg/device-certs"/*
 rm -rf "${TARGET_ROOT}/etc/olg/client"/*
 rm -f  "${TARGET_ROOT}/etc/olg/discovery.state.json"
+rm -f  "${TARGET_ROOT}/run/olg/discovery.state.json"
 rm -f  "${TARGET_ROOT}/etc/olg/credential-generation.json"
 rm -f  "${TARGET_ROOT}/etc/ucentral/interface_map.json"
 rm -f  "${TARGET_ROOT}/run/olg/factory-verification.json"
@@ -81,6 +86,11 @@ rm -f  "${TARGET_ROOT}/run/olg/boot-pki2-context.json"
 rm -f  "${TARGET_ROOT}/run/olg/ucentral-auth.json"
 rm -f  "${TARGET_ROOT}/run/olg/cloud-state.json"
 rm -f  "${TARGET_ROOT}/run/olg/local-state.json"
+# Remove only the persisted discovery_state JetStream KV stream so pre-reset DHCP leases
+# cannot survive factory reset while preserving OLG_CERTS and unrelated streams (e.g. cfg_desired).
+if [ -d "${TARGET_ROOT}/opt/olg/data/nats" ]; then
+  find "${TARGET_ROOT}/opt/olg/data/nats" -type d -name "KV_discovery_state" -exec rm -rf {} +
+fi
 
 echo "OLG operational state cleared; /etc/olg/factory preserved. Full system reboot is required."
 if [ -z "$TARGET_ROOT" ] && [ "$NO_REBOOT" != "true" ]; then

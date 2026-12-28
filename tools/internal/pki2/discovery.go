@@ -76,6 +76,7 @@ type DiscoveryCandidate struct {
 type DiscoveryStateRecord struct {
 	State               DiscoveryState      `json:"state"`
 	Candidate           *DiscoveryCandidate `json:"candidate,omitempty"`
+	AppliedCandidate    *DiscoveryCandidate `json:"applied_candidate,omitempty"`
 	LastError           string              `json:"last_error,omitempty"`
 	ESTBootstrapPending bool                `json:"est_bootstrap_pending,omitempty"`
 	ValidatingSince     string              `json:"validating_since,omitempty"`
@@ -369,6 +370,10 @@ func StepDiscoveryFSM(ctx context.Context, opts DiscoveryOptions, rec *Discovery
 		next.LastError = err.Error()
 	}
 
+	isDHCPCandidate := func(c *DiscoveryCandidate) bool {
+		return c != nil && (c.Source == "dhcp_option_138" || c.Source == "dhcp_option_224")
+	}
+
 	purgedDHCP := false
 	purgeActiveDHCP := func() {
 		next.LastLeaseOption138 = ""
@@ -376,7 +381,7 @@ func StepDiscoveryFSM(ctx context.Context, opts DiscoveryOptions, rec *Discovery
 		next.LastLeaseIP = ""
 		next.LastLeaseExpiry = 0
 		next.AttemptedCandidates = nil
-		if next.Candidate != nil && (next.Candidate.Source == "dhcp_option_138" || next.Candidate.Source == "dhcp_option_224") {
+		if isDHCPCandidate(next.Candidate) || isDHCPCandidate(next.AppliedCandidate) {
 			purgedDHCP = true
 			next.PendingClear = true
 			next.State = DiscoveryStateDiscover
@@ -395,7 +400,7 @@ func StepDiscoveryFSM(ctx context.Context, opts DiscoveryOptions, rec *Discovery
 		isRenewal := lease.EventType == "RENEW" || lease.EventType == "REBIND"
 		sameIP := rec.LastLeaseIP != "" && leaseIP != "" && leaseIP == rec.LastLeaseIP
 		ipChanged := rec.LastLeaseIP != "" && leaseIP != rec.LastLeaseIP
-		activeIsDHCP := next.Candidate != nil && (next.Candidate.Source == "dhcp_option_138" || next.Candidate.Source == "dhcp_option_224")
+		activeIsDHCP := isDHCPCandidate(next.Candidate) || isDHCPCandidate(next.AppliedCandidate)
 
 		next.LastLeaseExpiry = lease.LeaseExpiry
 		next.LastLeaseIP = leaseIP
@@ -485,6 +490,7 @@ func StepDiscoveryFSM(ctx context.Context, opts DiscoveryOptions, rec *Discovery
 					return &next, clearErr
 				}
 				next.PendingClear = false
+				next.AppliedCandidate = nil
 			}
 			if estPending {
 				next.LastError = "EST_BOOTSTRAP_PENDING: operational credentials unavailable; CDS blocked"
@@ -516,6 +522,8 @@ func StepDiscoveryFSM(ctx context.Context, opts DiscoveryOptions, rec *Discovery
 			}
 		}
 		next.Candidate = &cand
+		appliedCopy := cand
+		next.AppliedCandidate = &appliedCopy
 		next.PendingClear = false
 		next.State = DiscoveryStateValidating
 		next.ValidatingSince = now.Format(time.RFC3339)

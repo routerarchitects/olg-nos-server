@@ -1355,6 +1355,62 @@ func TestDiscoveryFSMSameIPRenewalOmitsOptions(t *testing.T) {
 	}
 }
 
+func TestDiscoveryFSMPurgesAppliedDHCPAfterValidationTimeout(t *testing.T) {
+	now := time.Unix(1700000000, 0).UTC()
+	statePath := filepath.Join(t.TempDir(), "discovery.state.json")
+	var lease *WANDHCPLease
+	clearCalls := 0
+
+	opts := DiscoveryOptions{
+		DiscoveryStatePath:     statePath,
+		FlashGatewayPath:       filepath.Join(t.TempDir(), "no-flash"),
+		ImageDetailsPath:       filepath.Join(t.TempDir(), "no-img"),
+		LocalFQDN:              "",
+		ValidateTimeout:        120 * time.Second,
+		DNSResolver:            func(context.Context, string) ([]string, error) { return nil, errors.New("no dns") },
+		VerifyOperationalCreds: func(time.Time) error { return errors.New("no creds") },
+		Now:                    func() time.Time { return now },
+		ReadDHCPLease:          func(context.Context) (*WANDHCPLease, error) { return lease, nil },
+		ApplyCandidate:         func(context.Context, DiscoveryCandidate) error { return nil },
+		CheckControllerOnline:  func(context.Context, DiscoveryCandidate) (bool, error) { return false, nil },
+		ClearCandidate: func(context.Context) error {
+			clearCalls++
+			return nil
+		},
+	}
+
+	// 1. Apply DHCP Option 224 -> VALIDATING, AppliedCandidate recorded.
+	lease = &WANDHCPLease{
+		EventType:   "BOUND",
+		LeaseIP:     "192.0.2.10",
+		LeaseExpiry: now.Add(time.Hour).Unix(),
+		Option224:   "ctrl.example.com:15002",
+		Timestamp:   now.Unix(),
+	}
+	rec, err := StepDiscoveryFSM(context.Background(), opts, nil)
+	if err != nil || rec.State != DiscoveryStateValidating || rec.AppliedCandidate == nil || rec.AppliedCandidate.Source != "dhcp_option_224" {
+		t.Fatalf("expected VALIDATING with AppliedCandidate set, got rec=%+v err=%v", rec, err)
+	}
+
+	// 2. Validation timeout -> Candidate cleared, AppliedCandidate retained.
+	now = now.Add(121 * time.Second)
+	rec, err = StepDiscoveryFSM(context.Background(), opts, rec)
+	if err != nil || rec.State != DiscoveryStateDiscover || rec.Candidate != nil || rec.AppliedCandidate == nil {
+		t.Fatalf("expected timeout to clear Candidate while keeping AppliedCandidate, got rec=%+v err=%v", rec, err)
+	}
+
+	// 3. DHCP RELEASE with no fallback -> MUST invoke ClearCandidate and clear AppliedCandidate.
+	lease = &WANDHCPLease{
+		EventType:   "RELEASE",
+		LeaseExpiry: 0,
+		Timestamp:   now.Unix(),
+	}
+	rec, err = StepDiscoveryFSM(context.Background(), opts, rec)
+	if err != nil || clearCalls != 1 || rec.AppliedCandidate != nil || rec.PendingClear {
+		t.Fatalf("expected ClearCandidate after validation timeout + RELEASE, got rec=%+v clearCalls=%d err=%v", rec, clearCalls, err)
+	}
+}
+
 func TestReadUCentralWSStatusIncrementalCursor(t *testing.T) {
 	resetUCentralLogCursor()
 	defer resetUCentralLogCursor()
