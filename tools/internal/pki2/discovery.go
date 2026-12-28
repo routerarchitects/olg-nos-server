@@ -1121,7 +1121,7 @@ func applyDiscoveryCandidateWithDeps(ctx context.Context, configPath, composeFil
 					// Retain the valid desired endpoint separately so lifecycle can consume it once
 					// authorization checks pass, avoiding a circular wait after DHCP withdrawal.
 					if !isResetActive(deps.RebootRequiredPath) {
-						_ = savePendingDiscoveryEndpoint(deps.PendingEndpointPath, PendingDiscoveryEndpoint{
+						if pErr := savePendingDiscoveryEndpoint(deps.PendingEndpointPath, PendingDiscoveryEndpoint{
 							Source:      candidate.Source,
 							Endpoint:    candidate.Endpoint,
 							URL:         targetURL,
@@ -1130,7 +1130,10 @@ func applyDiscoveryCandidateWithDeps(ctx context.Context, configPath, composeFil
 							ExecutionID: verifiedExecID,
 							ExpiresAt:   candidate.ExpiresAt,
 							UpdatedAt:   deps.Now().UTC().Format(time.RFC3339),
-						})
+						}); pErr != nil {
+							clearPendingDiscoveryEndpoint(deps.PendingEndpointPath)
+							return fmt.Errorf("%w: save pending discovery endpoint %q: %v", errDiscoveryDeferredByLifecycle, deps.PendingEndpointPath, pErr)
+						}
 					}
 					shouldReconcile = true
 					return fmt.Errorf("%w: ucentral-client is not running; requested lifecycle reconciliation", errDiscoveryDeferredByLifecycle)
