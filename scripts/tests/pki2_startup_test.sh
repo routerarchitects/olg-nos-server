@@ -680,13 +680,184 @@ if [ ! -f "$RST_ROOT/etc/olg/factory/birth.crt" ]; then
   exit 1
 fi
 
-# 19. Verify live reset stops ucentral-client then nats-server and aborts if NATS is still running
-if ! grep -q 'docker compose -f "\$COMPOSE_FILE" stop nats-server' "$REPO_ROOT/scripts/reset_appliance.sh"; then
-  echo "FAIL: reset_appliance.sh must stop nats-server before removing KV_discovery_state" >&2
+# 19. Behavioral regression tests for live reset_appliance.sh NATS shutdown & verification
+LIVE_TEST_DIR="$(mktemp -d)"
+trap 'rm -rf "$LIVE_TEST_DIR"' EXIT
+
+setup_live_reset_fixture() {
+  local base="$1"
+  rm -rf "$base"
+  mkdir -p "$base/etc/olg/factory" "$base/etc/olg/device-certs" "$base/etc/olg/client" \
+           "$base/run/olg" "$base/opt/olg/data/nats/jetstream/\$G/streams/KV_discovery_state/msgs" \
+           "$base/opt/olg/data/nats/jetstream/\$G/streams/KV_cfg_desired/msgs"
+  echo "birth" > "$base/etc/olg/factory/birth.crt"
+  echo "op" > "$base/etc/olg/device-certs/operational.pem"
+  echo "client-cfg" > "$base/etc/olg/client/config.json"
+  echo "lease" > "$base/opt/olg/data/nats/jetstream/\$G/streams/KV_discovery_state/msgs/1.blk"
+  echo "cfg" > "$base/opt/olg/data/nats/jetstream/\$G/streams/KV_cfg_desired/msgs/1.blk"
+  echo "services: {}" > "$base/docker-compose.yml"
+}
+
+MOCK_BIN="$LIVE_TEST_DIR/bin"
+mkdir -p "$MOCK_BIN"
+LOG_FILE="$LIVE_TEST_DIR/ops.log"
+MODE_FILE="$LIVE_TEST_DIR/mode"
+
+cat > "$MOCK_BIN/systemctl" <<'EOF'
+#!/usr/bin/env bash
+if [ "$1" = "stop" ]; then
+  echo "systemctl stop $2" >> "$OLG_TEST_LOG"
+  exit 0
+fi
+if [ "$1" = "is-active" ]; then
   exit 1
 fi
-if ! grep -q "docker inspect --format '{{.State.Status}}'" "$REPO_ROOT/scripts/reset_appliance.sh"; then
-  echo "FAIL: reset_appliance.sh must verify nats-server container status after stop" >&2
+exit 0
+EOF
+chmod +x "$MOCK_BIN/systemctl"
+
+cat > "$MOCK_BIN/docker" <<'EOF'
+#!/usr/bin/env bash
+mode="$(cat "$OLG_TEST_MODE" 2>/dev/null || echo exited)"
+echo "docker $*" >> "$OLG_TEST_LOG"
+if [ "$1" = "compose" ] && [ "$4" = "stop" ] && [ "$5" = "ucentral-client" ]; then
+  exit 0
+fi
+if [ "$1" = "compose" ] && [ "$4" = "stop" ] && [ "$5" = "nats-server" ]; then
+  if [ "$mode" = "stop-timeout" ]; then
+    sleep 5
+    exit 0
+  fi
+  exit 0
+fi
+if [ "$1" = "compose" ] && [ "$4" = "ps" ]; then
+  if [ "${@: -1}" = "ucentral-client" ]; then
+    exit 0
+  fi
+  case "$mode" in
+    absent) exit 0 ;;
+    ambiguous) printf "nats-1\nnats-2\n"; exit 0 ;;
+    ps-timeout) sleep 5; exit 0 ;;
+    *) echo "nats-1"; exit 0 ;;
+  esac
+fi
+if [ "$1" = "inspect" ]; then
+  case "$mode" in
+    inspect-timeout) sleep 5; exit 0 ;;
+    inspect-fail) exit 1 ;;
+    running) echo "running"; exit 0 ;;
+    restarting) echo "restarting"; exit 0 ;;
+    *) echo "exited"; exit 0 ;;
+  esac
+fi
+exit 0
+EOF
+chmod +x "$MOCK_BIN/docker"
+
+run_live_reset_case() {
+  local mode="$1"
+  local expect_rc="$2"
+  local case_root="$LIVE_TEST_DIR/root-$mode"
+  setup_live_reset_fixture "$case_root"
+  : > "$LOG_FILE"
+  echo "$mode" > "$MODE_FILE"
+  local rc=0
+  PATH="$MOCK_BIN:$PATH" \
+    OLG_TEST_LOG="$LOG_FILE" \
+    OLG_TEST_MODE="$MODE_FILE" \
+    OLG_RESET_FS_ROOT="$case_root" \
+    OLG_RESET_COMPOSE_FILE="$case_root/docker-compose.yml" \
+    OLG_ALLOW_LIVE_NO_REBOOT=true \
+    OLG_NATS_STOP_TIMEOUT_SECS=1 \
+    OLG_NATS_INSPECT_TIMEOUT_SECS=1 \
+    bash "$REPO_ROOT/scripts/reset_appliance.sh" --no-reboot >/dev/null 2>&1 || rc=$?
+  if [ "$expect_rc" = "0" ] && [ "$rc" -ne 0 ]; then
+    echo "FAIL: reset_appliance.sh mode=$mode expected rc=0 got rc=$rc" >&2
+    exit 1
+  fi
+  if [ "$expect_rc" != "0" ] && [ "$rc" -eq 0 ]; then
+    echo "FAIL: reset_appliance.sh mode=$mode expected nonzero rc got 0" >&2
+    exit 1
+  fi
+  if [ ! -f "$case_root/run/olg/reboot-required" ]; then
+    echo "FAIL: reset_appliance.sh mode=$mode must retain /run/olg/reboot-required" >&2
+    exit 1
+  fi
+  if [ "$expect_rc" = "0" ]; then
+    if [ -e "$case_root/opt/olg/data/nats/jetstream/\$G/streams/KV_discovery_state" ]; then
+      echo "FAIL: reset_appliance.sh mode=$mode must remove KV_discovery_state" >&2
+      exit 1
+    fi
+    if [ ! -f "$case_root/opt/olg/data/nats/jetstream/\$G/streams/KV_cfg_desired/msgs/1.blk" ]; then
+      echo "FAIL: reset_appliance.sh mode=$mode must preserve KV_cfg_desired" >&2
+      exit 1
+    fi
+    if [ ! -f "$case_root/etc/olg/factory/birth.crt" ]; then
+      echo "FAIL: reset_appliance.sh mode=$mode must preserve /etc/olg/factory" >&2
+      exit 1
+    fi
+  else
+    if [ ! -f "$case_root/etc/olg/device-certs/operational.pem" ] || \
+       [ ! -f "$case_root/etc/olg/client/config.json" ] || \
+       [ ! -f "$case_root/opt/olg/data/nats/jetstream/\$G/streams/KV_discovery_state/msgs/1.blk" ]; then
+      echo "FAIL: reset_appliance.sh mode=$mode must NOT delete state when shutdown/verify fails" >&2
+      exit 1
+    fi
+  fi
+}
+
+# Success cases: stopped (exited) and absent
+run_live_reset_case "exited" 0
+# Verify ordering: ucentral-client stop precedes nats-server stop, then ps, then inspect
+uc_line="$(grep -n 'stop ucentral-client' "$LOG_FILE" | head -n1 | cut -d: -f1)"
+ns_line="$(grep -n 'stop nats-server' "$LOG_FILE" | head -n1 | cut -d: -f1)"
+ps_line="$(grep -n 'ps -q -a nats-server' "$LOG_FILE" | head -n1 | cut -d: -f1)"
+in_line="$(grep -n 'inspect --format' "$LOG_FILE" | head -n1 | cut -d: -f1)"
+if [ -z "$uc_line" ] || [ -z "$ns_line" ] || [ -z "$ps_line" ] || [ -z "$in_line" ] || \
+   ! [ "$uc_line" -lt "$ns_line" ] || ! [ "$ns_line" -lt "$ps_line" ] || ! [ "$ps_line" -lt "$in_line" ]; then
+  echo "FAIL: unexpected live reset shutdown order:" >&2
+  cat "$LOG_FILE" >&2
+  exit 1
+fi
+run_live_reset_case "absent" 0
+
+# Failure cases: must abort before deleting anything
+for fail_mode in running restarting ambiguous stop-timeout ps-timeout inspect-timeout inspect-fail; do
+  run_live_reset_case "$fail_mode" 1
+done
+
+# Missing docker binary must abort before deleting anything
+NO_DOCKER_ROOT="$LIVE_TEST_DIR/root-nodocker"
+setup_live_reset_fixture "$NO_DOCKER_ROOT"
+NO_DOCKER_BIN="$LIVE_TEST_DIR/nodocker-bin"
+mkdir -p "$NO_DOCKER_BIN"
+for tool in bash mkdir chmod printf exec flock dirname cd pwd cat sed rm find tr grep timeout; do
+  if p="$(command -v "$tool" 2>/dev/null)"; then
+    ln -sf "$p" "$NO_DOCKER_BIN/$tool"
+  fi
+done
+if PATH="$NO_DOCKER_BIN" \
+  OLG_RESET_FS_ROOT="$NO_DOCKER_ROOT" \
+  OLG_RESET_COMPOSE_FILE="$NO_DOCKER_ROOT/docker-compose.yml" \
+  OLG_ALLOW_LIVE_NO_REBOOT=true \
+  bash "$REPO_ROOT/scripts/reset_appliance.sh" --no-reboot >/dev/null 2>&1; then
+  echo "FAIL: reset_appliance.sh must abort when docker CLI is missing" >&2
+  exit 1
+fi
+if [ ! -f "$NO_DOCKER_ROOT/etc/olg/device-certs/operational.pem" ] || [ ! -f "$NO_DOCKER_ROOT/run/olg/reboot-required" ]; then
+  echo "FAIL: reset_appliance.sh must preserve state and marker when docker CLI is missing" >&2
+  exit 1
+fi
+
+# Offline --target-root must NOT invoke docker or systemctl
+OFFLINE_ROOT="$LIVE_TEST_DIR/root-offline"
+setup_live_reset_fixture "$OFFLINE_ROOT"
+: > "$LOG_FILE"
+PATH="$MOCK_BIN:$PATH" OLG_TEST_LOG="$LOG_FILE" \
+  bash "$REPO_ROOT/scripts/reset_appliance.sh" --target-root "$OFFLINE_ROOT" --no-reboot >/dev/null
+if [ -s "$LOG_FILE" ]; then
+  echo "FAIL: offline --target-root must not invoke docker or systemctl, saw:" >&2
+  cat "$LOG_FILE" >&2
   exit 1
 fi
 

@@ -1500,8 +1500,9 @@ func newDiscoveryAuthFixture(t *testing.T, initialCfg string) *discoveryAuthFixt
 			LocalStatePath:     localStatePath,
 			BootContextPath:    bootCtxPath,
 			CloudStatePath:     cloudStatePath,
-			RebootRequiredPath: rebootPath,
-			UCentralAuthPath:   authPath,
+			RebootRequiredPath:  rebootPath,
+			UCentralAuthPath:    authPath,
+			PendingEndpointPath: filepath.Join(dir, "discovery-pending.json"),
 			ReadBootID:         func() (string, error) { return "boot-1", nil },
 			Now:                time.Now,
 			VerifyOperational: func(OperationalVerificationOptions) (*OperationalVerificationResult, error) {
@@ -1805,4 +1806,96 @@ func TestApplyDiscoveryCandidateRacesAndVerifiedContainerRestart(t *testing.T) {
 			t.Fatal("expected RequestReconcile to be called")
 		}
 	})
+}
+
+func TestDiscoveryWithdrawalPendingEndpointLifecycleResume(t *testing.T) {
+	originalCfg := `{"cloud":{"tls":{"ca_file":"/etc/olg/device-certs/ca.pem"}}}`
+	fx := newDiscoveryAuthFixture(t, originalCfg)
+	now := time.Unix(1800000000, 0).UTC()
+	fx.deps.Now = func() time.Time { return now }
+
+	// 1. Fresh valid DHCP endpoint arrives while ucentral-client is stopped.
+	fx.deps.InspectUCentral = func(context.Context, string) (*UCentralContainerState, error) {
+		return &UCentralContainerState{Running: false}, nil
+	}
+	reconciled := 0
+	fx.deps.RequestReconcile = func(context.Context) { reconciled++ }
+	cand := DiscoveryCandidate{
+		Source:    "dhcp_option_224",
+		Endpoint:  "recovered.example.com:15002",
+		ExpiresAt: now.Add(time.Hour).Unix(),
+	}
+	err := applyDiscoveryCandidateWithDeps(context.Background(), fx.cfgPath, "docker-compose.yml", fx.deps, cand)
+	if !errors.Is(err, errDiscoveryDeferredByLifecycle) {
+		t.Fatalf("expected errDiscoveryDeferredByLifecycle while stopped, got %v", err)
+	}
+	if reconciled != 1 {
+		t.Fatalf("expected 1 reconcile request, got %d", reconciled)
+	}
+	// Active config.json remains untouched while pending endpoint is persisted separately.
+	afterDefer, _ := os.ReadFile(fx.cfgPath)
+	if string(afterDefer) != originalCfg {
+		t.Fatalf("config.json must stay unchanged while deferred, got %s", string(afterDefer))
+	}
+	pendingRaw, err := os.ReadFile(fx.deps.PendingEndpointPath)
+	if err != nil {
+		t.Fatalf("expected pending endpoint file %q to be written: %v", fx.deps.PendingEndpointPath, err)
+	}
+	var pending PendingDiscoveryEndpoint
+	if err := json.Unmarshal(pendingRaw, &pending); err != nil {
+		t.Fatalf("parse pending endpoint: %v", err)
+	}
+	if pending.URL != "wss://recovered.example.com:15002" || pending.ExpiresAt != cand.ExpiresAt {
+		t.Fatalf("unexpected pending endpoint: %+v", pending)
+	}
+
+	// 2. Expired pending endpoint must NOT be applied and must be removed.
+	expired := pending
+	expired.ExpiresAt = now.Add(-time.Second).Unix()
+	_ = savePendingDiscoveryEndpoint(fx.deps.PendingEndpointPath, expired)
+	if applied, err := applyValidPendingDiscoveryEndpoint(fx.deps.PendingEndpointPath, fx.cfgPath, "boot-1", "exec-1", now); err != nil || applied {
+		t.Fatalf("expired pending endpoint must not apply (applied=%v err=%v)", applied, err)
+	}
+	if _, err := os.Stat(fx.deps.PendingEndpointPath); !os.IsNotExist(err) {
+		t.Fatalf("expected expired pending endpoint file to be removed, err=%v", err)
+	}
+
+	// 3. Mismatched execution_id must NOT be applied and must be removed.
+	_ = savePendingDiscoveryEndpoint(fx.deps.PendingEndpointPath, pending)
+	if applied, err := applyValidPendingDiscoveryEndpoint(fx.deps.PendingEndpointPath, fx.cfgPath, "boot-1", "exec-new", now); err != nil || applied {
+		t.Fatalf("superseded pending endpoint must not apply (applied=%v err=%v)", applied, err)
+	}
+	if _, err := os.Stat(fx.deps.PendingEndpointPath); !os.IsNotExist(err) {
+		t.Fatalf("expected superseded pending endpoint file to be removed, err=%v", err)
+	}
+
+	// 4. Valid pending endpoint is consumed by lifecycle right before start.
+	_ = savePendingDiscoveryEndpoint(fx.deps.PendingEndpointPath, pending)
+	applied, err := applyValidPendingDiscoveryEndpoint(fx.deps.PendingEndpointPath, fx.cfgPath, "boot-1", "exec-1", now)
+	if err != nil || !applied {
+		t.Fatalf("expected valid pending endpoint to apply, applied=%v err=%v", applied, err)
+	}
+	afterResume, _ := os.ReadFile(fx.cfgPath)
+	if !strings.Contains(string(afterResume), "wss://recovered.example.com:15002") {
+		t.Fatalf("expected config.json to contain recovered endpoint, got %s", string(afterResume))
+	}
+
+	// 5. Once container is running & authorized, discovery clears any leftover pending endpoint.
+	fx.deps.InspectUCentral = func(context.Context, string) (*UCentralContainerState, error) {
+		return &UCentralContainerState{
+			Running:     true,
+			ContainerID: "cid-1",
+			Image:       "ucentral-client:latest",
+			ImageID:     "sha256:expected",
+		}, nil
+	}
+	fx.deps.CheckWSURL = func(context.Context, string) (string, error) {
+		return "wss://recovered.example.com:15002", nil
+	}
+	if err := applyDiscoveryCandidateWithDeps(context.Background(), fx.cfgPath, "docker-compose.yml", fx.deps, cand); err != nil {
+		t.Fatalf("expected authorized running apply to succeed, got %v", err)
+	}
+	if _, err := os.Stat(fx.deps.PendingEndpointPath); !os.IsNotExist(err) {
+		t.Fatalf("expected pending endpoint file to be cleared after authorized apply, err=%v", err)
+	}
 }

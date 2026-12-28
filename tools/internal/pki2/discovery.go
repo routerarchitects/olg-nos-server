@@ -66,10 +66,108 @@ type WANDHCPLease struct {
 	Timestamp   int64  `json:"timestamp"`
 }
 
+// PendingDiscoveryEndpoint retains a newly selected controller endpoint separately from
+// active client config.json while ucentral-client is stopped or awaiting lifecycle authorization.
+type PendingDiscoveryEndpoint struct {
+	Source      string `json:"source"`
+	Endpoint    string `json:"endpoint"`
+	URL         string `json:"url"`
+	ServerName  string `json:"server_name"`
+	BootID      string `json:"boot_id,omitempty"`
+	ExecutionID string `json:"execution_id,omitempty"`
+	ExpiresAt   int64  `json:"expires_at,omitempty"`
+	UpdatedAt   string `json:"updated_at"`
+}
+
+func savePendingDiscoveryEndpoint(path string, rec PendingDiscoveryEndpoint) error {
+	if strings.TrimSpace(path) == "" {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(rec, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeAtomicFile(path, append(data, '\n'), 0o600)
+}
+
+func clearPendingDiscoveryEndpoint(path string) {
+	if strings.TrimSpace(path) == "" {
+		return
+	}
+	_ = os.Remove(path)
+}
+
+func applyValidPendingDiscoveryEndpoint(pendingPath, clientConfigPath, bootID, executionID string, now time.Time) (bool, error) {
+	if strings.TrimSpace(pendingPath) == "" || strings.TrimSpace(clientConfigPath) == "" {
+		return false, nil
+	}
+	raw, err := readSafeRegularJSONFile(pendingPath)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			_ = os.Remove(pendingPath)
+		}
+		return false, nil
+	}
+	var rec PendingDiscoveryEndpoint
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		_ = os.Remove(pendingPath)
+		return false, err
+	}
+	if rec.BootID != "" && bootID != "" && rec.BootID != bootID {
+		_ = os.Remove(pendingPath)
+		return false, nil
+	}
+	if rec.ExecutionID != "" && executionID != "" && rec.ExecutionID != executionID {
+		_ = os.Remove(pendingPath)
+		return false, nil
+	}
+	if rec.ExpiresAt > 0 && now.Unix() >= rec.ExpiresAt {
+		_ = os.Remove(pendingPath)
+		return false, nil
+	}
+	targetURL, hostName, err := normalizeCandidateURL(rec.URL)
+	if err != nil {
+		_ = os.Remove(pendingPath)
+		return false, err
+	}
+	cfgRaw, err := os.ReadFile(clientConfigPath)
+	if err != nil {
+		return false, err
+	}
+	var cfg map[string]any
+	if err := json.Unmarshal(cfgRaw, &cfg); err != nil {
+		return false, err
+	}
+	cloudMap, ok := cfg["cloud"].(map[string]any)
+	if !ok {
+		cloudMap = map[string]any{}
+		cfg["cloud"] = cloudMap
+	}
+	tlsMap, ok := cloudMap["tls"].(map[string]any)
+	if !ok {
+		tlsMap = map[string]any{}
+		cloudMap["tls"] = tlsMap
+	}
+	cloudMap["url"] = targetURL
+	tlsMap["server_name"] = hostName
+	updated, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return false, err
+	}
+	if err := writeAtomicFile(clientConfigPath, append(updated, '\n'), 0o600); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // DiscoveryCandidate describes a resolved controller candidate.
 type DiscoveryCandidate struct {
-	Source   string `json:"source"`
-	Endpoint string `json:"endpoint"`
+	Source    string `json:"source"`
+	Endpoint  string `json:"endpoint"`
+	ExpiresAt int64  `json:"expires_at,omitempty"`
 }
 
 // DiscoveryStateRecord persists the Phase 5 FSM state to discovery.state.json.
@@ -313,10 +411,10 @@ func resolveDiscoveryCandidatesWithLeaseStatus(ctx context.Context, opts Discove
 	} else if lease != nil && ValidateWANDHCPLease(lease, now) == nil {
 		validLease = lease
 		if ep := strings.TrimSpace(lease.Option224); ep != "" {
-			appendIfValid(DiscoveryCandidate{Source: "dhcp_option_224", Endpoint: ep})
+			appendIfValid(DiscoveryCandidate{Source: "dhcp_option_224", Endpoint: ep, ExpiresAt: lease.LeaseExpiry})
 		}
 		if ep := strings.TrimSpace(lease.Option138); ep != "" {
-			appendIfValid(DiscoveryCandidate{Source: "dhcp_option_138", Endpoint: ep})
+			appendIfValid(DiscoveryCandidate{Source: "dhcp_option_138", Endpoint: ep, ExpiresAt: lease.LeaseExpiry})
 		}
 	}
 
@@ -831,14 +929,15 @@ func normalizeCandidateURL(endpoint string) (string, string, error) {
 }
 
 type discoveryApplyDeps struct {
-	LifecycleLockPath  string
-	AuthLockPath       string
-	LocalStatePath     string
-	BootContextPath    string
-	CloudStatePath     string
-	RebootRequiredPath string
-	UCentralAuthPath   string
-	ReadBootID         func() (string, error)
+	LifecycleLockPath   string
+	AuthLockPath        string
+	LocalStatePath      string
+	BootContextPath     string
+	CloudStatePath      string
+	RebootRequiredPath  string
+	UCentralAuthPath    string
+	PendingEndpointPath string
+	ReadBootID          func() (string, error)
 	Now                func() time.Time
 	VerifyOperational  func(OperationalVerificationOptions) (*OperationalVerificationResult, error)
 	InspectUCentral    func(ctx context.Context, composeFile string) (*UCentralContainerState, error)
@@ -855,8 +954,9 @@ func defaultDiscoveryApplyDeps() discoveryApplyDeps {
 		LocalStatePath:     DefaultLocalStatePath,
 		BootContextPath:    DefaultBootContextPath,
 		CloudStatePath:     DefaultCloudStatePath,
-		RebootRequiredPath: DefaultRebootRequiredPath,
-		UCentralAuthPath:   DefaultUCentralAuthPath,
+		RebootRequiredPath:  DefaultRebootRequiredPath,
+		UCentralAuthPath:    DefaultUCentralAuthPath,
+		PendingEndpointPath: DefaultPendingEndpointPath,
 		Now:                time.Now,
 		VerifyOperational:  VerifyOperationalCredentials,
 		InspectUCentral: func(ctx context.Context, composeFile string) (*UCentralContainerState, error) {
@@ -896,6 +996,9 @@ func (d discoveryApplyDeps) withDefaults() discoveryApplyDeps {
 	}
 	if strings.TrimSpace(d.UCentralAuthPath) == "" {
 		d.UCentralAuthPath = def.UCentralAuthPath
+	}
+	if strings.TrimSpace(d.PendingEndpointPath) == "" {
+		d.PendingEndpointPath = def.PendingEndpointPath
 	}
 	if d.Now == nil {
 		d.Now = def.Now
@@ -1002,6 +1105,20 @@ func applyDiscoveryCandidateWithDeps(ctx context.Context, configPath, composeFil
 				}
 				if st == nil || !st.Running {
 					// Discovery must never start a stopped/missing ucentral-client container directly.
+					// Retain the valid desired endpoint separately so lifecycle can consume it once
+					// authorization checks pass, avoiding a circular wait after DHCP withdrawal.
+					if !isResetActive(deps.RebootRequiredPath) {
+						_ = savePendingDiscoveryEndpoint(deps.PendingEndpointPath, PendingDiscoveryEndpoint{
+							Source:      candidate.Source,
+							Endpoint:    candidate.Endpoint,
+							URL:         targetURL,
+							ServerName:  hostName,
+							BootID:      bootCtx.BootID,
+							ExecutionID: verifiedExecID,
+							ExpiresAt:   candidate.ExpiresAt,
+							UpdatedAt:   deps.Now().UTC().Format(time.RFC3339),
+						})
+					}
 					shouldReconcile = true
 					return fmt.Errorf("%w: ucentral-client is not running; requested lifecycle reconciliation", errDiscoveryDeferredByLifecycle)
 				}
@@ -1129,6 +1246,7 @@ func applyDiscoveryCandidateWithDeps(ctx context.Context, configPath, composeFil
 					}
 				}
 			}
+			clearPendingDiscoveryEndpoint(deps.PendingEndpointPath)
 			return nil
 		})
 	})
@@ -1152,6 +1270,7 @@ func clearDiscoveryCandidateSerialized(ctx context.Context, configPath, composeF
 		lockPath = DefaultLifecycleLockPath
 	}
 	return withAuthLock(lockPath, 10*time.Second, func() error {
+		clearPendingDiscoveryEndpoint(DefaultPendingEndpointPath)
 		if strings.TrimSpace(configPath) != "" {
 			raw, err := os.ReadFile(configPath)
 			if err != nil && !os.IsNotExist(err) {

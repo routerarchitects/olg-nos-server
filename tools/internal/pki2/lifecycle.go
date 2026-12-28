@@ -27,7 +27,8 @@ const (
 	DefaultRebootRequiredPath = "/run/olg/reboot-required"
 	DefaultLifecycleLockPath  = "/run/olg/pki2-lifecycle.lock"
 	DefaultAuthLockPath       = "/run/olg/pki2-auth.lock"
-	DefaultUCentralAuthPath   = "/run/olg/ucentral-auth.json"
+	DefaultUCentralAuthPath    = "/run/olg/ucentral-auth.json"
+	DefaultPendingEndpointPath = "/run/olg/discovery-pending.json"
 	DefaultComposeFilePath    = "/opt/olg/docker-compose.yml"
 	DefaultDockerCacheDir     = "/opt/olg/docker-cache"
 	DefaultUCentralImage      = "ucentral-client:latest"
@@ -138,8 +139,10 @@ type LifecycleOptions struct {
 	RebootRequiredPath string
 	LifecycleLockPath  string
 	AuthLockPath       string
-	UCentralAuthPath   string
-	JournalPath        string
+	UCentralAuthPath    string
+	PendingEndpointPath string
+	ClientConfigPath    string
+	JournalPath         string
 
 	ESTURL            string
 	HostConfigPath    string
@@ -194,6 +197,12 @@ func (o LifecycleOptions) withDefaults() LifecycleOptions {
 	}
 	if strings.TrimSpace(o.UCentralAuthPath) == "" {
 		o.UCentralAuthPath = DefaultUCentralAuthPath
+	}
+	if strings.TrimSpace(o.PendingEndpointPath) == "" {
+		o.PendingEndpointPath = DefaultPendingEndpointPath
+	}
+	if strings.TrimSpace(o.ClientConfigPath) == "" {
+		o.ClientConfigPath = DefaultClientConfigPath
 	}
 	if o.InitialBackoff <= 0 {
 		o.InitialBackoff = 10 * time.Second
@@ -754,10 +763,21 @@ func activateAuthorizedUCentral(
 	}
 
 	var authRevoked bool
+	var consumedPending bool
 	startErr := withAuthLock(opts.AuthLockPath, 5*time.Second, func() error {
 		if _, _, aErr := validateCurrentAuthorization(ctx, opts, expectedExecID); aErr != nil {
 			authRevoked = true
 			return aErr
+		}
+		// Consume any still-valid pending discovery endpoint retained while uCentral was stopped.
+		if applied, pErr := applyValidPendingDiscoveryEndpoint(
+			opts.PendingEndpointPath,
+			opts.ClientConfigPath,
+			bootCtx.BootID,
+			expectedExecID,
+			opts.Now(),
+		); pErr == nil && applied {
+			consumedPending = true
 		}
 		return opts.StartUCentral(ctx, composeFile)
 	})
@@ -841,6 +861,9 @@ func activateAuthorizedUCentral(
 		ContainerID:           containerID,
 		UpdatedAt:             opts.Now().UTC().Format(time.RFC3339),
 	})
+	if consumedPending {
+		_ = os.Remove(opts.PendingEndpointPath)
+	}
 
 	_ = writeCloudState(opts.CloudStatePath, CloudStateRecord{
 		State:             CloudStateUCentralStarted,
