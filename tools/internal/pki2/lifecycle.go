@@ -770,13 +770,17 @@ func activateAuthorizedUCentral(
 			return aErr
 		}
 		// Consume any still-valid pending discovery endpoint retained while uCentral was stopped.
-		if applied, pErr := applyValidPendingDiscoveryEndpoint(
+		applied, pErr := applyValidPendingDiscoveryEndpoint(
 			opts.PendingEndpointPath,
 			opts.ClientConfigPath,
 			bootCtx.BootID,
 			expectedExecID,
 			opts.Now(),
-		); pErr == nil && applied {
+		)
+		if pErr != nil {
+			return fmt.Errorf("apply pending discovery endpoint: %w", pErr)
+		}
+		if applied {
 			consumedPending = true
 		}
 		return opts.StartUCentral(ctx, composeFile)

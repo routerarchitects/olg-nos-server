@@ -206,6 +206,7 @@ type DiscoveryOptions struct {
 	FactoryDir             string
 	OperationalCAPath      string
 	ClientConfigPath       string
+	PendingEndpointPath    string
 	ComposeFile            string
 	ValidateTimeout        time.Duration
 	OfflineTimeout         time.Duration
@@ -251,6 +252,9 @@ func (o DiscoveryOptions) withDefaults() DiscoveryOptions {
 	}
 	if strings.TrimSpace(o.ClientConfigPath) == "" {
 		o.ClientConfigPath = DefaultClientConfigPath
+	}
+	if strings.TrimSpace(o.PendingEndpointPath) == "" {
+		o.PendingEndpointPath = DefaultPendingEndpointPath
 	}
 	if strings.TrimSpace(o.ComposeFile) == "" {
 		o.ComposeFile = DefaultComposeFilePath
@@ -474,6 +478,9 @@ func StepDiscoveryFSM(ctx context.Context, opts DiscoveryOptions, rec *Discovery
 
 	purgedDHCP := false
 	purgeActiveDHCP := func() {
+		// Always invalidate any pending DHCP endpoint retained while uCentral was stopped,
+		// even if neither Candidate nor AppliedCandidate has been populated yet.
+		clearPendingDiscoveryEndpoint(opts.PendingEndpointPath)
 		next.LastLeaseOption138 = ""
 		next.LastLeaseOption224 = ""
 		next.LastLeaseIP = ""
@@ -1088,12 +1095,18 @@ func applyDiscoveryCandidateWithDeps(ctx context.Context, configPath, composeFil
 			deviceDir := firstNonEmpty(bootCtx.DeviceCertsDir, DefaultDeviceCertsDir)
 			opCAPath := firstNonEmpty(bootCtx.OperationalCAPath)
 			ucentralImage := firstNonEmpty(bootCtx.UCentralImage, DefaultUCentralImage)
-
-			credsValid := verifyInstalledOperationalAndConsumerPaths(lifeOpts, factoryDir, deviceDir, opCAPath, bootCtx.Serial, deps.Now()) == nil
-			if !credsValid {
-				shouldReconcile = true
-				return fmt.Errorf("%w: installed operational credentials invalid or unreadable", errDiscoveryDeferredByLifecycle)
+			if lifeOpts.HostEnvironment == "" {
+				hostCfgPath := firstNonEmpty(bootCtx.HostConfigPath, DefaultRuntimeConfigPath)
+				if cfg, cfgErr := LoadPKI2Config(hostCfgPath); cfgErr == nil && cfg != nil {
+					lifeOpts.HostEnvironment = cfg.Environment
+				}
 			}
+
+			if credsErr := verifyInstalledOperationalAndConsumerPaths(lifeOpts, factoryDir, deviceDir, opCAPath, bootCtx.Serial, deps.Now()); credsErr != nil {
+				shouldReconcile = true
+				return fmt.Errorf("%w: installed operational credentials invalid or unreadable: %v", errDiscoveryDeferredByLifecycle, credsErr)
+			}
+			credsValid := true
 
 			var verifiedContainerID string
 			var expectedImageID string

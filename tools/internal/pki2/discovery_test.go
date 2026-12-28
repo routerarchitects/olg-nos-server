@@ -1899,3 +1899,96 @@ func TestDiscoveryWithdrawalPendingEndpointLifecycleResume(t *testing.T) {
 		t.Fatalf("expected pending endpoint file to be cleared after authorized apply, err=%v", err)
 	}
 }
+
+func TestDiscoveryWithdrawalClearsDeferredPendingEndpointAndLifecyclePropagatesErrors(t *testing.T) {
+	now := time.Unix(1800000000, 0).UTC()
+	dir := t.TempDir()
+	pendingPath := filepath.Join(dir, "discovery-pending.json")
+	statePath := filepath.Join(dir, "discovery.state.json")
+
+	// 1. Seed a pending DHCP endpoint while neither Candidate nor AppliedCandidate is set
+	// (simulates discovery deferring before lifecycle starts uCentral).
+	_ = savePendingDiscoveryEndpoint(pendingPath, PendingDiscoveryEndpoint{
+		Source:      "dhcp_option_224",
+		Endpoint:    "withdrawn.example.com:15002",
+		URL:         "wss://withdrawn.example.com:15002",
+		ServerName:  "withdrawn.example.com",
+		BootID:      "boot-1",
+		ExecutionID: "exec-1",
+		ExpiresAt:   now.Add(time.Hour).Unix(),
+		UpdatedAt:   now.Format(time.RFC3339),
+	})
+
+	release := &WANDHCPLease{
+		EventType:   "RELEASE",
+		LeaseIP:     "192.0.2.10",
+		LeaseExpiry: 0,
+		Timestamp:   now.Unix(),
+	}
+	opts := DiscoveryOptions{
+		DiscoveryStatePath:     statePath,
+		PendingEndpointPath:    pendingPath,
+		FlashGatewayPath:       filepath.Join(dir, "no-flash"),
+		ImageDetailsPath:       filepath.Join(dir, "no-img"),
+		LocalFQDN:              "",
+		DNSResolver:            func(context.Context, string) ([]string, error) { return nil, errors.New("no dns") },
+		VerifyOperationalCreds: func(time.Time) error { return nil },
+		Now:                    func() time.Time { return now },
+		ReadDHCPLease:          func(context.Context) (*WANDHCPLease, error) { return release, nil },
+		QueryCDS:               func(context.Context, string) (string, error) { return "", nil },
+		ApplyCandidate:         func(context.Context, DiscoveryCandidate) error { return nil },
+		ClearCandidate:         func(context.Context) error { return nil },
+	}
+	rec := &DiscoveryStateRecord{
+		State:              DiscoveryStateDiscover,
+		LastLeaseIP:        "192.0.2.10",
+		LastLeaseOption224: "withdrawn.example.com:15002",
+		LastLeaseExpiry:    now.Add(time.Hour).Unix(),
+	}
+	if _, err := StepDiscoveryFSM(context.Background(), opts, rec); err != nil {
+		t.Fatalf("StepDiscoveryFSM on RELEASE: %v", err)
+	}
+	if _, err := os.Stat(pendingPath); !os.IsNotExist(err) {
+		t.Fatalf("expected pending endpoint to be deleted on DHCP RELEASE even when Candidate/AppliedCandidate are nil, err=%v", err)
+	}
+
+	// 2. Lifecycle must propagate errors from applyValidPendingDiscoveryEndpoint and NOT call StartUCentral.
+	fx := newDiscoveryAuthFixture(t, `{"cloud":{"tls":{}}}`)
+	// Write corrupt client config.json so applyValidPendingDiscoveryEndpoint returns a parse error.
+	_ = os.WriteFile(fx.cfgPath, []byte("{not-json"), 0o600)
+	_ = savePendingDiscoveryEndpoint(fx.deps.PendingEndpointPath, PendingDiscoveryEndpoint{
+		Source:      "dhcp_option_224",
+		Endpoint:    "recovered.example.com:15002",
+		URL:         "wss://recovered.example.com:15002",
+		ServerName:  "recovered.example.com",
+		BootID:      "boot-1",
+		ExecutionID: "exec-1",
+		ExpiresAt:   now.Add(time.Hour).Unix(),
+		UpdatedAt:   now.Format(time.RFC3339),
+	})
+	started := false
+	lifeOpts := (LifecycleOptions{
+		BootContextPath:     fx.deps.BootContextPath,
+		LocalStatePath:      fx.deps.LocalStatePath,
+		CloudStatePath:      fx.deps.CloudStatePath,
+		RebootRequiredPath:  fx.deps.RebootRequiredPath,
+		AuthLockPath:        fx.deps.AuthLockPath,
+		PendingEndpointPath: fx.deps.PendingEndpointPath,
+		ClientConfigPath:    fx.cfgPath,
+		ReadBootID:          fx.deps.ReadBootID,
+		Now:                 func() time.Time { return now },
+		EnsureUCentralImg:   func(context.Context, string, string) error { return nil },
+		StartUCentral: func(context.Context, string) error {
+			started = true
+			return nil
+		},
+	}).withDefaults()
+
+	_, _, _, err := activateAuthorizedUCentral(context.Background(), lifeOpts, &fx.bootCtx, "exec-1", "docker-compose.yml", fx.deviceDir, dir, "ucentral-client:latest", 0)
+	if err == nil || !strings.Contains(err.Error(), "apply pending discovery endpoint") {
+		t.Fatalf("expected apply pending discovery endpoint error, got %v", err)
+	}
+	if started {
+		t.Fatal("StartUCentral must NOT be called when applying pending endpoint fails")
+	}
+}
