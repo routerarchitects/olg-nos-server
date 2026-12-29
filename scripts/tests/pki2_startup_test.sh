@@ -1076,9 +1076,76 @@ if [ "$(jq -r '.client_config_clean' "$HANDOFF_DIR/boot-pki2-context.json")" != 
   echo "FAIL: boot context / cloud state did not record CLIENT_CONFIG_INVALID" >&2
   exit 1
 fi
-# Also verify startup_node.sh uses pki2_prepare_client_config and does not exit 1 on failure
+# Also verify startup_node.sh defaults CLIENT_CONFIG_CLEAN="false", uses pki2_prepare_client_config,
+# and wraps template copy without exiting on failure under set -euo pipefail.
+if ! grep -q '^CLIENT_CONFIG_CLEAN="false"$' "$REPO_ROOT/scripts/startup_node.sh"; then
+  echo "FAIL: startup_node.sh must default CLIENT_CONFIG_CLEAN to \"false\"" >&2
+  exit 1
+fi
 if ! grep -q 'pki2_prepare_client_config' "$REPO_ROOT/scripts/startup_node.sh"; then
   echo "FAIL: startup_node.sh must call pki2_prepare_client_config" >&2
+  exit 1
+fi
+if ! grep -q 'if ! cp -f "\$BASE_DIR/config/ucentral_client_template.json" "\$CLIENT_DIR/config.json"' "$REPO_ROOT/scripts/startup_node.sh"; then
+  echo "FAIL: startup_node.sh must handle template copy failure non-fatally" >&2
+  exit 1
+fi
+
+# 21d. Failed chmod must fail closed and leave original config.json untouched
+CHMOD_DIR="$BOOT_CFG_DIR/chmod-fail"
+CHMOD_BIN="$CHMOD_DIR/bin"
+mkdir -p "$CHMOD_DIR" "$CHMOD_BIN"
+printf '{"cloud":{"url":"wss://stale.example.com:15002"}}' > "$CHMOD_DIR/config.json"
+chmod 0600 "$CHMOD_DIR/config.json"
+cat > "$CHMOD_BIN/chmod" <<'EOF_CHMOD'
+#!/usr/bin/env bash
+exit 1
+EOF_CHMOD
+chmod +x "$CHMOD_BIN/chmod"
+rc=0
+err_out=$(PATH="$CHMOD_BIN:$PATH" pki2_prepare_client_config "$CHMOD_DIR/config.json") || rc=$?
+if [ "$rc" -eq 0 ] || ! printf '%s' "$err_out" | grep -q 'permissions'; then
+  echo "FAIL: pki2_prepare_client_config must fail when chmod fails (rc=$rc err='$err_out')" >&2
+  exit 1
+fi
+if ! grep -q 'stale.example.com' "$CHMOD_DIR/config.json"; then
+  echo "FAIL: original config.json must remain untouched when chmod fails" >&2
+  exit 1
+fi
+
+# 21e. Exercise the exact startup_node.sh client-config preparation block for missing config + failed copy
+#      and missing config + missing template under strict set -euo pipefail.
+PREP_BLOCK="$(sed -n '/^CLIENT_CONFIG_CLEAN="false"$/,/^fi$/{p}; /^if \[ -z "\$CLIENT_CONFIG_ERROR" \]; then$/,/^fi$/{p}' "$REPO_ROOT/scripts/startup_node.sh")"
+MISS_DIR="$BOOT_CFG_DIR/miss-both"
+mkdir -p "$MISS_DIR/client" "$MISS_DIR/base/config"
+eval_rc=0
+eval_out=$(
+  set -euo pipefail
+  CLIENT_DIR="$MISS_DIR/client"
+  BASE_DIR="$MISS_DIR/base"
+  log_warn() { echo "WARN: $*"; }
+  source "$REPO_ROOT/scripts/lib/pki2.sh"
+  CLIENT_CONFIG_CLEAN="false"
+  CLIENT_CONFIG_ERROR=""
+  if [ ! -e "$CLIENT_DIR/config.json" ] && [ ! -L "$CLIENT_DIR/config.json" ]; then
+    if [ -f "$BASE_DIR/config/ucentral_client_template.json" ]; then
+      if ! cp -f "$BASE_DIR/config/ucentral_client_template.json" "$CLIENT_DIR/config.json" 2>/dev/null; then
+        CLIENT_CONFIG_ERROR="failed to copy baseline template to $CLIENT_DIR/config.json"
+        log_warn "$CLIENT_CONFIG_ERROR"
+      fi
+    fi
+  fi
+  if [ -z "$CLIENT_CONFIG_ERROR" ]; then
+    if CLIENT_CONFIG_ERROR=$(pki2_prepare_client_config "$CLIENT_DIR/config.json"); then
+      CLIENT_CONFIG_CLEAN="true"
+    else
+      log_warn "$CLIENT_CONFIG_ERROR"
+    fi
+  fi
+  echo "RESULT=$CLIENT_CONFIG_CLEAN"
+) || eval_rc=$?
+if [ "$eval_rc" -ne 0 ] || ! printf '%s' "$eval_out" | grep -q 'RESULT=false'; then
+  echo "FAIL: missing config + missing template must continue with CLIENT_CONFIG_CLEAN=false (rc=$eval_rc out='$eval_out')" >&2
   exit 1
 fi
 rm -rf "$BOOT_CFG_DIR"

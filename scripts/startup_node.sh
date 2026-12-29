@@ -874,20 +874,25 @@ chmod 0644 "$DEVICE_CERTS_DIR"/*cert*.pem "$DEVICE_CERTS_DIR"/*.crt "$DEVICE_CER
 # Enforce secure directory permissions (0700 root:root for private dirs)
 chmod 0700 "$ETC_OLG_DIR" "$CONFIG_DIR" "$CERTS_DIR" "$JWT_DIR" "$CLIENT_DIR" "$GUEST_SECRETS_DIR" 2>/dev/null || true
 
-# Seed baseline uCentral client configuration if missing
-if [ ! -f "$CLIENT_DIR/config.json" ] && [ -f "$BASE_DIR/config/ucentral_client_template.json" ]; then
-  cp -f "$BASE_DIR/config/ucentral_client_template.json" "$CLIENT_DIR/config.json"
-fi
-
-# Clear any previously persisted cloud endpoint on boot so an expired DHCP-derived
-# controller URL can never survive reboot while /run/olg/discovery.state.json resets.
-# Failures MUST remain isolated from local NATS/VyOS startup: record the unverified
-# status so olg-pki2 keeps ucentral-client isolated and retries cleanup in Go.
-CLIENT_CONFIG_CLEAN="true"
+# Seed baseline uCentral client configuration if missing and strip any persisted stale
+# cloud.url / cloud.tls.server_name on boot. Default CLIENT_CONFIG_CLEAN to "false" so
+# missing config, failed template copy, parse/write/rename failure, or missing jq all
+# stay isolated from local NATS/VyOS startup while keeping ucentral-client blocked until
+# lifecycle verifies cleanup.
+CLIENT_CONFIG_CLEAN="false"
 CLIENT_CONFIG_ERROR=""
-if [ -f "$CLIENT_DIR/config.json" ] || [ -L "$CLIENT_DIR/config.json" ]; then
-  if ! CLIENT_CONFIG_ERROR=$(pki2_prepare_client_config "$CLIENT_DIR/config.json"); then
-    CLIENT_CONFIG_CLEAN="false"
+if [ ! -e "$CLIENT_DIR/config.json" ] && [ ! -L "$CLIENT_DIR/config.json" ]; then
+  if [ -f "$BASE_DIR/config/ucentral_client_template.json" ]; then
+    if ! cp -f "$BASE_DIR/config/ucentral_client_template.json" "$CLIENT_DIR/config.json" 2>/dev/null; then
+      CLIENT_CONFIG_ERROR="failed to copy baseline template to $CLIENT_DIR/config.json"
+      log_warn "Cloud client config seeding deferred (local routing continues): $CLIENT_CONFIG_ERROR"
+    fi
+  fi
+fi
+if [ -z "$CLIENT_CONFIG_ERROR" ]; then
+  if CLIENT_CONFIG_ERROR=$(pki2_prepare_client_config "$CLIENT_DIR/config.json"); then
+    CLIENT_CONFIG_CLEAN="true"
+  else
     log_warn "Cloud client config cleanup deferred (local routing continues): $CLIENT_CONFIG_ERROR"
   fi
 fi

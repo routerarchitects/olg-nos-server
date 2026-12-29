@@ -1650,9 +1650,46 @@ func sanitizeClientConfigStaleEndpoint(configPath string) error {
 	if mode == 0 {
 		mode = 0o600
 	}
-	if err := writeAtomicFile(configPath, append(updated, '\n'), mode); err != nil {
+	dir := filepath.Dir(configPath)
+	tmpFile, err := os.CreateTemp(dir, ".config.json.tmp.*")
+	if err != nil {
+		return fmt.Errorf("create temp file for client config %q: %w", configPath, err)
+	}
+	tmpPath := tmpFile.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmpFile.Write(append(updated, '\n')); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("write temp client config %q: %w", configPath, err)
+	}
+	if err := tmpFile.Chmod(mode); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("restore permissions (%o) on temp client config %q: %w", mode, configPath, err)
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); ok && st != nil {
+		if int(st.Uid) != os.Geteuid() || int(st.Gid) != os.Getegid() {
+			if err := tmpFile.Chown(int(st.Uid), int(st.Gid)); err != nil {
+				_ = tmpFile.Close()
+				return fmt.Errorf("restore ownership (%d:%d) on temp client config %q: %w", st.Uid, st.Gid, configPath, err)
+			}
+		}
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("sync temp client config %q: %w", configPath, err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		return fmt.Errorf("close temp client config %q: %w", configPath, err)
+	}
+	if err := os.Rename(tmpPath, configPath); err != nil {
 		return fmt.Errorf("replace client config %q: %w", configPath, err)
 	}
+	cleanupTmp = false
+	_ = syncDir(dir)
 	return nil
 }
 

@@ -324,12 +324,29 @@ pki2_prepare_client_config() {
     echo "sanitized output validation failed for $cfg_file"
     return 1
   fi
-  local orig_mode="" orig_owner=""
-  orig_mode=$(stat -c '%a' "$cfg_file" 2>/dev/null || echo "600")
-  orig_owner=$(stat -c '%u:%g' "$cfg_file" 2>/dev/null || true)
-  chmod "$orig_mode" "$tmp_cfg" 2>/dev/null || chmod 0600 "$tmp_cfg" 2>/dev/null || true
-  if [ -n "$orig_owner" ]; then
-    chown "$orig_owner" "$tmp_cfg" 2>/dev/null || true
+  local orig_mode="" orig_owner="" cur_owner=""
+  orig_mode=$(stat -c '%a' "$cfg_file" 2>/dev/null) || {
+    rm -f "$tmp_cfg" 2>/dev/null || true
+    echo "failed to read permissions for $cfg_file"
+    return 1
+  }
+  orig_owner=$(stat -c '%u:%g' "$cfg_file" 2>/dev/null) || {
+    rm -f "$tmp_cfg" 2>/dev/null || true
+    echo "failed to read ownership for $cfg_file"
+    return 1
+  }
+  if ! chmod "$orig_mode" "$tmp_cfg" 2>/dev/null; then
+    rm -f "$tmp_cfg" 2>/dev/null || true
+    echo "failed to restore permissions ($orig_mode) on temporary config for $cfg_file"
+    return 1
+  fi
+  cur_owner="$(id -u):$(id -g)"
+  if [ "$orig_owner" != "$cur_owner" ]; then
+    if ! chown "$orig_owner" "$tmp_cfg" 2>/dev/null; then
+      rm -f "$tmp_cfg" 2>/dev/null || true
+      echo "failed to restore ownership ($orig_owner) on temporary config for $cfg_file"
+      return 1
+    fi
   fi
   if ! mv -f "$tmp_cfg" "$cfg_file" 2>/dev/null; then
     rm -f "$tmp_cfg" 2>/dev/null || true
