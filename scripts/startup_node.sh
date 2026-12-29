@@ -881,17 +881,14 @@ fi
 
 # Clear any previously persisted cloud endpoint on boot so an expired DHCP-derived
 # controller URL can never survive reboot while /run/olg/discovery.state.json resets.
-# olg-pki2-discovery will re-populate cloud.url / cloud.tls.server_name from the
-# current valid discovery source (DHCP, flash gateway, local FQDN, or CDS).
-if [ -f "$CLIENT_DIR/config.json" ] && command -v jq >/dev/null 2>&1; then
-  tmp_client_cfg="${CLIENT_DIR}/config.json.tmp.$$"
-  if jq 'if (.cloud | type) == "object" then .cloud |= (del(.url) | if (.tls | type) == "object" then .tls |= del(.server_name) else . end) else . end' \
-      "$CLIENT_DIR/config.json" > "$tmp_client_cfg"; then
-    mv -f "$tmp_client_cfg" "$CLIENT_DIR/config.json"
-  else
-    rm -f "$tmp_client_cfg"
-    log_error "Failed to strip stale cloud endpoint from $CLIENT_DIR/config.json on boot."
-    exit 1
+# Failures MUST remain isolated from local NATS/VyOS startup: record the unverified
+# status so olg-pki2 keeps ucentral-client isolated and retries cleanup in Go.
+CLIENT_CONFIG_CLEAN="true"
+CLIENT_CONFIG_ERROR=""
+if [ -f "$CLIENT_DIR/config.json" ] || [ -L "$CLIENT_DIR/config.json" ]; then
+  if ! CLIENT_CONFIG_ERROR=$(pki2_prepare_client_config "$CLIENT_DIR/config.json"); then
+    CLIENT_CONFIG_CLEAN="false"
+    log_warn "Cloud client config cleanup deferred (local routing continues): $CLIENT_CONFIG_ERROR"
   fi
 fi
 
@@ -1479,7 +1476,9 @@ pki2_write_local_handoff \
   "$DEVICE_CERTS_DIR" \
   "$PKI2_CONFIG_FILE" \
   "$OLG_EXECUTION_ID" \
-  "/run/olg/pki2-auth.lock"
+  "/run/olg/pki2-auth.lock" \
+  "$CLIENT_CONFIG_CLEAN" \
+  "$CLIENT_CONFIG_ERROR"
 
 if command -v systemctl >/dev/null 2>&1; then
   systemctl start --no-block olg-pki2.service >/dev/null 2>&1 || \

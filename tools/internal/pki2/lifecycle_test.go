@@ -1801,3 +1801,108 @@ exit 1
 		t.Fatalf("expected 0 restarts/isolation/EST on no-op reuse, got starts=%d->%d iso=%d->%d est=%d", prevStarts, startCalls.Load(), prevIso, isoCalls.Load(), estCalls.Load())
 	}
 }
+
+func TestLifecycleClientConfigCleanupIsolationAndRecovery(t *testing.T) {
+	f := newLifecycleFixture(t, true, true)
+	cleanFalse := false
+	clientCfgPath := filepath.Join(f.rootDir, "client-config.json")
+	cleanMarkerPath := filepath.Join(f.rootDir, "client-config-clean.json")
+	journalPath := filepath.Join(filepath.Dir(f.lockPath), "credential-generation.json")
+	_ = os.WriteFile(clientCfgPath, []byte("{invalid"), 0o600)
+
+	bootCtx := BootPKI2Context{
+		BootID:             "boot-123",
+		ExecutionID:        "exec-1",
+		FactoryVerified:    true,
+		Serial:             f.serial,
+		IsolationConfirmed: true,
+		ClientConfigClean:  &cleanFalse,
+		ClientConfigError:  "failed to parse or sanitize JSON",
+		ComposeFile:        filepath.Join(f.rootDir, "docker-compose.yml"),
+		FactoryDir:         f.factoryDir,
+		DeviceCertsDir:     f.deviceDir,
+		LocalState:         "READY",
+	}
+	bcRaw, _ := json.MarshalIndent(bootCtx, "", "  ")
+	if err := os.WriteFile(f.bootCtxPath, bcRaw, 0o600); err != nil {
+		t.Fatalf("write bootCtx: %v", err)
+	}
+
+	var starts, isolations int
+	opts := LifecycleOptions{
+		BootContextPath:         f.bootCtxPath,
+		LocalStatePath:          f.localPath,
+		CloudStatePath:          f.cloudPath,
+		RebootRequiredPath:      f.rebootPath,
+		LifecycleLockPath:       f.lockPath,
+		AuthLockPath:            f.authLockPath,
+		JournalPath:             journalPath,
+		ClientConfigPath:        clientCfgPath,
+		ClientConfigCleanMarker: cleanMarkerPath,
+		FactoryDir:              f.factoryDir,
+		DeviceCertsDir:          f.deviceDir,
+		HostEnvironment:         EnvProduction,
+		ReadBootID:              testBootIDReader(),
+		Now:                     func() time.Time { return f.now },
+		VerifyIsolation: func(context.Context, string) error {
+			isolations++
+			return nil
+		},
+		VerifyOperational: func(OperationalVerificationOptions) (*OperationalVerificationResult, error) {
+			return &OperationalVerificationResult{Serial: f.serial}, nil
+		},
+		StartUCentral: func(context.Context, string) error {
+			starts++
+			return nil
+		},
+	}
+
+	// 1. Corrupt config.json keeps uCentral isolated, leaves original untouched, and reports CLIENT_CONFIG_INVALID.
+	done, _, _, err := RunLifecycleStep(context.Background(), opts, 0)
+	if done || err == nil {
+		t.Fatalf("expected CLIENT_CONFIG_INVALID retry error, got done=%v err=%v", done, err)
+	}
+	if starts != 0 || isolations != 1 {
+		t.Fatalf("expected 0 starts and 1 isolation check, got starts=%d isolations=%d", starts, isolations)
+	}
+	if rec := f.readCloudState(t); rec.State != CloudStateClientConfigInvalid {
+		t.Fatalf("expected CLIENT_CONFIG_INVALID state, got %+v", rec)
+	}
+	if raw, _ := os.ReadFile(clientCfgPath); string(raw) != "{invalid" {
+		t.Fatalf("corrupt original config.json must remain untouched for repair, got %q", string(raw))
+	}
+
+	// 2. Repair config.json with a stale URL -> lifecycle sanitizes it, writes marker, and allows startup.
+	repaired := `{"cloud":{"url":"wss://stale-old.example.com:15002","tls":{"server_name":"stale-old.example.com","ca_file":"/etc/olg/device-certs/ca.pem"}},"nats":{"target":"vyos"}}`
+	_ = os.WriteFile(clientCfgPath, []byte(repaired), 0o600)
+	_ = os.WriteFile(filepath.Join(f.deviceDir, "cert.pem"), []byte("cert\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(f.deviceDir, "ca.pem"), []byte("ca\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(f.deviceDir, "key.pem"), []byte("key\n"), 0o600)
+
+	done, _, _, err = RunLifecycleStep(context.Background(), opts, 1)
+	if !done || err != nil {
+		t.Fatalf("expected automatic recovery after repair, got done=%v err=%v", done, err)
+	}
+	if starts != 1 {
+		t.Fatalf("expected exactly 1 uCentral start after recovery, got %d", starts)
+	}
+	afterClean, _ := os.ReadFile(clientCfgPath)
+	if strings.Contains(string(afterClean), "stale-old.example.com") || !strings.Contains(string(afterClean), `"target": "vyos"`) {
+		t.Fatalf("expected stale url/server_name removed while preserving unrelated fields, got %s", string(afterClean))
+	}
+
+	// 3. Discovery sets a brand-new controller URL; a delayed lifecycle retry MUST NOT erase it!
+	fresh := `{"cloud":{"url":"wss://fresh-new.example.com:15002","tls":{"server_name":"fresh-new.example.com"}},"nats":{"target":"vyos"}}`
+	_ = os.WriteFile(clientCfgPath, []byte(fresh), 0o600)
+	if err := ensureClientConfigCleanForExecution(opts, &BootPKI2Context{
+		BootID:            "boot-123",
+		ExecutionID:       "exec-1",
+		ClientConfigClean: &cleanFalse,
+	}, "exec-1", f.now); err != nil {
+		t.Fatalf("delayed retry check failed: %v", err)
+	}
+	afterRetry, _ := os.ReadFile(clientCfgPath)
+	if !strings.Contains(string(afterRetry), "fresh-new.example.com") {
+		t.Fatalf("delayed cleanup retry MUST NOT erase newly selected controller, got %s", string(afterRetry))
+	}
+}

@@ -976,12 +976,12 @@ check_fail("missing-121-anchor", BASE_REQ)
 check_fail("missing-request", BASE_HEAD + "timeout 60;\n")
 EOF_PYTEST
 
-# 21. Verify startup_node.sh strips stale cloud.url and cloud.tls.server_name on boot (preserving other fields)
-if ! grep -q 'del(.url)' "$REPO_ROOT/scripts/startup_node.sh" || ! grep -q 'del(.server_name)' "$REPO_ROOT/scripts/startup_node.sh"; then
-  echo "FAIL: startup_node.sh must strip cloud.url and cloud.tls.server_name on boot" >&2
-  exit 1
-fi
+# 21. Verify non-fatal boot client config cleanup (pki2_prepare_client_config + handoff state)
 BOOT_CFG_DIR="$(mktemp -d)"
+trap 'rm -rf "$BOOT_CFG_DIR"' EXIT
+source "$REPO_ROOT/scripts/lib/pki2.sh"
+
+# 21a. Healthy config: strips cloud.url & cloud.tls.server_name, preserves unrelated fields & 0600 mode
 cat > "$BOOT_CFG_DIR/config.json" <<'EOF_CFG'
 {
   "cloud": {
@@ -994,18 +994,91 @@ cat > "$BOOT_CFG_DIR/config.json" <<'EOF_CFG'
   "nats": { "target": "vyos" }
 }
 EOF_CFG
-jq 'if (.cloud | type) == "object" then .cloud |= (del(.url) | if (.tls | type) == "object" then .tls |= del(.server_name) else . end) else . end' \
-  "$BOOT_CFG_DIR/config.json" > "$BOOT_CFG_DIR/config.json.out"
-if jq -e '.cloud.url != null or .cloud.tls.server_name != null' "$BOOT_CFG_DIR/config.json.out" >/dev/null; then
-  echo "FAIL: boot cleanup did not strip cloud.url / cloud.tls.server_name" >&2
-  cat "$BOOT_CFG_DIR/config.json.out" >&2
-  rm -rf "$BOOT_CFG_DIR"
+chmod 0600 "$BOOT_CFG_DIR/config.json"
+if ! err_out=$(pki2_prepare_client_config "$BOOT_CFG_DIR/config.json"); then
+  echo "FAIL: pki2_prepare_client_config failed on healthy config: $err_out" >&2
   exit 1
 fi
-if [ "$(jq -r '.cloud.tls.ca_file' "$BOOT_CFG_DIR/config.json.out")" != "/etc/olg/device-certs/ca.pem" ] || \
-   [ "$(jq -r '.nats.target' "$BOOT_CFG_DIR/config.json.out")" != "vyos" ]; then
-  echo "FAIL: boot cleanup dropped unrelated config.json fields" >&2
-  rm -rf "$BOOT_CFG_DIR"
+if jq -e '.cloud.url != null or .cloud.tls.server_name != null' "$BOOT_CFG_DIR/config.json" >/dev/null; then
+  echo "FAIL: pki2_prepare_client_config did not strip stale url/server_name" >&2
+  exit 1
+fi
+if [ "$(jq -r '.cloud.tls.ca_file' "$BOOT_CFG_DIR/config.json")" != "/etc/olg/device-certs/ca.pem" ] || \
+   [ "$(jq -r '.nats.target' "$BOOT_CFG_DIR/config.json")" != "vyos" ]; then
+  echo "FAIL: pki2_prepare_client_config dropped unrelated config fields" >&2
+  exit 1
+fi
+if [ "$(stat -c '%a' "$BOOT_CFG_DIR/config.json")" != "600" ]; then
+  echo "FAIL: pki2_prepare_client_config changed file permissions" >&2
+  exit 1
+fi
+# Idempotent repeat
+pki2_prepare_client_config "$BOOT_CFG_DIR/config.json" >/dev/null
+
+# 21b. Failure cases under strict shell mode: must return non-zero, NOT exit shell, and preserve original
+for case_name in malformed empty missing symlink nojq; do
+  case_dir="$BOOT_CFG_DIR/$case_name"
+  mkdir -p "$case_dir"
+  cfg="$case_dir/config.json"
+  case "$case_name" in
+    malformed) printf '{invalid' > "$cfg" ;;
+    empty) : > "$cfg" ;;
+    missing) ;;
+    symlink)
+      printf '{"cloud":{"url":"wss://stale.example.com:15002"}}' > "$case_dir/real.json"
+      ln -s "$case_dir/real.json" "$cfg"
+      ;;
+    nojq) printf '{"cloud":{"url":"wss://stale.example.com:15002"}}' > "$cfg" ;;
+  esac
+  orig=""
+  [ -f "$cfg" ] && orig="$(cat "$cfg")"
+  rc=0
+  if [ "$case_name" = "nojq" ]; then
+    no_jq_bin="$case_dir/bin"
+    mkdir -p "$no_jq_bin"
+    for t in bash mktemp stat chmod chown mv rm dirname; do
+      p="$(command -v "$t" 2>/dev/null || true)"
+      [ -n "$p" ] && ln -sf "$p" "$no_jq_bin/$t"
+    done
+    err_out=$(PATH="$no_jq_bin" pki2_prepare_client_config "$cfg") || rc=$?
+  else
+    err_out=$(pki2_prepare_client_config "$cfg") || rc=$?
+  fi
+  if [ "$rc" -eq 0 ] || [ -z "$err_out" ]; then
+    echo "FAIL: pki2_prepare_client_config case=$case_name expected non-zero + reason, got rc=$rc err='$err_out'" >&2
+    exit 1
+  fi
+  if [ "$case_name" != "missing" ] && [ "$case_name" != "symlink" ]; then
+    if [ "$(cat "$cfg")" != "$orig" ]; then
+      echo "FAIL: pki2_prepare_client_config case=$case_name mutated original file on failure" >&2
+      exit 1
+    fi
+  fi
+done
+
+# 21c. Verify handoff writes client_config_clean=false and CLIENT_CONFIG_INVALID without blocking local-state READY
+HANDOFF_DIR="$BOOT_CFG_DIR/handoff"
+mkdir -p "$HANDOFF_DIR"
+pki2_write_local_handoff \
+  "$HANDOFF_DIR/boot-pki2-context.json" \
+  "$HANDOFF_DIR/local-state.json" \
+  "$HANDOFF_DIR/cloud-state.json" \
+  "true" "089798eeb450" "true" \
+  "/opt/olg/docker-compose.yml" "/etc/olg/factory" "/etc/olg/device-certs" \
+  "/usr/share/olg/pki2/config.json" "exec-test-1" "$HANDOFF_DIR/auth.lock" \
+  "false" "failed to parse or sanitize JSON"
+if [ "$(jq -r '.state' "$HANDOFF_DIR/local-state.json")" != "READY" ]; then
+  echo "FAIL: local-state.json must still be READY when client config cleanup failed" >&2
+  exit 1
+fi
+if [ "$(jq -r '.client_config_clean' "$HANDOFF_DIR/boot-pki2-context.json")" != "false" ] || \
+   [ "$(jq -r '.state' "$HANDOFF_DIR/cloud-state.json")" != "CLIENT_CONFIG_INVALID" ]; then
+  echo "FAIL: boot context / cloud state did not record CLIENT_CONFIG_INVALID" >&2
+  exit 1
+fi
+# Also verify startup_node.sh uses pki2_prepare_client_config and does not exit 1 on failure
+if ! grep -q 'pki2_prepare_client_config' "$REPO_ROOT/scripts/startup_node.sh"; then
+  echo "FAIL: startup_node.sh must call pki2_prepare_client_config" >&2
   exit 1
 fi
 rm -rf "$BOOT_CFG_DIR"

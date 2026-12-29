@@ -28,7 +28,8 @@ const (
 	DefaultLifecycleLockPath  = "/run/olg/pki2-lifecycle.lock"
 	DefaultAuthLockPath       = "/run/olg/pki2-auth.lock"
 	DefaultUCentralAuthPath    = "/run/olg/ucentral-auth.json"
-	DefaultPendingEndpointPath = "/run/olg/discovery-pending.json"
+	DefaultPendingEndpointPath     = "/run/olg/discovery-pending.json"
+	DefaultClientConfigCleanMarker = "/run/olg/client-config-clean.json"
 	DefaultComposeFilePath    = "/opt/olg/docker-compose.yml"
 	DefaultDockerCacheDir     = "/opt/olg/docker-cache"
 	DefaultUCentralImage      = "ucentral-client:latest"
@@ -38,7 +39,8 @@ const (
 const (
 	CloudStateEnrollmentPending = "ENROLLMENT_PENDING"
 	CloudStateEnrollmentBlocked = "ENROLLMENT_BLOCKED"
-	CloudStateIsolationFailure  = "ISOLATION_FAILURE"
+	CloudStateIsolationFailure    = "ISOLATION_FAILURE"
+	CloudStateClientConfigInvalid = "CLIENT_CONFIG_INVALID"
 	CloudStateCredentialsReady  = "CREDENTIALS_READY"
 	CloudStateUCentralStarted   = "UCENTRAL_STARTED"
 
@@ -55,6 +57,8 @@ type BootPKI2Context struct {
 	FactoryVerified    bool   `json:"factory_verified"`
 	Serial             string `json:"serial"`
 	IsolationConfirmed bool   `json:"isolation_confirmed"`
+	ClientConfigClean  *bool  `json:"client_config_clean,omitempty"`
+	ClientConfigError  string `json:"client_config_error,omitempty"`
 	ComposeFile        string `json:"compose_file"`
 	FactoryDir         string `json:"factory_dir"`
 	DeviceCertsDir     string `json:"device_certs_dir"`
@@ -140,9 +144,10 @@ type LifecycleOptions struct {
 	LifecycleLockPath  string
 	AuthLockPath       string
 	UCentralAuthPath    string
-	PendingEndpointPath string
-	ClientConfigPath    string
-	JournalPath         string
+	PendingEndpointPath     string
+	ClientConfigPath        string
+	ClientConfigCleanMarker string
+	JournalPath             string
 
 	ESTURL            string
 	HostConfigPath    string
@@ -203,6 +208,9 @@ func (o LifecycleOptions) withDefaults() LifecycleOptions {
 	}
 	if strings.TrimSpace(o.ClientConfigPath) == "" {
 		o.ClientConfigPath = DefaultClientConfigPath
+	}
+	if strings.TrimSpace(o.ClientConfigCleanMarker) == "" {
+		o.ClientConfigCleanMarker = DefaultClientConfigCleanMarker
 	}
 	if o.InitialBackoff <= 0 {
 		o.InitialBackoff = 10 * time.Second
@@ -418,6 +426,29 @@ func runLifecycleStep(ctx context.Context, opts LifecycleOptions, failureAttempt
 			UpdatedAt: now.Format(time.RFC3339),
 		})
 		return true, 0, failureAttempt, fmt.Errorf("lifecycle: %s", reason)
+	}
+
+	// Ensure stale cloud.url / cloud.tls.server_name cleanup succeeded for this boot execution
+	// BEFORE preserving or starting ucentral-client. Keep ucentral-client isolated and retry
+	// with bounded backoff if config.json is malformed, unreadable, or missing.
+	if err := ensureClientConfigCleanForExecution(opts, bootCtx, expectedExecID, now); err != nil {
+		_ = os.Remove(opts.UCentralAuthPath)
+		reason := err.Error()
+		retErr := err
+		if isoErr := opts.VerifyIsolation(ctx, composeFile); isoErr != nil {
+			reason = fmt.Sprintf("%s; containment failed: %v", reason, isoErr)
+			retErr = fmt.Errorf("%w; containment failed: %v", err, isoErr)
+		}
+		backoff := computeBackoff(opts.InitialBackoff, opts.MaxBackoff, failureAttempt)
+		_ = writeCloudState(opts.CloudStatePath, CloudStateRecord{
+			State:     CloudStateClientConfigInvalid,
+			Serial:    bootCtx.Serial,
+			LastError: reason,
+			NextRetry: now.Add(backoff).Format(time.RFC3339),
+			Attempt:   failureAttempt + 1,
+			UpdatedAt: now.Format(time.RFC3339),
+		})
+		return false, backoff, failureAttempt + 1, retErr
 	}
 
 	credsValid := verifyInstalledOperationalAndConsumerPaths(opts, factoryDir, deviceDir, opCAPath, bootCtx.Serial, now) == nil
@@ -1521,6 +1552,108 @@ func validateCurrentAuthorization(
 	}
 	bootCtx.Serial = normSerial
 	return &bootCtx, false, nil
+}
+
+type clientConfigCleanMarkerRecord struct {
+	BootID      string `json:"boot_id"`
+	ExecutionID string `json:"execution_id"`
+	UpdatedAt   string `json:"updated_at"`
+}
+
+// ensureClientConfigCleanForExecution guarantees stale cloud.url and cloud.tls.server_name
+// were stripped for the current (boot_id, execution_id) before ucentral-client can run.
+// A per-execution marker prevents delayed retries from erasing a newly discovered controller.
+func ensureClientConfigCleanForExecution(opts LifecycleOptions, bootCtx *BootPKI2Context, expectedExecID string, now time.Time) error {
+	if bootCtx == nil || bootCtx.ClientConfigClean == nil || *bootCtx.ClientConfigClean {
+		return nil
+	}
+	markerPath := strings.TrimSpace(opts.ClientConfigCleanMarker)
+	if markerPath != "" {
+		if raw, err := readSafeRegularJSONFile(markerPath); err == nil {
+			var m clientConfigCleanMarkerRecord
+			if json.Unmarshal(raw, &m) == nil && m.BootID == bootCtx.BootID && m.ExecutionID == expectedExecID {
+				return nil
+			}
+		}
+	}
+	if err := sanitizeClientConfigStaleEndpoint(opts.ClientConfigPath); err != nil {
+		if bootCtx.ClientConfigError != "" {
+			return fmt.Errorf("client config cleanup unverified (boot: %s; retry: %w)", bootCtx.ClientConfigError, err)
+		}
+		return fmt.Errorf("client config cleanup unverified: %w", err)
+	}
+	if markerPath != "" {
+		if err := os.MkdirAll(filepath.Dir(markerPath), 0o755); err != nil {
+			return fmt.Errorf("create client config clean marker dir: %w", err)
+		}
+		mRaw, err := json.MarshalIndent(clientConfigCleanMarkerRecord{
+			BootID:      bootCtx.BootID,
+			ExecutionID: expectedExecID,
+			UpdatedAt:   now.UTC().Format(time.RFC3339),
+		}, "", "  ")
+		if err != nil {
+			return err
+		}
+		if err := writeAtomicFile(markerPath, append(mRaw, '\n'), 0o600); err != nil {
+			return fmt.Errorf("write client config clean marker %q: %w", markerPath, err)
+		}
+	}
+	return nil
+}
+
+// sanitizeClientConfigStaleEndpoint validates client config.json as a JSON object,
+// removes cloud.url and cloud.tls.server_name, preserves all other fields and file mode
+// (default 0600), and never logs file contents or mutates the original on failure.
+func sanitizeClientConfigStaleEndpoint(configPath string) error {
+	info, err := os.Lstat(configPath)
+	if err != nil {
+		return fmt.Errorf("stat client config %q: %w", configPath, err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("client config %q is not a regular file", configPath)
+	}
+	raw, err := os.ReadFile(configPath)
+	if err != nil {
+		return fmt.Errorf("read client config %q: %w", configPath, err)
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return fmt.Errorf("client config %q is empty", configPath)
+	}
+	var cfg map[string]any
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return fmt.Errorf("parse client config %q: %w", configPath, err)
+	}
+	if cfg == nil {
+		return fmt.Errorf("client config %q root is not a JSON object", configPath)
+	}
+	changed := false
+	if cloudMap, ok := cfg["cloud"].(map[string]any); ok {
+		if _, exists := cloudMap["url"]; exists {
+			delete(cloudMap, "url")
+			changed = true
+		}
+		if tlsMap, ok := cloudMap["tls"].(map[string]any); ok {
+			if _, exists := tlsMap["server_name"]; exists {
+				delete(tlsMap, "server_name")
+				changed = true
+			}
+		}
+	}
+	if !changed {
+		return nil
+	}
+	updated, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal sanitized client config %q: %w", configPath, err)
+	}
+	mode := info.Mode().Perm()
+	if mode == 0 {
+		mode = 0o600
+	}
+	if err := writeAtomicFile(configPath, append(updated, '\n'), mode); err != nil {
+		return fmt.Errorf("replace client config %q: %w", configPath, err)
+	}
+	return nil
 }
 
 // verifyAuthorizedRunningContainer validates that a running ucentral-client container matches

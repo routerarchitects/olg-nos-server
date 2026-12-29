@@ -1580,7 +1580,7 @@ func checkCloudStateAllowsDiscoveryApply(cloudStatePath, rebootMarkerPath string
 	if err := json.Unmarshal(raw, &cs); err != nil {
 		return fmt.Errorf("%w: parse lifecycle cloud state %q: %v", errDiscoveryDeferredByLifecycle, cloudStatePath, err)
 	}
-	if cs.State == CloudStateEnrollmentBlocked || cs.State == CloudStateIsolationFailure {
+	if cs.State == CloudStateEnrollmentBlocked || cs.State == CloudStateIsolationFailure || cs.State == CloudStateClientConfigInvalid {
 		return fmt.Errorf("%w: blocked by PKI lifecycle state %q", errDiscoveryDeferredByLifecycle, cs.State)
 	}
 	if cs.CredentialsState != CloudStateCredentialsReady {

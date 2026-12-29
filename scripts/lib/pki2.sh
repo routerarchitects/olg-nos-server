@@ -283,6 +283,62 @@ pki2_begin_orchestrator_execution() {
 
 # pki2_write_local_handoff <boot_ctx_file> <local_state_file> <cloud_state_file> <factory_verified> <serial> <isolation_confirmed> <compose_file> <factory_dir> <device_certs_dir> <config_file> [execution_id] [auth_lock_file]
 # Writes separated local readiness and boot PKI2 handoff context for olg-pki2.service.
+# Non-fatally strips stale cloud.url and cloud.tls.server_name from uCentral client config.json
+# on boot without dumping configuration contents or aborting local startup.
+# Prints a concise failure reason to stdout and returns non-zero on any failure.
+pki2_prepare_client_config() {
+  local cfg_file="${1:?cfg_file required}"
+  if [ ! -e "$cfg_file" ]; then
+    echo "client config missing: $cfg_file"
+    return 1
+  fi
+  if [ ! -f "$cfg_file" ] || [ -L "$cfg_file" ]; then
+    echo "client config is not a regular file: $cfg_file"
+    return 1
+  fi
+  if [ ! -r "$cfg_file" ]; then
+    echo "client config unreadable: $cfg_file"
+    return 1
+  fi
+  if [ ! -s "$cfg_file" ]; then
+    echo "client config is empty: $cfg_file"
+    return 1
+  fi
+  if ! command -v jq >/dev/null 2>&1; then
+    echo "jq utility unavailable to sanitize stale cloud endpoint in $cfg_file"
+    return 1
+  fi
+  local tmp_cfg=""
+  tmp_cfg=$(mktemp "$(dirname "$cfg_file")/.config.json.tmp.XXXXXX" 2>/dev/null) || {
+    echo "failed to create temporary file next to $cfg_file"
+    return 1
+  }
+  if ! jq -e 'if type != "object" then error("root is not a JSON object") elif (.cloud | type) == "object" then .cloud |= (del(.url) | if (.tls | type) == "object" then .tls |= del(.server_name) else . end) else . end' \
+      "$cfg_file" > "$tmp_cfg" 2>/dev/null; then
+    rm -f "$tmp_cfg" 2>/dev/null || true
+    echo "failed to parse or sanitize JSON in $cfg_file"
+    return 1
+  fi
+  if ! jq -e 'type == "object"' "$tmp_cfg" >/dev/null 2>&1; then
+    rm -f "$tmp_cfg" 2>/dev/null || true
+    echo "sanitized output validation failed for $cfg_file"
+    return 1
+  fi
+  local orig_mode="" orig_owner=""
+  orig_mode=$(stat -c '%a' "$cfg_file" 2>/dev/null || echo "600")
+  orig_owner=$(stat -c '%u:%g' "$cfg_file" 2>/dev/null || true)
+  chmod "$orig_mode" "$tmp_cfg" 2>/dev/null || chmod 0600 "$tmp_cfg" 2>/dev/null || true
+  if [ -n "$orig_owner" ]; then
+    chown "$orig_owner" "$tmp_cfg" 2>/dev/null || true
+  fi
+  if ! mv -f "$tmp_cfg" "$cfg_file" 2>/dev/null; then
+    rm -f "$tmp_cfg" 2>/dev/null || true
+    echo "failed to atomically replace $cfg_file"
+    return 1
+  fi
+  return 0
+}
+
 pki2_write_local_handoff() {
   local boot_ctx_file="${1:?boot_ctx_file required}"
   local local_state_file="${2:?local_state_file required}"
@@ -296,6 +352,8 @@ pki2_write_local_handoff() {
   local config_file="${10:-/usr/share/olg/pki2/config.json}"
   local execution_id="${11:-}"
   local auth_lock_file="${12:-/run/olg/pki2-auth.lock}"
+  local client_config_clean="${13:-true}"
+  local client_config_error="${14:-}"
 
   local now_ts boot_id=""
   now_ts=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
@@ -324,9 +382,10 @@ pki2_write_local_handoff() {
     chmod 0644 "${local_state_file}.tmp" 2>/dev/null || true
     mv -f "${local_state_file}.tmp" "$local_state_file"
 
-    local fv_bool=false iso_bool=false
+    local fv_bool=false iso_bool=false cc_bool=true
     [ "$factory_verified" = "true" ] && fv_bool=true
     [ "$isolation_confirmed" = "true" ] && iso_bool=true
+    [ "$client_config_clean" = "false" ] && cc_bool=false
 
     jq -n \
       --arg boot_id "$boot_id" \
@@ -334,6 +393,8 @@ pki2_write_local_handoff() {
       --argjson factory_verified "$fv_bool" \
       --arg serial "$serial" \
       --argjson isolation_confirmed "$iso_bool" \
+      --argjson client_config_clean "$cc_bool" \
+      --arg client_config_error "$client_config_error" \
       --arg compose_file "$compose_file" \
       --arg factory_dir "$factory_dir" \
       --arg device_certs_dir "$device_certs_dir" \
@@ -346,6 +407,8 @@ pki2_write_local_handoff() {
         factory_verified: $factory_verified,
         serial: $serial,
         isolation_confirmed: $isolation_confirmed,
+        client_config_clean: $client_config_clean,
+        client_config_error: (if $client_config_error != "" then $client_config_error else null end),
         compose_file: $compose_file,
         factory_dir: $factory_dir,
         device_certs_dir: $device_certs_dir,
@@ -364,6 +427,9 @@ pki2_write_local_handoff() {
     elif [ "$iso_bool" != "true" ]; then
       init_cloud_state="ISOLATION_FAILURE"
       init_err="ucentral-client isolation not confirmed during startup"
+    elif [ "$cc_bool" != "true" ]; then
+      init_cloud_state="CLIENT_CONFIG_INVALID"
+      init_err="${client_config_error:-uCentral client config cleanup unverified}"
     fi
     jq -n \
       --arg state "$init_cloud_state" \

@@ -126,6 +126,7 @@ rm -rf "${FS_ROOT}/etc/olg/client"/*
 rm -f  "${FS_ROOT}/etc/olg/discovery.state.json"
 rm -f  "${FS_ROOT}/run/olg/discovery.state.json"
 rm -f  "${FS_ROOT}/run/olg/discovery-pending.json"
+rm -f  "${FS_ROOT}/run/olg/client-config-clean.json"
 rm -f  "${FS_ROOT}/etc/olg/credential-generation.json"
 rm -f  "${FS_ROOT}/etc/ucentral/interface_map.json"
 rm -f  "${FS_ROOT}/run/olg/factory-verification.json"
