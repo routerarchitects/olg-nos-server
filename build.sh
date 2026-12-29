@@ -1076,6 +1076,7 @@ generate_provenance_manifest() {
       },
       manifest_version: $manifest_ver,
       ubuntu_release: $ubuntu_rel,
+      pki2_supported: true,
       base_images: {
         vyos: {
           cache_name: $vyos_base_name,
@@ -1714,11 +1715,19 @@ build_vyos() {
     local b_verify_status="not_applicable"
     LAST_TARBALL_SHA256=""
     LAST_TARBALL_VERIFIED=""
-    if [ -n "$b_local" ] && [ -d "${SCRIPT_DIR}/${b_local}" ]; then
+    if [ -n "$b_local" ]; then
+      local local_src_dir="$b_local"
+      [[ "$local_src_dir" != /* ]] && local_src_dir="${SCRIPT_DIR}/${local_src_dir}"
+      if [ ! -d "$local_src_dir" ] && [ -d "/host${local_src_dir}" ]; then
+        local_src_dir="/host${local_src_dir}"
+      fi
+      if [ ! -d "$local_src_dir" ]; then
+        err "VyOS binary '${b_name}' local_path not found: ${b_local} (checked ${local_src_dir})"
+      fi
       b_source_type="local"
       b_prov_commit="local"
-      log "Using local repository for ${b_name} from ${SCRIPT_DIR}/${b_local}..."
-      cp -r "${SCRIPT_DIR}/${b_local}"/* "$b_src_dir/"
+      log "Using local repository for ${b_name} from ${local_src_dir}..."
+      cp -r "${local_src_dir}"/* "$b_src_dir/"
     elif [ -n "$b_repo" ]; then
       b_source_type="git"
       [ -z "$b_ref" ] && b_ref="main"
@@ -1943,6 +1952,42 @@ build_vyos() {
     sudo cp -f "$vyos_tpl_dir/udev/70-persistent-net.rules" "$root_target/etc/udev/rules.d/70-persistent-net.rules"
     sudo chmod 0644 "$root_target/etc/udev/rules.d/70-persistent-net.rules"
     log "Injected /etc/udev/rules.d/70-persistent-net.rules from template."
+  fi
+
+  # 5. PKI 2.0 Phase 5 DHCP discovery exit hook
+  if [ -f "${SCRIPT_DIR}/scripts/vyos/olg-discovery" ]; then
+    sudo mkdir -p "$root_target/etc/dhcp/dhclient-exit-hooks.d"
+    sudo cp -f "${SCRIPT_DIR}/scripts/vyos/olg-discovery" "$root_target/etc/dhcp/dhclient-exit-hooks.d/olg-discovery"
+    sudo chmod 0755 "$root_target/etc/dhcp/dhclient-exit-hooks.d/olg-discovery"
+    log "Injected /etc/dhcp/dhclient-exit-hooks.d/olg-discovery."
+  fi
+
+  # 6. Request DHCPv4 Options 138 (CAPWAP AC IPv4) and 224 (OLG controller FQDN) in Option 55
+  local dhclient_rel="usr/share/vyos/templates/dhcp-client/ipv4.j2"
+  local dhclient_tpl="$root_target/$dhclient_rel"
+  local patch_out=""
+  if [ ! -e "$dhclient_tpl" ] && [ -n "${squashfs_file:-}" ] && [ -f "${squashfs_file:-}" ]; then
+    local tpl_tmp="${WORK_DIR}/squash_dhclient_tpl_tmp"
+    sudo rm -rf "$tpl_tmp"
+    mkdir -p "$tpl_tmp"
+    unsquashfs -d "$tpl_tmp" "$squashfs_file" "$dhclient_rel" >/dev/null 2>&1 || true
+    if [ -f "$tpl_tmp/$dhclient_rel" ] && [ ! -L "$tpl_tmp/$dhclient_rel" ]; then
+      sudo mkdir -p "$(dirname "$dhclient_tpl")"
+      sudo cp -p "$tpl_tmp/$dhclient_rel" "$dhclient_tpl"
+      log "Extracted $dhclient_rel from VyOS squashfs into rw overlay."
+    fi
+    sudo rm -rf "$tpl_tmp"
+  fi
+  if [ ! -f "$dhclient_tpl" ] || [ -L "$dhclient_tpl" ]; then
+    err "Required VyOS DHCPv4 template missing or not a regular file: $dhclient_tpl (cannot configure or verify DHCPv4 Options 138 and 224)"
+  fi
+  if ! patch_out=$(sudo python3 "${SCRIPT_DIR}/scripts/vyos/patch_dhclient_ipv4_template.py" "$dhclient_tpl" 2>&1); then
+    err "Failed to patch/validate VyOS DHCPv4 template $dhclient_tpl for Options 138 and 224: $patch_out"
+  fi
+  if [[ "$patch_out" == *"already compliant"* ]]; then
+    log "Verified $dhclient_tpl is already compliant for DHCPv4 Options 138 and 224."
+  else
+    log "Patched and validated $dhclient_tpl to request DHCPv4 Options 138 and 224."
   fi
 
   # Enable serial console on ttyS0 for 'virsh console' with unblocked agetty
@@ -2716,6 +2761,68 @@ build_iso() {
     fi
   fi
 
+  # Stage immutable PKI 2.0 runtime config and trusted manufacturing verification key
+  local pki2_est_url pki2_cds_url pki2_env pki2_pub
+  pki2_est_url=$(jq -r '.pki2.est_url // empty' <<< "$MANIFEST_JSON")
+  pki2_cds_url=$(jq -r '.pki2.cds_url // empty' <<< "$MANIFEST_JSON")
+  pki2_env=$(jq -r '.pki2.environment // "production"' <<< "$MANIFEST_JSON")
+  pki2_pub=$(jq -r '.pki2.manufacturing_pubkey // empty' <<< "$MANIFEST_JSON")
+
+  # Extract lowercased hostname (strip scheme, path, port, and IPv6 brackets) and reject
+  # non-production domain labels in production builds without matching substrings like /v1/devices.
+  _pki2_is_nonprod_host() {
+    local raw_url="$1"
+    local authority="${raw_url#https://}"
+    authority="${authority%%/*}"
+    authority="${authority##*@}"
+    local host="$authority"
+    if [[ "$host" == \[*\]* ]]; then
+      host="${host#\[}"
+      host="${host%%\]*}"
+    else
+      host="${host%%:*}"
+    fi
+    host="${host,,}"
+    [[ "$host" =~ (^|\.)(qa|dev|staging|localhost)(\.|$)|^127\.0\.0\.1$|^::1$ ]]
+  }
+
+  if [[ -z "$pki2_est_url" || ! "$pki2_est_url" =~ ^https://[^/]+/\.well-known/est/?$ ]]; then
+    err "build.yaml pki2.est_url must be https://<host[:port]>/.well-known/est (got: '${pki2_est_url}')"
+  fi
+  if [ "$pki2_env" = "production" ] && _pki2_is_nonprod_host "$pki2_est_url"; then
+    err "Production build cannot reference QA/development EST endpoint: ${pki2_est_url}"
+  fi
+  if [ -n "$pki2_cds_url" ]; then
+    if [[ ! "$pki2_cds_url" =~ ^https://[^/]+(/.*)?$ ]] || [[ "$pki2_cds_url" =~ [?#] ]]; then
+      err "build.yaml pki2.cds_url must be https://<host[:port]>/<path> without query/fragment (got: '${pki2_cds_url}')"
+    fi
+    if [ "$pki2_env" = "production" ] && _pki2_is_nonprod_host "$pki2_cds_url"; then
+      err "Production build cannot reference QA/development CDS endpoint: ${pki2_cds_url}"
+    fi
+  fi
+  if [ -z "$pki2_pub" ]; then
+    err "build.yaml pki2.manufacturing_pubkey is required"
+  fi
+  [[ "$pki2_pub" != /* ]] && pki2_pub="${SCRIPT_DIR}/${pki2_pub}"
+  if [ ! -f "$pki2_pub" ] && [ -f "/host${pki2_pub}" ]; then
+    pki2_pub="/host${pki2_pub}"
+  fi
+  if [ ! -f "$pki2_pub" ] || ! openssl pkey -pubin -in "$pki2_pub" -noout >/dev/null 2>&1; then
+    err "Trusted manufacturing public key missing or invalid PEM public key: ${pki2_pub}"
+  fi
+
+  mkdir -p "${payload_dir}/config/pki2"
+  if [ -n "$pki2_cds_url" ]; then
+    jq -n --arg est_url "$pki2_est_url" --arg cds_url "$pki2_cds_url" --arg env "$pki2_env" \
+      '{est_url: $est_url, cds_url: $cds_url, environment: $env}' > "${payload_dir}/config/pki2/config.json"
+  else
+    jq -n --arg est_url "$pki2_est_url" --arg env "$pki2_env" \
+      '{est_url: $est_url, environment: $env}' > "${payload_dir}/config/pki2/config.json"
+  fi
+  cp -f "$pki2_pub" "${payload_dir}/config/pki2/manufacturing_root.pub"
+  chmod 0444 "${payload_dir}/config/pki2/config.json" "${payload_dir}/config/pki2/manufacturing_root.pub"
+  log "Staged immutable PKI 2.0 runtime config and manufacturing_root.pub"
+
   # Process Host Binaries from manifest
   local num_host_binaries
   num_host_binaries=$(jq 'if .binaries then (.binaries | length) else 0 end' <<< "$host_json")
@@ -2841,6 +2948,19 @@ build_iso() {
       "kv_config_init" "go" "tools/kv_config_init" "local" \
       "" "" "local" "" "" "" "not_applicable"
   fi
+
+  # Enforce runtime Go validators on staged PKI 2.0 config and manufacturing public key before publishing ISO
+  local pki2_validator="${payload_dir}/tools/pki2_client"
+  if [ ! -x "$pki2_validator" ]; then
+    err "Built pki2_client binary missing at ${pki2_validator}; cannot validate PKI 2.0 build assets."
+  fi
+  if ! "$pki2_validator" --mode validate-config \
+    --host-config "${payload_dir}/config/pki2/config.json" \
+    --manufacturing-pubkey "${payload_dir}/config/pki2/manufacturing_root.pub" \
+    --validate-manufacturing-pubkey >/dev/null; then
+    err "PKI 2.0 build-time validation of runtime config or manufacturing_root.pub (ECDSA P-256 required) failed"
+  fi
+  log "Verified staged PKI 2.0 config.json and ECDSA P-256 manufacturing_root.pub via pki2_client [OK]"
 
   # Bundle VyOS golden disk
   log "Bundling VyOS Golden Disk into ISO payload..."
@@ -3205,6 +3325,10 @@ EOF_PERM
     sed -i "s|^TARGET_USER=.*|TARGET_USER=\"\${1:-${host_admin_username}}\"|" "$payload_dir/finish_install.sh"
     chmod 0755 "$payload_dir/finish_install.sh"
   fi
+  if [ -f "$BUILD_DIR/iso/scripts/install_storage_gate.py" ]; then
+    cp -f "$BUILD_DIR/iso/scripts/install_storage_gate.py" "$payload_dir/install_storage_gate.py"
+    chmod 0755 "$payload_dir/install_storage_gate.py"
+  fi
 
   # Copy GRUB bootloader and autoinstall files
   cp -f "$BUILD_DIR/iso/grub/grub.cfg" "$iso_extract/boot/grub/grub.cfg" 2>/dev/null || true
@@ -3216,6 +3340,8 @@ EOF_PERM
   mkdir -p "$iso_extract/autoinstall" "$iso_extract/nocloud"
   cp -f "$BUILD_DIR/iso/autoinstall/user-data" "$iso_extract/autoinstall/user-data"
   cp -f "$BUILD_DIR/iso/autoinstall/meta-data" "$iso_extract/autoinstall/meta-data"
+  cp -f "$BUILD_DIR/iso/autoinstall/curtin-storage-fresh.yaml" "$iso_extract/autoinstall/curtin-storage-fresh.yaml"
+  cp -f "$BUILD_DIR/iso/autoinstall/curtin-storage-preserve.yaml" "$iso_extract/autoinstall/curtin-storage-preserve.yaml"
   cp -f "$BUILD_DIR/iso/autoinstall/user-data" "$iso_extract/nocloud/user-data"
   cp -f "$BUILD_DIR/iso/autoinstall/meta-data" "$iso_extract/nocloud/meta-data"
   cp -f "$BUILD_DIR/iso/autoinstall/user-data" "$iso_extract/user-data"

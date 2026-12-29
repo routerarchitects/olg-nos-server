@@ -47,6 +47,11 @@ vyos:
       patches:
         local_dir: "patches/rtty"
 
+  files:
+    - local_path: "scripts/vyos/olg-discovery"
+      dest: "/etc/dhcp/dhclient-exit-hooks.d/olg-discovery"
+      mode: "0755"
+
 # ------------------------------------------------------------------------------
 # Host Ubuntu OS Components
 # Binaries, containers and packages packaged into the air-gapped Ubuntu installer ISO
@@ -71,6 +76,18 @@ host:
       local_path: "tools/cmd/kv_config_init"
       dest: "tools/kv_config_init"
       build_cmd: "CGO_ENABLED=0 go build -ldflags='-w -s' -o {output} ./cmd/kv_config_init"
+
+    - name: pki2_client
+      type: go
+      local_path: "tools/cmd/pki2_client"
+      dest: "tools/pki2_client"
+      build_cmd: "CGO_ENABLED=0 go build -ldflags='-w -s' -o {output} ./cmd/pki2_client"
+
+    - name: pki2_discovery
+      type: go
+      local_path: "tools/cmd/pki2_discovery"
+      dest: "tools/pki2_discovery"
+      build_cmd: "CGO_ENABLED=0 go build -ldflags='-w -s' -o {output} ./cmd/pki2_discovery"
 
   containers:
     - name: ucentral-client
@@ -139,3 +156,10 @@ host:
     - curl
     - ca-certificates
     - netplan.io
+
+pki2:
+  environment: "production"
+  est_url: "https://est.production.openlan.example/.well-known/est"
+  cds_url: "https://discovery.production.openlan.example/v1/devices"
+  manufacturing_pubkey: "config/pki2/manufacturing_root.pub"
+  pki2_supported: true

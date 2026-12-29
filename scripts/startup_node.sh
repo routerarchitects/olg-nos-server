@@ -27,8 +27,41 @@ if [ "${EUID:-$(id -u)}" -ne 0 ]; then
   exit 1
 fi
 
+mkdir -p /run/olg
+chmod 0700 /run/olg 2>/dev/null || true
+exec 9>"/run/olg/orchestrator.lock"
+if command -v flock >/dev/null 2>&1 && ! flock -n 9; then
+  log_error "FATAL: Another orchestrator or factory reset operation holds /run/olg/orchestrator.lock."
+  exit 1
+fi
+
+if [ -f "/run/olg/reboot-required" ]; then
+  log_error "FATAL: Factory reset requires a full system reboot before restarting startup_node.sh."
+  exit 1
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BASE_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+if [ ! -f "$SCRIPT_DIR/lib/pki2.sh" ]; then
+  log_error "Missing required PKI 2.0 helper library '$SCRIPT_DIR/lib/pki2.sh'."
+  exit 1
+fi
+# shellcheck source=lib/pki2.sh
+source "$SCRIPT_DIR/lib/pki2.sh"
+
+# Revoke any stale cloud authorization from an earlier orchestrator execution on this boot
+# before factory verification or hardware reconciliation can fail.
+OLG_EXECUTION_ID=""
+if [ -r /proc/sys/kernel/random/uuid ]; then
+  OLG_EXECUTION_ID=$(tr -d '[:space:]' < /proc/sys/kernel/random/uuid 2>/dev/null || true)
+fi
+[ -z "$OLG_EXECUTION_ID" ] && OLG_EXECUTION_ID="exec-$(date +%s)-$$"
+pki2_begin_orchestrator_execution \
+  "/run/olg/boot-pki2-context.json" \
+  "/run/olg/local-state.json" \
+  "/run/olg/cloud-state.json" \
+  "/run/olg/pki2-auth.lock"
 
 # Global Paths
 OPT_OLG_DIR="/opt/olg"
@@ -160,18 +193,29 @@ if ! (cd "$(dirname "$GOLDEN_IMAGE_PATH")" && sha256sum -c "$CHECKSUM_FILE" >/de
 fi
 log_info "Golden master image integrity verified [OK]."
 
-# Auto-load pre-cached offline Docker container images if present
+# Auto-load pre-cached offline local NATS container image if present.
+# ucentral-client image loading/verification is owned by olg-pki2.service so a missing
+# or corrupt cloud image never delays or aborts local VyOS/NATS startup (F55).
 if [ -d "$OPT_OLG_DIR/docker-cache" ]; then
-  log_info "Loading pre-cached offline Docker container images..."
+  log_info "Loading pre-cached offline NATS container image..."
   for img_tar in "$OPT_OLG_DIR/docker-cache"/*.tar; do
     if [ -f "$img_tar" ]; then
+      case "$(basename "$img_tar")" in
+        *ucentral*)
+          continue
+          ;;
+      esac
       log_info "Loading container image archive: $(basename "$img_tar")"
-      docker load -i "$img_tar" || log_warn "Failed to load $img_tar"
+      if command -v timeout >/dev/null 2>&1; then
+        timeout -k 2 "${PKI2_DOCKER_CMD_TIMEOUT:-15}" docker load -i "$img_tar" || log_warn "Failed to load $img_tar"
+      else
+        docker load -i "$img_tar" || log_warn "Failed to load $img_tar"
+      fi
     fi
   done
 fi
 
-REQUIRED_IMAGES=("nats:2.10-alpine" "ucentral-client:latest")
+REQUIRED_IMAGES=("nats:2.10-alpine")
 for img in "${REQUIRED_IMAGES[@]}"; do
   if ! docker image inspect "$img" >/dev/null 2>&1; then
     log_error "Required local container image '$img' is missing from local Docker cache (offline appliance requires pre-cached images)."
@@ -768,7 +812,7 @@ for candidate in "$TOOLS_DIR/pki_init" "$BASE_DIR/tools/pki_init"; do
   fi
 done
 
-REQUIRED_JWTS=("$JWT_DIR/operator.jwt" "$JWT_DIR/sys_account.jwt" "$JWT_DIR/olg_account.jwt" "$JWT_DIR/orchestrator.creds" "$CLIENT_DIR/ucentral.creds" "$GUEST_SECRETS_DIR/vyos_agent.creds" "$CONFIG_DIR/resolver.conf")
+REQUIRED_JWTS=("$JWT_DIR/operator.jwt" "$JWT_DIR/sys_account.jwt" "$JWT_DIR/olg_account.jwt" "$JWT_DIR/orchestrator.creds" "$CLIENT_DIR/ucentral.creds" "$CLIENT_DIR/discovery.creds" "$GUEST_SECRETS_DIR/vyos_agent.creds" "$CONFIG_DIR/resolver.conf")
 NATS_CREDS_RECONCILE="false"
 
 for jwt_file in "${REQUIRED_JWTS[@]}"; do
@@ -806,22 +850,20 @@ cp -f "$CERTS_DIR/ca.crt" "$GUEST_SECRETS_DIR/ca.crt" 2>/dev/null || true
 [ -f "$BASE_DIR/config/nats.conf" ] && [ "$BASE_DIR/config" != "$CONFIG_DIR" ] && cp -f "$BASE_DIR/config/nats.conf" "$CONFIG_DIR/nats.conf"
 [ -f "$BASE_DIR/config/docker-compose.yml" ] && [ "$BASE_DIR/config/docker-compose.yml" != "$OPT_OLG_DIR/docker-compose.yml" ] && cp -f "$BASE_DIR/config/docker-compose.yml" "$OPT_OLG_DIR/docker-compose.yml"
 
-# Sync cloud TLS certs if provisioned in client repository or custom path
-if [ -d "$BASE_DIR/../TIP-olg-ucentral-client/certs" ]; then
-  cp -f "$BASE_DIR/../TIP-olg-ucentral-client/certs"/* "$DEVICE_CERTS_DIR/" 2>/dev/null || true
-fi
+# PKI 2.0 is mandatory on all appliances (no legacy/disabled runtime mode).
+PKI2_CONFIG_FILE="${PKI2_CONFIG_FILE:-/usr/share/olg/pki2/config.json}"
+PKI2_MFG_PUBKEY="${PKI2_MFG_PUBKEY:-/usr/share/olg/pki2/manufacturing_root.pub}"
+PKI2_BIN=$(pki2_find_client_bin "$TOOLS_DIR/pki2_client" "$BASE_DIR/tools/pki2_client" || true)
+PKI2_VERIFIED="false"
 
-# Migration/backward compatibility: If certs were placed in client/ or guest-secrets/, sync to device-certs/
-if [ ! -f "$DEVICE_CERTS_DIR/cert.pem" ] && [ -f "$CLIENT_DIR/cert.pem" ]; then
-  cp -f "$CLIENT_DIR/cert.pem" "$DEVICE_CERTS_DIR/cert.pem" 2>/dev/null || true
-fi
-if [ ! -f "$DEVICE_CERTS_DIR/key.pem" ] && [ -f "$CLIENT_DIR/key.pem" ]; then
-  cp -f "$CLIENT_DIR/key.pem" "$DEVICE_CERTS_DIR/key.pem" 2>/dev/null || true
-fi
-if [ ! -f "$DEVICE_CERTS_DIR/ca.pem" ] && [ -f "$CLIENT_DIR/ca.pem" ]; then
-  cp -f "$CLIENT_DIR/ca.pem" "$DEVICE_CERTS_DIR/ca.pem" 2>/dev/null || true
-elif [ ! -f "$DEVICE_CERTS_DIR/ca.pem" ] && [ -f "$CLIENT_DIR/cas.pem" ]; then
-  cp -f "$CLIENT_DIR/cas.pem" "$DEVICE_CERTS_DIR/ca.pem" 2>/dev/null || true
+# Ensure ucentral-client is not running prior to PKI 2.0 factory identity verification.
+# Isolation failure must never abort local VyOS/NATS startup; instead it blocks EST/uCentral
+# and is retried independently by olg-pki2.service.
+CLOUD_ISOLATION_CONFIRMED="false"
+if pki2_stop_ucentral_client "$OPT_OLG_DIR/docker-compose.yml"; then
+  CLOUD_ISOLATION_CONFIRMED="true"
+else
+  log_error "ISOLATION_FAILURE: Could not confirm ucentral-client stopped; blocking EST and ucentral-client while continuing local startup."
 fi
 
 # Ensure device-certs directory is accessible (0755 root:root)
@@ -832,9 +874,27 @@ chmod 0644 "$DEVICE_CERTS_DIR"/*cert*.pem "$DEVICE_CERTS_DIR"/*.crt "$DEVICE_CER
 # Enforce secure directory permissions (0700 root:root for private dirs)
 chmod 0700 "$ETC_OLG_DIR" "$CONFIG_DIR" "$CERTS_DIR" "$JWT_DIR" "$CLIENT_DIR" "$GUEST_SECRETS_DIR" 2>/dev/null || true
 
-# Seed baseline uCentral client configuration if missing
-if [ ! -f "$CLIENT_DIR/config.json" ] && [ -f "$BASE_DIR/config/ucentral_client_template.json" ]; then
-  cp -f "$BASE_DIR/config/ucentral_client_template.json" "$CLIENT_DIR/config.json"
+# Seed baseline uCentral client configuration if missing and strip any persisted stale
+# cloud.url / cloud.tls.server_name on boot. Default CLIENT_CONFIG_CLEAN to "false" so
+# missing config, failed template copy, parse/write/rename failure, or missing jq all
+# stay isolated from local NATS/VyOS startup while keeping ucentral-client blocked until
+# lifecycle verifies cleanup.
+CLIENT_CONFIG_CLEAN="false"
+CLIENT_CONFIG_ERROR=""
+if [ ! -e "$CLIENT_DIR/config.json" ] && [ ! -L "$CLIENT_DIR/config.json" ]; then
+  if [ -f "$BASE_DIR/config/ucentral_client_template.json" ]; then
+    if ! cp -f "$BASE_DIR/config/ucentral_client_template.json" "$CLIENT_DIR/config.json" 2>/dev/null; then
+      CLIENT_CONFIG_ERROR="failed to copy baseline template to $CLIENT_DIR/config.json"
+      log_warn "Cloud client config seeding deferred (local routing continues): $CLIENT_CONFIG_ERROR"
+    fi
+  fi
+fi
+if [ -z "$CLIENT_CONFIG_ERROR" ]; then
+  if CLIENT_CONFIG_ERROR=$(pki2_prepare_client_config "$CLIENT_DIR/config.json"); then
+    CLIENT_CONFIG_CLEAN="true"
+  else
+    log_warn "Cloud client config cleanup deferred (local routing continues): $CLIENT_CONFIG_ERROR"
+  fi
 fi
 
 # Apply explicit file permissions based on artifact security classification:
@@ -848,37 +908,29 @@ mkdir -p /etc/ucentral
 INTERFACE_MAP_FILE="/etc/ucentral/interface_map.json"
 
 SYS_SERIAL=""
-if [ -f "$INTERFACE_MAP_FILE" ] && jq empty "$INTERFACE_MAP_FILE" 2>/dev/null && [ -n "$(jq -r '.serial // empty' "$INTERFACE_MAP_FILE" 2>/dev/null)" ]; then
-  SYS_SERIAL=$(jq -r '.serial' "$INTERFACE_MAP_FILE")
-  log_info "Preserving existing appliance serial from $INTERFACE_MAP_FILE: $SYS_SERIAL"
+PKI2_FACTORY_DIR="/etc/olg/factory"
+if ! pki2_validate_runtime_config "$PKI2_BIN" "$PKI2_CONFIG_FILE"; then
+  SYS_SERIAL=""
+elif ! pki2_verify_factory_mount "$PKI2_FACTORY_DIR"; then
+  log_error "PKI 2.0 OLG_CERTS mount verification failed; blocking cloud onboarding."
+  SYS_SERIAL=""
+elif SYS_SERIAL=$(pki2_verify_factory "$PKI2_BIN" "$PKI2_CONFIG_FILE" "${WAN_PCI:-}" "$INTERFACE_MAP_FILE" "$PKI2_MFG_PUBKEY" "$PKI2_FACTORY_DIR"); then
+  PKI2_VERIFIED="true"
+else
+  SYS_SERIAL=""
 fi
 
-if [ -z "$SYS_SERIAL" ]; then
-  # Resolve authoritative 12-char lowercase MAC serial (WAN primary)
-  wan_raw_mac="${EXP_WAN_MAC:-$(get_pci_mac "$WAN_PCI" 2>/dev/null || true)}"
-  SYS_SERIAL=$(echo "$wan_raw_mac" | tr -d ':' | tr -d '-' | tr '[:upper:]' '[:lower:]')
-
-  # Fallback to explicit serial in profile if WAN MAC is not available
-  [ -z "$SYS_SERIAL" ] && SYS_SERIAL=$(jq -r '.serial // empty' "$HARDWARE_PROFILE" 2>/dev/null || true)
-
-  # Fallback to Host Management or LAN USB MAC
-  [ -z "$SYS_SERIAL" ] && SYS_SERIAL=$(echo "${EXP_PROT_MAC:-${LAN_USB_MAC:-}}" | tr -d ':' | tr -d '-' | tr '[:upper:]' '[:lower:]')
-
-  # Fallback to DMI if no MAC available
-  if [ -z "$SYS_SERIAL" ]; then
-    SYS_SERIAL=$(cat /sys/class/dmi/id/product_serial 2>/dev/null || true)
-    [ "$SYS_SERIAL" = "None" ] && SYS_SERIAL=""
-    [ -z "$SYS_SERIAL" ] && SYS_SERIAL=$(cat /sys/class/dmi/id/product_uuid 2>/dev/null || true)
-    [ -z "$SYS_SERIAL" ] && SYS_SERIAL="default-serial"
-  fi
+RECOVERY_MAPS=("$GUEST_SECRETS_DIR/interface_map.json")
+if pki2_should_write_interface_map "$PKI2_VERIFIED"; then
+  RECOVERY_MAPS+=("$INTERFACE_MAP_FILE")
 fi
 
 MAP_ENTRIES=()
 if [ -n "$WAN_PCI" ]; then
   wan_mac_fmt="${EXP_WAN_MAC:-$(get_pci_mac "$WAN_PCI" 2>/dev/null || true)}"
-  # If empty (e.g. WAN NIC already bound to vfio-pci on restart), preserve from existing interface map
-  if [ -z "$wan_mac_fmt" ] && [ -f "$INTERFACE_MAP_FILE" ]; then
-    wan_mac_fmt=$(jq -r '.mappings[]? | select(.role=="wan" or .vyos_port=="wan") | .mac_address // empty' "$INTERFACE_MAP_FILE" 2>/dev/null || true)
+  # If empty (e.g. WAN NIC already bound to vfio-pci on restart), preserve from trusted maps
+  if [ -z "$wan_mac_fmt" ]; then
+    wan_mac_fmt=$(pki2_recover_mapping_mac "$WAN_PCI" "wan" "${RECOVERY_MAPS[@]}" || true)
   fi
   wan_entry="{\"host_port\": \"eth0\", \"pci_address\": \"${WAN_PCI}\""
   [ -n "$wan_mac_fmt" ] && wan_entry+=", \"mac_address\": \"${wan_mac_fmt}\""
@@ -893,8 +945,8 @@ if [ "$LAN_TYPE" = "pci" ] && [ "${#LAN_PCI_LIST[@]}" -gt 0 ]; then
     ENTRY_JSON=$(jq -c "if .lan_ports and (.lan_ports | type == \"array\") and (.lan_ports | length > 0) then .lan_ports[$idx] else .lan end" "$HARDWARE_PROFILE" 2>/dev/null || echo "{}")
     lan_mac=$(jq -r '.mac // empty' <<< "$ENTRY_JSON" 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)
     [ -z "$lan_mac" ] && lan_mac=$(get_pci_mac "$lan_pci" 2>/dev/null || true)
-    if [ -z "$lan_mac" ] && [ -f "$INTERFACE_MAP_FILE" ]; then
-      lan_mac=$(jq -r --arg pci "$lan_pci" '.mappings[]? | select(.pci_address==$pci) | .mac_address // empty' "$INTERFACE_MAP_FILE" 2>/dev/null || true)
+    if [ -z "$lan_mac" ]; then
+      lan_mac=$(pki2_recover_mapping_mac "$lan_pci" "lan" "${RECOVERY_MAPS[@]}" || true)
     fi
     lan_entry="{\"host_port\": \"eth${lan_idx}\", \"pci_address\": \"${lan_pci}\""
     [ -n "$lan_mac" ] && lan_entry+=", \"mac_address\": \"${lan_mac}\""
@@ -921,23 +973,7 @@ if [ -n "${HARDWARE_PROFILE:-}" ] && [ -f "$HARDWARE_PROFILE" ]; then
   fi
 fi
 
-cat <<EOF > /etc/ucentral/interface_map.json.tmp
-{
-  "serial": "${SYS_SERIAL}",
-  "allow_inferred_fallback": ${ALLOW_INF_FALLBACK},
-  "mappings": [
-    ${MAPPINGS_JSON}
-  ]
-}
-EOF
-chmod 0644 /etc/ucentral/interface_map.json.tmp 2>/dev/null || true
-mv -f /etc/ucentral/interface_map.json.tmp "$INTERFACE_MAP_FILE"
-log_info "Reconciled interface map at $INTERFACE_MAP_FILE (serial: $SYS_SERIAL) [OK]."
-
-# Synchronize interface map to guest secrets for VyOS interface reconciliation
-cp -f "$INTERFACE_MAP_FILE" "$GUEST_SECRETS_DIR/interface_map.json"
-chmod 0644 "$GUEST_SECRETS_DIR/interface_map.json" 2>/dev/null || true
-log_info "Synchronized interface map to guest secrets at $GUEST_SECRETS_DIR/interface_map.json [OK]."
+pki2_sync_interface_maps "$PKI2_VERIFIED" "$INTERFACE_MAP_FILE" "$GUEST_SECRETS_DIR/interface_map.json" "$SYS_SERIAL" "$ALLOW_INF_FALLBACK" "$MAPPINGS_JSON"
 
 cat <<EOF > "$GUEST_SECRETS_DIR/agent.env"
 NATS_SERVER=tls://192.168.254.2:4222
@@ -1052,9 +1088,41 @@ if ! "$KV_INIT_BIN" \
   log_error "Failed to seed baseline declarative state into NATS KV bucket 'cfg_desired'."
   exit 1
 fi
+
+if ! "$KV_INIT_BIN" \
+    --server "tls://127.0.0.1:4222" \
+    --creds "$JWT_DIR/orchestrator.creds" \
+    --ca "$CERTS_DIR/ca.crt" \
+    --bucket "discovery_state" \
+    --ensure-bucket; then
+  log_warn "Failed to provision cloud discovery KV bucket 'discovery_state'; continuing local VyOS startup and retrying in background."
+  (
+    exec 9>&-
+    delay=5
+    while ! "$KV_INIT_BIN" \
+        --server "tls://127.0.0.1:4222" \
+        --creds "$JWT_DIR/orchestrator.creds" \
+        --ca "$CERTS_DIR/ca.crt" \
+        --bucket "discovery_state" \
+        --ensure-bucket >/dev/null 2>&1; do
+      sleep "$delay"
+      delay=$((delay * 2))
+      [ "$delay" -gt 60 ] && delay=60
+    done
+    log_info "Provisioned cloud discovery KV bucket 'discovery_state' after background retry [OK]."
+  ) </dev/null >/dev/null 2>&1 &
+fi
 log_info "VyOS declarative state seeded into NATS KV [OK]."
 
-docker compose -f "$OPT_OLG_DIR/docker-compose.yml" up -d ucentral-client
+# Ensure ucentral-client stays stopped until olg-pki2.service completes isolation,
+# operational credential validation / EST enrollment, and authorization.
+if [ "$CLOUD_ISOLATION_CONFIRMED" != "true" ]; then
+  if pki2_stop_ucentral_client "$OPT_OLG_DIR/docker-compose.yml"; then
+    CLOUD_ISOLATION_CONFIRMED="true"
+  else
+    log_warn "ISOLATION_FAILURE persists; olg-pki2.service will retry containment independently while local VyOS boots."
+  fi
+fi
 
 # ------------------------------------------------------------------------------
 # Phase 8: Idempotent VFIO PCI Driver Binding for WAN Controller
@@ -1398,7 +1466,31 @@ else
   exit 1
 fi
 
+# Local readiness achieved: hand off cloud onboarding (operational cert check, EST enrollment,
+# backoff/retry, and ucentral-client start) to independent olg-pki2.service without blocking
+# olg-orchestrator's startup deadline.
+pki2_write_local_handoff \
+  "/run/olg/boot-pki2-context.json" \
+  "/run/olg/local-state.json" \
+  "/run/olg/cloud-state.json" \
+  "$PKI2_VERIFIED" \
+  "$SYS_SERIAL" \
+  "$CLOUD_ISOLATION_CONFIRMED" \
+  "$OPT_OLG_DIR/docker-compose.yml" \
+  "$PKI2_FACTORY_DIR" \
+  "$DEVICE_CERTS_DIR" \
+  "$PKI2_CONFIG_FILE" \
+  "$OLG_EXECUTION_ID" \
+  "/run/olg/pki2-auth.lock" \
+  "$CLIENT_CONFIG_CLEAN" \
+  "$CLIENT_CONFIG_ERROR"
+
+if command -v systemctl >/dev/null 2>&1; then
+  systemctl start --no-block olg-pki2.service >/dev/null 2>&1 || \
+    log_warn "Could not trigger olg-pki2.service asynchronously; systemd will manage it independently."
+fi
+
 log_info "================================================================="
-log_info "OLG Node Orchestrator completed successfully."
+log_info "OLG Node Orchestrator local readiness completed successfully."
 log_info "================================================================="
 exit 0

@@ -22,7 +22,7 @@ jobs:
           set -e
           echo "Checking syntax of build.sh..."
           bash -n build.sh
-          for script in scripts/*.sh build/iso/scripts/*.sh; do
+          for script in scripts/*.sh scripts/lib/*.sh scripts/tests/*.sh build/iso/scripts/*.sh; do
             [ -f "$script" ] || continue
             echo "Checking syntax: $script"
             bash -n "$script"
@@ -50,6 +50,8 @@ jobs:
       - name: Run Test Suite
         run: |
           python3 -m unittest discover -v tests
+          python3 -m unittest discover -v -s build/iso/scripts -p 'test_*.py'
+          bash scripts/tests/pki2_startup_test.sh
 
   go-tools-validation:
     name: Go Tools Build & Lint Validation

@@ -1,0 +1,117 @@
+#!/bin/sh
+# VyOS dhclient exit hook for PKI 2.0 Phase 5 Cloud Discovery (REQ-OLG-DISC-05.1).
+# Install at: /etc/dhcp/dhclient-exit-hooks.d/olg-discovery
+
+if [ -z "${interface:-}" ] || [ "${interface:-}" = "lo" ] || [ "${interface:-}" = "mgmt0" ]; then
+    return 0 2>/dev/null || exit 0
+fi
+
+# Resolve the authoritative WAN interface from interface_map.json (mappings[] with role="wan").
+# If the WAN port is enslaved to a bridge (e.g. br0), resolve the bridge master from sysfs.
+# If WAN identity cannot be established, fail closed and do not publish discovery state.
+expected_wan=""
+expected_wan_mac=""
+expected_host_port=""
+for map_file in "${OLG_INTERFACE_MAP_FILE:-/etc/olg/secrets/interface_map.json}" "/etc/ucentral/interface_map.json"; do
+    if [ -r "$map_file" ] && command -v jq >/dev/null 2>&1; then
+        expected_wan=$(jq -r 'first(.mappings[]? | select(.role == "wan") | .vyos_port) // empty' "$map_file" 2>/dev/null || true)
+        expected_wan_mac=$(jq -r 'first(.mappings[]? | select(.role == "wan") | .mac_address) // empty' "$map_file" 2>/dev/null || true)
+        expected_host_port=$(jq -r 'first(.mappings[]? | select(.role == "wan") | .host_port) // empty' "$map_file" 2>/dev/null || true)
+        if [ -n "$expected_wan" ] || [ -n "$expected_wan_mac" ] || [ -n "$expected_host_port" ]; then
+            break
+        fi
+    fi
+done
+
+sys_net_dir="${OLG_SYS_CLASS_NET:-/sys/class/net}"
+# On VyOS, interface_map.json vyos_port may be a logical name (e.g. "wan") rather than the
+# kernel netdev name (e.g. "eth0"). Fall back to matching the WAN mac_address or host_port.
+if [ -n "$expected_wan" ] && [ ! -e "${sys_net_dir}/${expected_wan}" ]; then
+    resolved_if=""
+    if [ -n "$expected_wan_mac" ]; then
+        target_mac=$(printf '%s' "$expected_wan_mac" | tr '[:upper:]' '[:lower:]')
+        for addr_file in "${sys_net_dir}"/*/address; do
+            [ -r "$addr_file" ] || continue
+            dev_dir=$(dirname "$addr_file")
+            dev_name=$(basename "$dev_dir")
+            case "$dev_name" in
+                lo|mgmt*|br*) continue ;;
+            esac
+            dev_mac=$(tr '[:upper:]' '[:lower:]' < "$addr_file" 2>/dev/null || true)
+            if [ "$dev_mac" = "$target_mac" ]; then
+                resolved_if="$dev_name"
+                break
+            fi
+        done
+    fi
+    if [ -z "$resolved_if" ] && [ -n "$expected_host_port" ] && [ -e "${sys_net_dir}/${expected_host_port}" ]; then
+        resolved_if="$expected_host_port"
+    fi
+    if [ -n "$resolved_if" ]; then
+        expected_wan="$resolved_if"
+    fi
+fi
+
+if [ -z "$expected_wan" ]; then
+    return 0 2>/dev/null || exit 0
+fi
+
+if [ -e "${sys_net_dir}/${expected_wan}/master" ]; then
+    master_path=$(readlink "${sys_net_dir}/${expected_wan}/master" 2>/dev/null || true)
+    if [ -n "$master_path" ]; then
+        expected_wan=$(basename "$master_path")
+    fi
+fi
+
+if [ "${interface:-}" != "$expected_wan" ]; then
+    return 0 2>/dev/null || exit 0
+fi
+
+case "${reason:-}" in
+    BOUND|RENEW|REBIND|EXPIRE|RELEASE)
+        ;;
+    *)
+        return 0 2>/dev/null || exit 0
+        ;;
+esac
+
+STATE_DIR="${OLG_STATE_DIR:-/run/olg}"
+STATE_FILE="${STATE_DIR}/wan_dhcp_lease.json"
+TMP_FILE="${STATE_FILE}.tmp.$$"
+
+mkdir -p "$STATE_DIR" 2>/dev/null || true
+
+now_ts=$(date -u +%s)
+lease_secs="${new_dhcp_lease_time:-3600}"
+case "$lease_secs" in
+    ''|*[!0-9]*) lease_secs=3600 ;;
+esac
+
+if [ "$reason" = "EXPIRE" ] || [ "$reason" = "RELEASE" ]; then
+    lease_expiry=0
+    lease_ip="${old_ip_address:-}"
+    opt138=""
+    opt224=""
+else
+    lease_expiry=$((now_ts + lease_secs))
+    lease_ip="${new_ip_address:-}"
+    opt138="${new_option_138:-${new_capwap_ac:-}}"
+    opt224="${new_option_224:-${new_olg_controller_fqdn:-}}"
+fi
+
+json_escape() {
+    printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+cat > "$TMP_FILE" <<EOF
+{
+  "event_type": "$(json_escape "$reason")",
+  "lease_ip": "$(json_escape "$lease_ip")",
+  "lease_expiry": ${lease_expiry},
+  "option_138": "$(json_escape "$opt138")",
+  "option_224": "$(json_escape "$opt224")",
+  "timestamp": ${now_ts}
+}
+EOF
+
+mv -f "$TMP_FILE" "$STATE_FILE" 2>/dev/null || rm -f "$TMP_FILE"

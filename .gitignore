@@ -23,6 +23,7 @@ certs/
 *.pem
 *.key
 *.crt
+*.pub
 
 # Python cache and bytecode
 **/__pycache__/

@@ -23,7 +23,7 @@ services:
     image: ucentral-client:latest
     pull_policy: never
     container_name: ucentral-client
-    restart: unless-stopped
+    restart: on-failure
     volumes:
       - /etc/olg/client:/etc/olg/client:ro
       - /etc/olg/device-certs:/etc/olg/device-certs:ro
