@@ -137,6 +137,12 @@ def patch_template_text(text: str, path: str = "<memory>") -> str:
     req_match = req_matches[0]
     req_body = text[req_match.start(2) : req_match.end(2)]
     existing_names = _extract_request_names(req_body)
+    for name, _, _ in REQUIRED_OPTIONS:
+        dup_count = existing_names.count(name)
+        if dup_count > 1:
+            raise ValueError(
+                f"{path}: duplicate request option {name!r} found ({dup_count} occurrences)"
+            )
 
     missing_decls = [
         f"option {name} code {code} = {typ};\n"

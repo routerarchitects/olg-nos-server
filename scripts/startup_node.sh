@@ -879,6 +879,22 @@ if [ ! -f "$CLIENT_DIR/config.json" ] && [ -f "$BASE_DIR/config/ucentral_client_
   cp -f "$BASE_DIR/config/ucentral_client_template.json" "$CLIENT_DIR/config.json"
 fi
 
+# Clear any previously persisted cloud endpoint on boot so an expired DHCP-derived
+# controller URL can never survive reboot while /run/olg/discovery.state.json resets.
+# olg-pki2-discovery will re-populate cloud.url / cloud.tls.server_name from the
+# current valid discovery source (DHCP, flash gateway, local FQDN, or CDS).
+if [ -f "$CLIENT_DIR/config.json" ] && command -v jq >/dev/null 2>&1; then
+  tmp_client_cfg="${CLIENT_DIR}/config.json.tmp.$$"
+  if jq 'if (.cloud | type) == "object" then .cloud |= (del(.url) | if (.tls | type) == "object" then .tls |= del(.server_name) else . end) else . end' \
+      "$CLIENT_DIR/config.json" > "$tmp_client_cfg"; then
+    mv -f "$tmp_client_cfg" "$CLIENT_DIR/config.json"
+  else
+    rm -f "$tmp_client_cfg"
+    log_error "Failed to strip stale cloud endpoint from $CLIENT_DIR/config.json on boot."
+    exit 1
+  fi
+fi
+
 # Apply explicit file permissions based on artifact security classification:
 # - Secrets, private keys, and .creds: 0600
 # - Public certificates, environment configs, and JSON descriptors: 0644

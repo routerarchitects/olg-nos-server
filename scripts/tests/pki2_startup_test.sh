@@ -971,8 +971,43 @@ check_fail("conflict-138-name", BASE_HEAD + "option wrong-name code 138 = array 
 check_fail("conflict-224-type", BASE_HEAD + "option olg-controller-fqdn code 224 = ip-address;\n" + BASE_REQ)
 check_fail("conflict-name-wrong-code", BASE_HEAD + "option capwap-ac code 139 = array of ip-address;\n" + BASE_REQ)
 check_fail("duplicate-224", BASE_HEAD + DEF_224 + DEF_224 + BASE_REQ)
+check_fail("duplicate-request-138", BASE_HEAD + DEF_138 + DEF_224 + make_tpl("routers, capwap-ac, capwap-ac, olg-controller-fqdn").split("\n", 1)[1])
 check_fail("missing-121-anchor", BASE_REQ)
 check_fail("missing-request", BASE_HEAD + "timeout 60;\n")
 EOF_PYTEST
+
+# 21. Verify startup_node.sh strips stale cloud.url and cloud.tls.server_name on boot (preserving other fields)
+if ! grep -q 'del(.url)' "$REPO_ROOT/scripts/startup_node.sh" || ! grep -q 'del(.server_name)' "$REPO_ROOT/scripts/startup_node.sh"; then
+  echo "FAIL: startup_node.sh must strip cloud.url and cloud.tls.server_name on boot" >&2
+  exit 1
+fi
+BOOT_CFG_DIR="$(mktemp -d)"
+cat > "$BOOT_CFG_DIR/config.json" <<'EOF_CFG'
+{
+  "cloud": {
+    "url": "wss://expired-dhcp.example.com:15002",
+    "tls": {
+      "ca_file": "/etc/olg/device-certs/ca.pem",
+      "server_name": "expired-dhcp.example.com"
+    }
+  },
+  "nats": { "target": "vyos" }
+}
+EOF_CFG
+jq 'if (.cloud | type) == "object" then .cloud |= (del(.url) | if (.tls | type) == "object" then .tls |= del(.server_name) else . end) else . end' \
+  "$BOOT_CFG_DIR/config.json" > "$BOOT_CFG_DIR/config.json.out"
+if jq -e '.cloud.url != null or .cloud.tls.server_name != null' "$BOOT_CFG_DIR/config.json.out" >/dev/null; then
+  echo "FAIL: boot cleanup did not strip cloud.url / cloud.tls.server_name" >&2
+  cat "$BOOT_CFG_DIR/config.json.out" >&2
+  rm -rf "$BOOT_CFG_DIR"
+  exit 1
+fi
+if [ "$(jq -r '.cloud.tls.ca_file' "$BOOT_CFG_DIR/config.json.out")" != "/etc/olg/device-certs/ca.pem" ] || \
+   [ "$(jq -r '.nats.target' "$BOOT_CFG_DIR/config.json.out")" != "vyos" ]; then
+  echo "FAIL: boot cleanup dropped unrelated config.json fields" >&2
+  rm -rf "$BOOT_CFG_DIR"
+  exit 1
+fi
+rm -rf "$BOOT_CFG_DIR"
 
 echo "PASS: pki2_startup_test.sh"

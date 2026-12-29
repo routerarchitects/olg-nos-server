@@ -225,7 +225,8 @@ type DiscoveryOptions struct {
 	VerifyOperationalCreds func(now time.Time) error
 	QueryCDS               func(ctx context.Context, serial string) (string, error)
 	ApplyCandidate         func(ctx context.Context, candidate DiscoveryCandidate) error
-	ClearCandidate         func(ctx context.Context) error
+	ClearCandidate            func(ctx context.Context) error
+	ClearCandidateForEndpoint func(ctx context.Context, expectedURL string) error
 	CheckControllerOnline  func(ctx context.Context, candidate DiscoveryCandidate) (bool, error)
 }
 
@@ -427,8 +428,10 @@ func resolveDiscoveryCandidatesWithLeaseStatus(ctx context.Context, opts Discove
 		if ep := strings.TrimSpace(lease.Option224); ep != "" {
 			appendIfValid(DiscoveryCandidate{Source: "dhcp_option_224", Endpoint: ep, ExpiresAt: lease.LeaseExpiry})
 		}
-		if ep := strings.TrimSpace(lease.Option138); ep != "" {
-			appendIfValid(DiscoveryCandidate{Source: "dhcp_option_138", Endpoint: ep, ExpiresAt: lease.LeaseExpiry})
+		if raw138 := strings.TrimSpace(lease.Option138); raw138 != "" {
+			for _, ep := range parseOption138Endpoints(raw138) {
+				appendIfValid(DiscoveryCandidate{Source: "dhcp_option_138", Endpoint: ep, ExpiresAt: lease.LeaseExpiry})
+			}
 		}
 	}
 
@@ -547,16 +550,40 @@ func StepDiscoveryFSM(ctx context.Context, opts DiscoveryOptions, rec *Discovery
 		}
 	} else if leaseReadErr != nil {
 		// Transient NATS KV read error: retain the active DHCP lease until its original expiry
-		// without extending LastLeaseExpiry. Purge only if that original expiry has passed.
-		if rec.LastLeaseExpiry > 0 && now.Unix() >= rec.LastLeaseExpiry {
+		// without extending LastLeaseExpiry. Account for DeferredCandidate.ExpiresAt when the
+		// daemon restarted between the handoff write and the FSM state write.
+		effectiveExpiry := rec.LastLeaseExpiry
+		if effectiveExpiry == 0 && isDHCPCandidate(rec.DeferredCandidate) {
+			effectiveExpiry = rec.DeferredCandidate.ExpiresAt
+		}
+		if effectiveExpiry > 0 && now.Unix() >= effectiveExpiry {
 			purgeActiveDHCP()
 		} else if next.LastError == "" {
 			next.LastError = fmt.Sprintf("transient DHCP KV read error (retaining active lease): %v", leaseReadErr)
 		}
-	} else if rec.LastLeaseOption138 != "" || rec.LastLeaseOption224 != "" || rec.LastLeaseExpiry != 0 {
+	} else if rec.LastLeaseOption138 != "" || rec.LastLeaseOption224 != "" || rec.LastLeaseExpiry != 0 || isDHCPCandidate(rec.DeferredCandidate) {
 		// Confirmed withdrawal (EXPIRE/RELEASE), missing key, or expired lease: purge DHCP candidate.
 		purgeActiveDHCP()
 	}
+
+	invokeClear := func(cCtx context.Context) error {
+		expectedURL := ""
+		if isDHCPCandidate(next.AppliedCandidate) {
+			expectedURL = next.AppliedCandidate.Endpoint
+		} else if isDHCPCandidate(next.DeferredCandidate) {
+			expectedURL = next.DeferredCandidate.Endpoint
+		} else if isDHCPCandidate(rec.Candidate) {
+			expectedURL = rec.Candidate.Endpoint
+		}
+		if opts.ClearCandidateForEndpoint != nil {
+			return opts.ClearCandidateForEndpoint(cCtx, expectedURL)
+		}
+		if opts.ClearCandidate != nil {
+			return opts.ClearCandidate(cCtx)
+		}
+		return nil
+	}
+	hasClearFn := opts.ClearCandidate != nil || opts.ClearCandidateForEndpoint != nil
 
 	switch next.State {
 	case DiscoveryStateDiscover, DiscoveryStateOrphan:
@@ -602,8 +629,8 @@ func StepDiscoveryFSM(ctx context.Context, opts DiscoveryOptions, rec *Discovery
 		if len(candidates) == 0 {
 			next.State = DiscoveryStateDiscover
 			next.AttemptedCandidates = nil
-			if (purgedDHCP || next.PendingClear) && opts.ClearCandidate != nil {
-				if clearErr := opts.ClearCandidate(ctx); clearErr != nil {
+			if (purgedDHCP || next.PendingClear) && hasClearFn {
+				if clearErr := invokeClear(ctx); clearErr != nil {
 					next.PendingClear = true
 					next.LastError = fmt.Sprintf("clear withdrawn DHCP controller: %v", clearErr)
 					if saveErr := saveDiscoveryState(opts.DiscoveryStatePath, next); saveErr != nil {
@@ -644,11 +671,27 @@ func StepDiscoveryFSM(ctx context.Context, opts DiscoveryOptions, rec *Discovery
 					next.DeferredCandidate = &deferredCopy
 				}
 				next.State = DiscoveryStateDiscover
+				retErr := applyErr
 				next.LastError = fmt.Sprintf("apply discovery candidate %q: %v", cand.Endpoint, applyErr)
-				if saveErr := saveDiscoveryState(opts.DiscoveryStatePath, next); saveErr != nil {
-					return &next, errors.Join(applyErr, fmt.Errorf("save discovery state: %w", saveErr))
+				// If a DHCP controller was withdrawn/expired and replacement failed before updating
+				// config.json, deactivate the withdrawn controller so it cannot stay active.
+				// Skip ClearCandidate when errDiscoveryDeferredForStart is returned because the
+				// container is already stopped and clearing would wipe the new pending handoff file.
+				if (purgedDHCP || next.PendingClear) && !errors.Is(applyErr, errDiscoveryDeferredForStart) && hasClearFn {
+					if clearErr := invokeClear(ctx); clearErr != nil {
+						next.PendingClear = true
+						retErr = errors.Join(applyErr, fmt.Errorf("clear withdrawn DHCP controller: %w", clearErr))
+						next.LastError = retErr.Error()
+					} else {
+						next.PendingClear = false
+						next.AppliedCandidate = nil
+						next.DeferredCandidate = nil
+					}
 				}
-				return &next, applyErr
+				if saveErr := saveDiscoveryState(opts.DiscoveryStatePath, next); saveErr != nil {
+					return &next, errors.Join(retErr, fmt.Errorf("save discovery state: %w", saveErr))
+				}
+				return &next, retErr
 			}
 		}
 		next.Candidate = &cand
@@ -941,6 +984,37 @@ func saveDiscoveryState(path string, rec DiscoveryStateRecord) error {
 		return err
 	}
 	return writeAtomicFile(path, append(raw, '\n'), 0o644)
+}
+
+// parseOption138Endpoints splits a DHCP Option 138 (CAPWAP AC, RFC 5417) string
+// into individual validated IPv4 endpoints, preserving advertised order and
+// dropping malformed, non-IPv4, or duplicate entries.
+func parseOption138Endpoints(raw string) []string {
+	tokens := strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == ' ' || r == '\t' || r == '\n' || r == '\r'
+	})
+	seen := make(map[string]struct{}, len(tokens))
+	out := make([]string, 0, len(tokens))
+	for _, tok := range tokens {
+		tok = strings.TrimSpace(tok)
+		if tok == "" {
+			continue
+		}
+		norm, host, err := normalizeCandidateURL(tok)
+		if err != nil {
+			continue
+		}
+		ip := net.ParseIP(host)
+		if ip == nil || ip.To4() == nil {
+			continue
+		}
+		if _, dup := seen[norm]; dup {
+			continue
+		}
+		seen[norm] = struct{}{}
+		out = append(out, tok)
+	}
+	return out
 }
 
 func normalizeCandidateURL(endpoint string) (string, string, error) {
@@ -1353,15 +1427,27 @@ func applyDiscoveryCandidateWithDeps(ctx context.Context, configPath, composeFil
 // and stops ucentral-client under the shared PKI lifecycle lock when a DHCP lease is withdrawn
 // and no fallback candidate is available. Local VyOS routing is untouched.
 func DefaultClearDiscoveryCandidate(ctx context.Context, configPath, composeFile string) error {
-	return clearDiscoveryCandidateSerialized(ctx, configPath, composeFile, DefaultLifecycleLockPath)
+	return clearDiscoveryCandidateSerialized(ctx, configPath, composeFile, DefaultLifecycleLockPath, "")
 }
 
-func clearDiscoveryCandidateSerialized(ctx context.Context, configPath, composeFile, lockPath string) error {
+// DefaultClearDiscoveryCandidateForEndpoint clears `cloud.url` / `cloud.tls.server_name` and stops
+// ucentral-client ONLY if config.json still points at expectedURL (or has no URL). This prevents a
+// stale cleanup for a withdrawn DHCP controller B from clobbering a replacement controller C.
+func DefaultClearDiscoveryCandidateForEndpoint(ctx context.Context, configPath, composeFile, expectedURL string) error {
+	return clearDiscoveryCandidateSerialized(ctx, configPath, composeFile, DefaultLifecycleLockPath, expectedURL)
+}
+
+func clearDiscoveryCandidateSerialized(ctx context.Context, configPath, composeFile, lockPath, expectedURL string) error {
 	if strings.TrimSpace(lockPath) == "" {
 		lockPath = DefaultLifecycleLockPath
 	}
+	normExpected := ""
+	if strings.TrimSpace(expectedURL) != "" {
+		if n, _, err := normalizeCandidateURL(expectedURL); err == nil {
+			normExpected = n
+		}
+	}
 	return withAuthLock(lockPath, 10*time.Second, func() error {
-		clearPendingDiscoveryEndpoint(DefaultPendingEndpointPath)
 		if strings.TrimSpace(configPath) != "" {
 			raw, err := os.ReadFile(configPath)
 			if err != nil && !os.IsNotExist(err) {
@@ -1372,6 +1458,22 @@ func clearDiscoveryCandidateSerialized(ctx context.Context, configPath, composeF
 				if err := json.Unmarshal(raw, &cfg); err != nil {
 					return fmt.Errorf("parse ucentral config %q: %w", configPath, err)
 				}
+				// Recheck active endpoint under LifecycleLockPath before any destructive cleanup.
+				if normExpected != "" {
+					if cloudMap, ok := cfg["cloud"].(map[string]any); ok {
+						if curURL, _ := cloudMap["url"].(string); strings.TrimSpace(curURL) != "" {
+							curNorm := strings.TrimSpace(curURL)
+							if n, _, nErr := normalizeCandidateURL(curURL); nErr == nil {
+								curNorm = n
+							}
+							if curNorm != normExpected {
+								// A different replacement/fallback endpoint is already active; abort stale cleanup.
+								return nil
+							}
+						}
+					}
+				}
+				clearPendingDiscoveryEndpoint(DefaultPendingEndpointPath)
 				changed := false
 				if cloudMap, ok := cfg["cloud"].(map[string]any); ok {
 					if curURL, _ := cloudMap["url"].(string); curURL != "" {
@@ -1395,6 +1497,8 @@ func clearDiscoveryCandidateSerialized(ctx context.Context, configPath, composeF
 					}
 				}
 			}
+		} else {
+			clearPendingDiscoveryEndpoint(DefaultPendingEndpointPath)
 		}
 
 		if strings.TrimSpace(composeFile) != "" {

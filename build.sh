@@ -1963,8 +1963,21 @@ build_vyos() {
   fi
 
   # 6. Request DHCPv4 Options 138 (CAPWAP AC IPv4) and 224 (OLG controller FQDN) in Option 55
-  local dhclient_tpl="$root_target/usr/share/vyos/templates/dhcp-client/ipv4.j2"
+  local dhclient_rel="usr/share/vyos/templates/dhcp-client/ipv4.j2"
+  local dhclient_tpl="$root_target/$dhclient_rel"
   local patch_out=""
+  if [ ! -e "$dhclient_tpl" ] && [ -n "${squashfs_file:-}" ] && [ -f "${squashfs_file:-}" ]; then
+    local tpl_tmp="${WORK_DIR}/squash_dhclient_tpl_tmp"
+    sudo rm -rf "$tpl_tmp"
+    mkdir -p "$tpl_tmp"
+    unsquashfs -d "$tpl_tmp" "$squashfs_file" "$dhclient_rel" >/dev/null 2>&1 || true
+    if [ -f "$tpl_tmp/$dhclient_rel" ] && [ ! -L "$tpl_tmp/$dhclient_rel" ]; then
+      sudo mkdir -p "$(dirname "$dhclient_tpl")"
+      sudo cp -p "$tpl_tmp/$dhclient_rel" "$dhclient_tpl"
+      log "Extracted $dhclient_rel from VyOS squashfs into rw overlay."
+    fi
+    sudo rm -rf "$tpl_tmp"
+  fi
   if [ ! -f "$dhclient_tpl" ] || [ -L "$dhclient_tpl" ]; then
     err "Required VyOS DHCPv4 template missing or not a regular file: $dhclient_tpl (cannot configure or verify DHCPv4 Options 138 and 224)"
   fi
