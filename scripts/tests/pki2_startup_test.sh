@@ -861,4 +861,118 @@ if [ -s "$LOG_FILE" ]; then
   exit 1
 fi
 
+# 20. Independent DHCP Options 138/224 template patch tests (patch_dhclient_ipv4_template.py)
+python3 - "$REPO_ROOT/scripts/vyos/patch_dhclient_ipv4_template.py" <<'EOF_PYTEST'
+import importlib.util
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+script = Path(sys.argv[1])
+spec = importlib.util.spec_from_file_location("patch_tpl", script)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+BASE_HEAD = "option rfc3442-classless-static-routes code 121 = array of unsigned integer 8;\n"
+DEF_138 = "option capwap-ac code 138 = array of ip-address;\n"
+DEF_224 = "option olg-controller-fqdn code 224 = text;\n"
+BASE_REQ = (
+    'interface "{{ ifname }}" {\n'
+    '    request subnet-mask, broadcast-address,{{ " routers," if dhcp_options.no_default_route is not vyos_defined }} domain-name-servers,\n'
+    '        rfc3442-classless-static-routes, domain-name, interface-mtu;\n'
+    '    require subnet-mask;\n'
+    '}\n'
+)
+
+def check_valid(label, content):
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "ipv4.j2"
+        p.write_text(content, encoding="utf-8")
+        r1 = subprocess.run([sys.executable, str(script), str(p)], capture_output=True, text=True)
+        assert r1.returncode == 0, f"{label}: first pass failed: {r1.stderr}"
+        out1 = p.read_text(encoding="utf-8")
+        counts, _ = mod._inspect_declarations(out1, str(p))
+        assert counts[138] == 1 and counts[224] == 1, f"{label}: bad decl counts {counts}\n{out1}"
+        req = mod._find_active_request_blocks(out1, str(p))[0]
+        names = mod._extract_request_names(out1[req.start(2):req.end(2)])
+        assert names.count("capwap-ac") == 1, f"{label}: bad 138 req count in {names}"
+        assert names.count("olg-controller-fqdn") == 1, f"{label}: bad 224 req count in {names}"
+        for keep in ("subnet-mask", "broadcast-address", "domain-name-servers", "rfc3442-classless-static-routes", "domain-name", "interface-mtu"):
+            assert keep in names, f"{label}: lost existing request {keep}"
+        # Second pass must be byte-for-byte identical (idempotent).
+        r2 = subprocess.run([sys.executable, str(script), str(p)], capture_output=True, text=True)
+        assert r2.returncode == 0, f"{label}: second pass failed: {r2.stderr}"
+        out2 = p.read_text(encoding="utf-8")
+        assert out2 == out1, f"{label}: not idempotent"
+
+def check_fail(label, content):
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "ipv4.j2"
+        p.write_text(content, encoding="utf-8")
+        r = subprocess.run([sys.executable, str(script), str(p)], capture_output=True, text=True)
+        assert r.returncode != 0, f"{label}: expected failure, got rc=0"
+        assert p.read_text(encoding="utf-8") == content, f"{label}: original file was modified on error"
+
+# 4 declaration combinations
+check_valid("decl-neither", BASE_HEAD + BASE_REQ)
+check_valid("decl-only-138", BASE_HEAD + DEF_138 + BASE_REQ)
+check_valid("decl-only-224", BASE_HEAD + DEF_224 + BASE_REQ)
+check_valid("decl-both", BASE_HEAD + DEF_138 + DEF_224 + BASE_REQ)
+
+# Request list variations (only 138, only 224, both in order, reversed, multiline)
+def make_tpl(req_body):
+    return BASE_HEAD + f'interface "br0" {{\n    request {req_body};\n}}\n'
+
+check_valid("req-only-138", make_tpl("subnet-mask, broadcast-address, domain-name-servers, rfc3442-classless-static-routes, domain-name, interface-mtu, capwap-ac"))
+check_valid("req-only-224", make_tpl("subnet-mask, broadcast-address, domain-name-servers, rfc3442-classless-static-routes, domain-name, interface-mtu, olg-controller-fqdn"))
+check_valid("req-both-order", make_tpl("subnet-mask, broadcast-address, domain-name-servers, rfc3442-classless-static-routes, domain-name, interface-mtu, capwap-ac, olg-controller-fqdn"))
+check_valid("req-both-reversed-multiline", make_tpl("olg-controller-fqdn,\n        subnet-mask, broadcast-address, domain-name-servers,\n        rfc3442-classless-static-routes, domain-name, interface-mtu, capwap-ac"))
+
+# Comments must be ignored when checking declarations and requests
+check_valid("comments-ignored",
+    BASE_HEAD
+    + "# " + DEF_138
+    + "# " + DEF_224
+    + 'interface "br0" {\n'
+    + '    # request capwap-ac, olg-controller-fqdn;\n'
+    + '    request subnet-mask, broadcast-address, domain-name-servers, rfc3442-classless-static-routes, domain-name, interface-mtu;\n'
+    + '}\n'
+)
+
+# Already fully configured template stays untouched and reports "already compliant"
+full = BASE_HEAD + DEF_138 + DEF_224 + make_tpl("subnet-mask, broadcast-address, domain-name-servers, rfc3442-classless-static-routes, domain-name, interface-mtu, olg-controller-fqdn, capwap-ac").split("\n", 1)[1]
+with tempfile.TemporaryDirectory() as td:
+    p = Path(td) / "ipv4.j2"
+    p.write_text(full, encoding="utf-8")
+    r = subprocess.run([sys.executable, str(script), str(p)], capture_output=True, text=True)
+    assert r.returncode == 0
+    assert "already compliant" in r.stdout, f"expected already compliant message, got {r.stdout!r}"
+    assert p.read_text(encoding="utf-8") == full
+
+# Missing, directory, and symlink template paths must fail loudly mentioning 138 and 224
+with tempfile.TemporaryDirectory() as td:
+    missing = Path(td) / "missing.j2"
+    rm = subprocess.run([sys.executable, str(script), str(missing)], capture_output=True, text=True)
+    assert rm.returncode != 0 and "138" in rm.stderr and "224" in rm.stderr and str(missing) in rm.stderr
+    d = Path(td) / "dir.j2"
+    d.mkdir()
+    rd = subprocess.run([sys.executable, str(script), str(d)], capture_output=True, text=True)
+    assert rd.returncode != 0 and "138" in rd.stderr and "224" in rd.stderr and str(d) in rd.stderr
+    real_f = Path(td) / "real.j2"
+    real_f.write_text(full, encoding="utf-8")
+    sym = Path(td) / "sym.j2"
+    sym.symlink_to(real_f)
+    rs = subprocess.run([sys.executable, str(script), str(sym)], capture_output=True, text=True)
+    assert rs.returncode != 0 and "138" in rs.stderr and "224" in rs.stderr and str(sym) in rs.stderr
+
+# Conflicts and missing anchors must fail with no partial edit
+check_fail("conflict-138-name", BASE_HEAD + "option wrong-name code 138 = array of ip-address;\n" + BASE_REQ)
+check_fail("conflict-224-type", BASE_HEAD + "option olg-controller-fqdn code 224 = ip-address;\n" + BASE_REQ)
+check_fail("conflict-name-wrong-code", BASE_HEAD + "option capwap-ac code 139 = array of ip-address;\n" + BASE_REQ)
+check_fail("duplicate-224", BASE_HEAD + DEF_224 + DEF_224 + BASE_REQ)
+check_fail("missing-121-anchor", BASE_REQ)
+check_fail("missing-request", BASE_HEAD + "timeout 60;\n")
+EOF_PYTEST
+
 echo "PASS: pki2_startup_test.sh"

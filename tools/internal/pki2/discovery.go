@@ -26,6 +26,11 @@ import (
 )
 
 var errDiscoveryDeferredByLifecycle = errors.New("discovery deferred: lifecycle authorization not ready")
+var errDiscoveryDeferredForStart = fmt.Errorf("%w: ucentral-client is not running; requested lifecycle reconciliation", errDiscoveryDeferredByLifecycle)
+
+func isDHCPDiscoveryCandidate(c *DiscoveryCandidate) bool {
+	return c != nil && (c.Source == "dhcp_option_138" || c.Source == "dhcp_option_224")
+}
 
 // DiscoveryState represents the 5-state Cloud Discovery FSM (REQ-DISC-01).
 type DiscoveryState string
@@ -175,6 +180,7 @@ type DiscoveryStateRecord struct {
 	State               DiscoveryState      `json:"state"`
 	Candidate           *DiscoveryCandidate `json:"candidate,omitempty"`
 	AppliedCandidate    *DiscoveryCandidate `json:"applied_candidate,omitempty"`
+	DeferredCandidate   *DiscoveryCandidate `json:"deferred_candidate,omitempty"`
 	LastError           string              `json:"last_error,omitempty"`
 	ESTBootstrapPending bool                `json:"est_bootstrap_pending,omitempty"`
 	ValidatingSince     string              `json:"validating_since,omitempty"`
@@ -207,6 +213,7 @@ type DiscoveryOptions struct {
 	OperationalCAPath      string
 	ClientConfigPath       string
 	PendingEndpointPath    string
+	LifecycleLockPath      string
 	ComposeFile            string
 	ValidateTimeout        time.Duration
 	OfflineTimeout         time.Duration
@@ -255,6 +262,9 @@ func (o DiscoveryOptions) withDefaults() DiscoveryOptions {
 	}
 	if strings.TrimSpace(o.PendingEndpointPath) == "" {
 		o.PendingEndpointPath = DefaultPendingEndpointPath
+	}
+	if strings.TrimSpace(o.LifecycleLockPath) == "" {
+		o.LifecycleLockPath = DefaultLifecycleLockPath
 	}
 	if strings.TrimSpace(o.ComposeFile) == "" {
 		o.ComposeFile = DefaultComposeFilePath
@@ -472,21 +482,28 @@ func StepDiscoveryFSM(ctx context.Context, opts DiscoveryOptions, rec *Discovery
 		next.LastError = err.Error()
 	}
 
-	isDHCPCandidate := func(c *DiscoveryCandidate) bool {
-		return c != nil && (c.Source == "dhcp_option_138" || c.Source == "dhcp_option_224")
-	}
+	isDHCPCandidate := isDHCPDiscoveryCandidate
 
 	purgedDHCP := false
 	purgeActiveDHCP := func() {
-		// Always invalidate any pending DHCP endpoint retained while uCentral was stopped,
-		// even if neither Candidate nor AppliedCandidate has been populated yet.
-		clearPendingDiscoveryEndpoint(opts.PendingEndpointPath)
+		// Serialize pending-endpoint cancellation with lifecycle consumption under the
+		// shared lifecycle lock:
+		// - If withdrawal wins the lock, pending file is removed before lifecycle reads it.
+		// - If lifecycle wins the lock, next.DeferredCandidate triggers ClearCandidate below.
+		if strings.TrimSpace(opts.PendingEndpointPath) != "" {
+			if err := withAuthLock(opts.LifecycleLockPath, 10*time.Second, func() error {
+				clearPendingDiscoveryEndpoint(opts.PendingEndpointPath)
+				return nil
+			}); err != nil {
+				clearPendingDiscoveryEndpoint(opts.PendingEndpointPath)
+			}
+		}
 		next.LastLeaseOption138 = ""
 		next.LastLeaseOption224 = ""
 		next.LastLeaseIP = ""
 		next.LastLeaseExpiry = 0
 		next.AttemptedCandidates = nil
-		if isDHCPCandidate(next.Candidate) || isDHCPCandidate(next.AppliedCandidate) {
+		if isDHCPCandidate(next.Candidate) || isDHCPCandidate(next.AppliedCandidate) || isDHCPCandidate(next.DeferredCandidate) {
 			purgedDHCP = true
 			next.PendingClear = true
 			next.State = DiscoveryStateDiscover
@@ -596,6 +613,7 @@ func StepDiscoveryFSM(ctx context.Context, opts DiscoveryOptions, rec *Discovery
 				}
 				next.PendingClear = false
 				next.AppliedCandidate = nil
+				next.DeferredCandidate = nil
 			}
 			if estPending {
 				next.LastError = "EST_BOOTSTRAP_PENDING: operational credentials unavailable; CDS blocked"
@@ -618,6 +636,13 @@ func StepDiscoveryFSM(ctx context.Context, opts DiscoveryOptions, rec *Discovery
 				if !errors.Is(applyErr, errDiscoveryDeferredByLifecycle) {
 					next.AttemptedCandidates = markCandidateAttempted(next.AttemptedCandidates, cand)
 				}
+				if errors.Is(applyErr, errDiscoveryDeferredForStart) && isDHCPCandidate(&cand) {
+					deferredCopy := cand
+					if normURL, _, nErr := normalizeCandidateURL(cand.Endpoint); nErr == nil {
+						deferredCopy.Endpoint = normURL
+					}
+					next.DeferredCandidate = &deferredCopy
+				}
 				next.State = DiscoveryStateDiscover
 				next.LastError = fmt.Sprintf("apply discovery candidate %q: %v", cand.Endpoint, applyErr)
 				if saveErr := saveDiscoveryState(opts.DiscoveryStatePath, next); saveErr != nil {
@@ -629,6 +654,7 @@ func StepDiscoveryFSM(ctx context.Context, opts DiscoveryOptions, rec *Discovery
 		next.Candidate = &cand
 		appliedCopy := cand
 		next.AppliedCandidate = &appliedCopy
+		next.DeferredCandidate = nil
 		next.PendingClear = false
 		next.State = DiscoveryStateValidating
 		next.ValidatingSince = now.Format(time.RFC3339)
@@ -888,6 +914,21 @@ func selectNextCandidate(candidates []DiscoveryCandidate, attempted []string) (D
 	return candidates[0], true
 }
 
+func loadDiscoveryState(path string) (*DiscoveryStateRecord, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, os.ErrNotExist
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var rec DiscoveryStateRecord
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		return nil, err
+	}
+	return &rec, nil
+}
+
 func saveDiscoveryState(path string, rec DiscoveryStateRecord) error {
 	if strings.TrimSpace(path) == "" {
 		return nil
@@ -944,6 +985,7 @@ type discoveryApplyDeps struct {
 	RebootRequiredPath  string
 	UCentralAuthPath    string
 	PendingEndpointPath string
+	DiscoveryStatePath  string
 	ReadBootID          func() (string, error)
 	Now                func() time.Time
 	VerifyOperational  func(OperationalVerificationOptions) (*OperationalVerificationResult, error)
@@ -964,6 +1006,7 @@ func defaultDiscoveryApplyDeps() discoveryApplyDeps {
 		RebootRequiredPath:  DefaultRebootRequiredPath,
 		UCentralAuthPath:    DefaultUCentralAuthPath,
 		PendingEndpointPath: DefaultPendingEndpointPath,
+		DiscoveryStatePath:  DefaultDiscoveryStatePath,
 		Now:                time.Now,
 		VerifyOperational:  VerifyOperationalCredentials,
 		InspectUCentral: func(ctx context.Context, composeFile string) (*UCentralContainerState, error) {
@@ -1006,6 +1049,9 @@ func (d discoveryApplyDeps) withDefaults() discoveryApplyDeps {
 	}
 	if strings.TrimSpace(d.PendingEndpointPath) == "" {
 		d.PendingEndpointPath = def.PendingEndpointPath
+	}
+	if strings.TrimSpace(d.DiscoveryStatePath) == "" {
+		d.DiscoveryStatePath = def.DiscoveryStatePath
 	}
 	if d.Now == nil {
 		d.Now = def.Now
@@ -1121,6 +1167,28 @@ func applyDiscoveryCandidateWithDeps(ctx context.Context, configPath, composeFil
 					// Retain the valid desired endpoint separately so lifecycle can consume it once
 					// authorization checks pass, avoiding a circular wait after DHCP withdrawal.
 					if !isResetActive(deps.RebootRequiredPath) {
+						var prevDeferred *DiscoveryCandidate
+						var persistedState bool
+						if isDHCPDiscoveryCandidate(&candidate) && strings.TrimSpace(deps.DiscoveryStatePath) != "" {
+							curState, _ := loadDiscoveryState(deps.DiscoveryStatePath)
+							if curState == nil {
+								curState = &DiscoveryStateRecord{State: DiscoveryStateDiscover}
+							}
+							prevDeferred = curState.DeferredCandidate
+							deferredCopy := DiscoveryCandidate{
+								Source:    candidate.Source,
+								Endpoint:  targetURL,
+								ExpiresAt: candidate.ExpiresAt,
+							}
+							curState.DeferredCandidate = &deferredCopy
+							curState.UpdatedAt = deps.Now().UTC().Format(time.RFC3339)
+							// Persist DeferredCandidate BEFORE publishing discovery-pending.json so
+							// lifecycle can never activate an untracked endpoint.
+							if sErr := saveDiscoveryState(deps.DiscoveryStatePath, *curState); sErr != nil {
+								return fmt.Errorf("%w: persist deferred DHCP candidate %q: %v", errDiscoveryDeferredByLifecycle, deps.DiscoveryStatePath, sErr)
+							}
+							persistedState = true
+						}
 						if pErr := savePendingDiscoveryEndpoint(deps.PendingEndpointPath, PendingDiscoveryEndpoint{
 							Source:      candidate.Source,
 							Endpoint:    candidate.Endpoint,
@@ -1132,11 +1200,18 @@ func applyDiscoveryCandidateWithDeps(ctx context.Context, configPath, composeFil
 							UpdatedAt:   deps.Now().UTC().Format(time.RFC3339),
 						}); pErr != nil {
 							clearPendingDiscoveryEndpoint(deps.PendingEndpointPath)
+							if persistedState {
+								if curState, _ := loadDiscoveryState(deps.DiscoveryStatePath); curState != nil {
+									curState.DeferredCandidate = prevDeferred
+									curState.UpdatedAt = deps.Now().UTC().Format(time.RFC3339)
+									_ = saveDiscoveryState(deps.DiscoveryStatePath, *curState)
+								}
+							}
 							return fmt.Errorf("%w: save pending discovery endpoint %q: %v", errDiscoveryDeferredByLifecycle, deps.PendingEndpointPath, pErr)
 						}
 					}
 					shouldReconcile = true
-					return fmt.Errorf("%w: ucentral-client is not running; requested lifecycle reconciliation", errDiscoveryDeferredByLifecycle)
+					return errDiscoveryDeferredForStart
 				}
 				var idErr error
 				expectedImageID, idErr = deps.ExpectedImageID(ctx, ucentralImage)

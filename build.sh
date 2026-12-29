@@ -1964,36 +1964,17 @@ build_vyos() {
 
   # 6. Request DHCPv4 Options 138 (CAPWAP AC IPv4) and 224 (OLG controller FQDN) in Option 55
   local dhclient_tpl="$root_target/usr/share/vyos/templates/dhcp-client/ipv4.j2"
-  if [ -f "$dhclient_tpl" ]; then
-    sudo python3 - "$dhclient_tpl" <<'EOF_DHCP_TPL'
-import sys
-p = sys.argv[1]
-s = open(p).read()
-orig = s
-anchor_def = "option rfc3442-classless-static-routes code 121 = array of unsigned integer 8;\n"
-anchor_req = "rfc3442-classless-static-routes, domain-name, interface-mtu;"
-if "option capwap-ac code 138" not in s:
-    if anchor_def not in s:
-        sys.exit(f"ERROR: expected option 121 definition anchor not found in {p}")
-    s = s.replace(
-        anchor_def,
-        anchor_def
-        + "option capwap-ac code 138 = array of ip-address;\n"
-        + "option olg-controller-fqdn code 224 = text;\n",
-        1,
-    )
-if "capwap-ac, olg-controller-fqdn" not in s:
-    if anchor_req not in s:
-        sys.exit(f"ERROR: expected request list anchor not found in {p}")
-    s = s.replace(
-        anchor_req,
-        "rfc3442-classless-static-routes, domain-name, interface-mtu,\n        capwap-ac, olg-controller-fqdn;",
-        1,
-    )
-if s != orig:
-    open(p, "w").write(s)
-EOF_DHCP_TPL
-    log "Patched $dhclient_tpl to request DHCPv4 Options 138 and 224."
+  local patch_out=""
+  if [ ! -f "$dhclient_tpl" ] || [ -L "$dhclient_tpl" ]; then
+    err "Required VyOS DHCPv4 template missing or not a regular file: $dhclient_tpl (cannot configure or verify DHCPv4 Options 138 and 224)"
+  fi
+  if ! patch_out=$(sudo python3 "${SCRIPT_DIR}/scripts/vyos/patch_dhclient_ipv4_template.py" "$dhclient_tpl" 2>&1); then
+    err "Failed to patch/validate VyOS DHCPv4 template $dhclient_tpl for Options 138 and 224: $patch_out"
+  fi
+  if [[ "$patch_out" == *"already compliant"* ]]; then
+    log "Verified $dhclient_tpl is already compliant for DHCPv4 Options 138 and 224."
+  else
+    log "Patched and validated $dhclient_tpl to request DHCPv4 Options 138 and 224."
   fi
 
   # Enable serial console on ttyS0 for 'virsh console' with unblocked agetty

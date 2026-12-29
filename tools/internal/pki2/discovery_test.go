@@ -1503,6 +1503,7 @@ func newDiscoveryAuthFixture(t *testing.T, initialCfg string) *discoveryAuthFixt
 			RebootRequiredPath:  rebootPath,
 			UCentralAuthPath:    authPath,
 			PendingEndpointPath: filepath.Join(dir, "discovery-pending.json"),
+			DiscoveryStatePath:  filepath.Join(dir, "discovery.state.json"),
 			ReadBootID:         func() (string, error) { return "boot-1", nil },
 			Now:                time.Now,
 			VerifyOperational: func(OperationalVerificationOptions) (*OperationalVerificationResult, error) {
@@ -1991,4 +1992,314 @@ func TestDiscoveryWithdrawalClearsDeferredPendingEndpointAndLifecyclePropagatesE
 	if started {
 		t.Fatal("StartUCentral must NOT be called when applying pending endpoint fails")
 	}
+}
+
+func TestF98DeferredDHCPWithdrawalAndRaceRecovery(t *testing.T) {
+	// 1. Activation before withdrawal (both DHCP Option 224 and Option 138):
+	//    stopped client -> defer persists DeferredCandidate -> lifecycle consumes & deletes pending file
+	//    -> next poll observes RELEASE with no fallback -> ClearCandidate clears B and stops uCentral
+	//    -> subsequent poll does NOT repeat stop.
+	for _, tc := range []struct {
+		name   string
+		source string
+		opt224 string
+		opt138 string
+		expect string
+	}{
+		{"option_224", "dhcp_option_224", "controller-b.example.com", "", "wss://controller-b.example.com:15002"},
+		{"option_138", "dhcp_option_138", "", "192.0.2.138", "wss://192.0.2.138:15002"},
+	} {
+		t.Run("activation_before_withdrawal_"+tc.name, func(t *testing.T) {
+			now := time.Unix(1800000000, 0).UTC()
+			fx := newDiscoveryAuthFixture(t, `{"cloud":{"tls":{}}}`)
+			fx.deps.Now = func() time.Time { return now }
+			fx.deps.InspectUCentral = func(context.Context, string) (*UCentralContainerState, error) {
+				return &UCentralContainerState{Running: false}, nil
+			}
+			lease := &WANDHCPLease{
+				EventType:   "BOUND",
+				LeaseIP:     "192.0.2.10",
+				LeaseExpiry: now.Add(time.Hour).Unix(),
+				Option224:   tc.opt224,
+				Option138:   tc.opt138,
+				Timestamp:   now.Unix(),
+			}
+			clearCalls := 0
+			opts := DiscoveryOptions{
+				DiscoveryStatePath:     fx.deps.DiscoveryStatePath,
+				PendingEndpointPath:    fx.deps.PendingEndpointPath,
+				LifecycleLockPath:      fx.deps.LifecycleLockPath,
+				FlashGatewayPath:       filepath.Join(fx.dir, "no-flash"),
+				ImageDetailsPath:       filepath.Join(fx.dir, "no-img"),
+				LocalFQDN:              "",
+				DNSResolver:            func(context.Context, string) ([]string, error) { return nil, errors.New("no dns") },
+				VerifyOperationalCreds: func(time.Time) error { return nil },
+				Now:                    func() time.Time { return now },
+				ReadDHCPLease:          func(context.Context) (*WANDHCPLease, error) { return lease, nil },
+				QueryCDS:               func(context.Context, string) (string, error) { return "", nil },
+				ApplyCandidate: func(cCtx context.Context, cand DiscoveryCandidate) error {
+					return applyDiscoveryCandidateWithDeps(cCtx, fx.cfgPath, "docker-compose.yml", fx.deps, cand)
+				},
+				ClearCandidate: func(context.Context) error {
+					clearCalls++
+					return nil
+				},
+			}
+
+			rec, err := StepDiscoveryFSM(context.Background(), opts, nil)
+			if !errors.Is(err, errDiscoveryDeferredByLifecycle) {
+				t.Fatalf("expected deferral error, got %v", err)
+			}
+			if rec.Candidate != nil || rec.AppliedCandidate != nil {
+				t.Fatalf("deferred candidate must not be set as Candidate or AppliedCandidate: %+v", rec)
+			}
+			if rec.DeferredCandidate == nil || rec.DeferredCandidate.Source != tc.source || rec.DeferredCandidate.Endpoint != tc.expect {
+				t.Fatalf("expected DeferredCandidate=%s/%s, got %+v", tc.source, tc.expect, rec.DeferredCandidate)
+			}
+
+			// Simulate lifecycle consuming the pending endpoint and deleting the pending file
+			// BEFORE discovery's next poll runs.
+			applied, pErr := applyValidPendingDiscoveryEndpoint(fx.deps.PendingEndpointPath, fx.cfgPath, "boot-1", "exec-1", now)
+			if pErr != nil || !applied {
+				t.Fatalf("lifecycle apply pending endpoint failed: applied=%v err=%v", applied, pErr)
+			}
+			_ = os.Remove(fx.deps.PendingEndpointPath)
+
+			// Simulate discovery daemon restart reloading state from disk before RELEASE arrives.
+			reloaded, rErr := loadDiscoveryState(fx.deps.DiscoveryStatePath)
+			if rErr != nil || reloaded == nil || reloaded.DeferredCandidate == nil {
+				t.Fatalf("expected DeferredCandidate to survive restart, got %+v err=%v", reloaded, rErr)
+			}
+
+			// Next poll sees RELEASE with no fallback.
+			lease = &WANDHCPLease{
+				EventType:   "RELEASE",
+				LeaseIP:     "192.0.2.10",
+				LeaseExpiry: 0,
+				Timestamp:   now.Unix(),
+			}
+			rec2, err := StepDiscoveryFSM(context.Background(), opts, reloaded)
+			if err != nil {
+				t.Fatalf("StepDiscoveryFSM on RELEASE: %v", err)
+			}
+			if clearCalls != 1 {
+				t.Fatalf("expected ClearCandidate to run once to clear activated B, got %d", clearCalls)
+			}
+			if rec2.DeferredCandidate != nil || rec2.PendingClear {
+				t.Fatalf("expected DeferredCandidate and PendingClear cleared, got %+v", rec2)
+			}
+
+			// Subsequent poll must NOT repeat stop/clear.
+			if _, err := StepDiscoveryFSM(context.Background(), opts, rec2); err != nil {
+				t.Fatalf("subsequent poll failed: %v", err)
+			}
+			if clearCalls != 1 {
+				t.Fatalf("expected ClearCandidate not to repeat, got %d", clearCalls)
+			}
+		})
+	}
+
+	// 2. Withdrawal before activation (serialized on LifecycleLockPath):
+	//    withdrawal removes pending file before lifecycle can consume it -> lifecycle starts nothing.
+	t.Run("withdrawal_before_activation", func(t *testing.T) {
+		now := time.Unix(1800000000, 0).UTC()
+		fx := newDiscoveryAuthFixture(t, `{"cloud":{"tls":{}}}`)
+		_ = savePendingDiscoveryEndpoint(fx.deps.PendingEndpointPath, PendingDiscoveryEndpoint{
+			Source:      "dhcp_option_224",
+			Endpoint:    "controller-b.example.com:15002",
+			URL:         "wss://controller-b.example.com:15002",
+			ServerName:  "controller-b.example.com",
+			BootID:      "boot-1",
+			ExecutionID: "exec-1",
+			ExpiresAt:   now.Add(time.Hour).Unix(),
+			UpdatedAt:   now.Format(time.RFC3339),
+		})
+		opts := DiscoveryOptions{
+			DiscoveryStatePath:     fx.deps.DiscoveryStatePath,
+			PendingEndpointPath:    fx.deps.PendingEndpointPath,
+			LifecycleLockPath:      fx.deps.LifecycleLockPath,
+			FlashGatewayPath:       filepath.Join(fx.dir, "no-flash"),
+			ImageDetailsPath:       filepath.Join(fx.dir, "no-img"),
+			LocalFQDN:              "",
+			DNSResolver:            func(context.Context, string) ([]string, error) { return nil, errors.New("no dns") },
+			VerifyOperationalCreds: func(time.Time) error { return nil },
+			Now:                    func() time.Time { return now },
+			ReadDHCPLease: func(context.Context) (*WANDHCPLease, error) {
+				return &WANDHCPLease{EventType: "RELEASE", LeaseIP: "192.0.2.10", LeaseExpiry: 0, Timestamp: now.Unix()}, nil
+			},
+			QueryCDS:       func(context.Context, string) (string, error) { return "", nil },
+			ClearCandidate: func(context.Context) error { return nil },
+		}
+		rec := &DiscoveryStateRecord{
+			State:              DiscoveryStateDiscover,
+			LastLeaseOption224: "controller-b.example.com",
+			LastLeaseIP:        "192.0.2.10",
+			LastLeaseExpiry:    now.Add(time.Hour).Unix(),
+			DeferredCandidate:  &DiscoveryCandidate{Source: "dhcp_option_224", Endpoint: "wss://controller-b.example.com:15002"},
+		}
+		if _, err := StepDiscoveryFSM(context.Background(), opts, rec); err != nil {
+			t.Fatalf("StepDiscoveryFSM on RELEASE: %v", err)
+		}
+		// Now lifecycle acquires the lock and attempts to consume the pending endpoint.
+		applied, pErr := applyValidPendingDiscoveryEndpoint(fx.deps.PendingEndpointPath, fx.cfgPath, "boot-1", "exec-1", now)
+		if pErr != nil || applied {
+			t.Fatalf("lifecycle must NOT consume withdrawn pending endpoint: applied=%v err=%v", applied, pErr)
+		}
+	})
+
+	// 3. Failed discovery.state.json write during handoff -> pending file NOT written, zero reconcile.
+	t.Run("failed_state_write_prevents_untracked_activation", func(t *testing.T) {
+		fx := newDiscoveryAuthFixture(t, `{"cloud":{"tls":{}}}`)
+		fx.deps.InspectUCentral = func(context.Context, string) (*UCentralContainerState, error) {
+			return &UCentralContainerState{Running: false}, nil
+		}
+		// Point DiscoveryStatePath at a directory so saveDiscoveryState fails.
+		badStateDir := filepath.Join(fx.dir, "state-is-a-dir")
+		_ = os.MkdirAll(badStateDir, 0o755)
+		fx.deps.DiscoveryStatePath = badStateDir
+		reconciled := 0
+		fx.deps.RequestReconcile = func(context.Context) { reconciled++ }
+
+		cand := DiscoveryCandidate{Source: "dhcp_option_224", Endpoint: "controller-b.example.com:15002"}
+		err := applyDiscoveryCandidateWithDeps(context.Background(), fx.cfgPath, "docker-compose.yml", fx.deps, cand)
+		if !errors.Is(err, errDiscoveryDeferredByLifecycle) {
+			t.Fatalf("expected deferral error, got %v", err)
+		}
+		if reconciled != 0 {
+			t.Fatalf("must NOT request reconcile when persisting DeferredCandidate fails, got %d", reconciled)
+		}
+		if _, statErr := os.Stat(fx.deps.PendingEndpointPath); !os.IsNotExist(statErr) {
+			t.Fatalf("pending endpoint file must NOT be written when state save fails, err=%v", statErr)
+		}
+	})
+
+	// 4. Failed ClearCandidate retains PendingClear and DeferredCandidate and retries on next poll.
+	t.Run("failed_clear_retries_without_new_lease", func(t *testing.T) {
+		now := time.Unix(1800000000, 0).UTC()
+		fx := newDiscoveryAuthFixture(t, `{"cloud":{"tls":{}}}`)
+		clearCalls := 0
+		clearErr := errors.New("docker stop failed")
+		opts := DiscoveryOptions{
+			DiscoveryStatePath:     fx.deps.DiscoveryStatePath,
+			PendingEndpointPath:    fx.deps.PendingEndpointPath,
+			LifecycleLockPath:      fx.deps.LifecycleLockPath,
+			FlashGatewayPath:       filepath.Join(fx.dir, "no-flash"),
+			ImageDetailsPath:       filepath.Join(fx.dir, "no-img"),
+			LocalFQDN:              "",
+			DNSResolver:            func(context.Context, string) ([]string, error) { return nil, errors.New("no dns") },
+			VerifyOperationalCreds: func(time.Time) error { return nil },
+			Now:                    func() time.Time { return now },
+			ReadDHCPLease:          func(context.Context) (*WANDHCPLease, error) { return nil, nil },
+			QueryCDS:               func(context.Context, string) (string, error) { return "", nil },
+			ClearCandidate: func(context.Context) error {
+				clearCalls++
+				return clearErr
+			},
+		}
+		rec := &DiscoveryStateRecord{
+			State:              DiscoveryStateDiscover,
+			LastLeaseOption224: "controller-b.example.com",
+			LastLeaseIP:        "192.0.2.10",
+			LastLeaseExpiry:    now.Add(time.Hour).Unix(),
+			DeferredCandidate:  &DiscoveryCandidate{Source: "dhcp_option_224", Endpoint: "wss://controller-b.example.com:15002"},
+		}
+		rec1, err := StepDiscoveryFSM(context.Background(), opts, rec)
+		if err == nil {
+			t.Fatal("expected ClearCandidate error")
+		}
+		if !rec1.PendingClear || rec1.DeferredCandidate == nil {
+			t.Fatalf("expected PendingClear and DeferredCandidate preserved for retry, got %+v", rec1)
+		}
+		clearErr = nil
+		rec2, err := StepDiscoveryFSM(context.Background(), opts, rec1)
+		if err != nil {
+			t.Fatalf("expected retry to succeed, got %v", err)
+		}
+		if clearCalls != 2 || rec2.PendingClear || rec2.DeferredCandidate != nil {
+			t.Fatalf("expected clean retry completion (calls=%d rec=%+v)", clearCalls, rec2)
+		}
+	})
+
+	// 5. Non-start deferral (e.g. stale auth) must NOT populate DeferredCandidate.
+	t.Run("non_start_deferral_does_not_set_deferred_candidate", func(t *testing.T) {
+		now := time.Unix(1800000000, 0).UTC()
+		fx := newDiscoveryAuthFixture(t, `{"cloud":{"tls":{}}}`)
+		opts := DiscoveryOptions{
+			DiscoveryStatePath:     fx.deps.DiscoveryStatePath,
+			PendingEndpointPath:    fx.deps.PendingEndpointPath,
+			LifecycleLockPath:      fx.deps.LifecycleLockPath,
+			FlashGatewayPath:       filepath.Join(fx.dir, "no-flash"),
+			ImageDetailsPath:       filepath.Join(fx.dir, "no-img"),
+			LocalFQDN:              "",
+			DNSResolver:            func(context.Context, string) ([]string, error) { return nil, errors.New("no dns") },
+			VerifyOperationalCreds: func(time.Time) error { return nil },
+			Now:                    func() time.Time { return now },
+			ReadDHCPLease: func(context.Context) (*WANDHCPLease, error) {
+				return &WANDHCPLease{
+					EventType:   "BOUND",
+					LeaseIP:     "192.0.2.10",
+					LeaseExpiry: now.Add(time.Hour).Unix(),
+					Option224:   "controller-b.example.com",
+					Timestamp:   now.Unix(),
+				}, nil
+			},
+			ApplyCandidate: func(context.Context, DiscoveryCandidate) error {
+				return errDiscoveryDeferredByLifecycle
+			},
+		}
+		rec, err := StepDiscoveryFSM(context.Background(), opts, nil)
+		if !errors.Is(err, errDiscoveryDeferredByLifecycle) {
+			t.Fatalf("expected deferral error, got %v", err)
+		}
+		if rec.DeferredCandidate != nil {
+			t.Fatalf("non-start deferral must NOT set DeferredCandidate, got %+v", rec.DeferredCandidate)
+		}
+	})
+
+	// 6. Replacement by non-DHCP fallback retires DeferredCandidate without calling ClearCandidate.
+	t.Run("replacement_retires_deferred_candidate_without_clearing", func(t *testing.T) {
+		now := time.Unix(1800000000, 0).UTC()
+		fx := newDiscoveryAuthFixture(t, `{"cloud":{"tls":{}}}`)
+		clearCalls := 0
+		var appliedCand DiscoveryCandidate
+		opts := DiscoveryOptions{
+			DiscoveryStatePath:     fx.deps.DiscoveryStatePath,
+			PendingEndpointPath:    fx.deps.PendingEndpointPath,
+			LifecycleLockPath:      fx.deps.LifecycleLockPath,
+			FlashGatewayPath:       filepath.Join(fx.dir, "no-flash"),
+			ImageDetailsPath:       filepath.Join(fx.dir, "no-img"),
+			LocalFQDN:              "",
+			DNSResolver:            func(context.Context, string) ([]string, error) { return nil, errors.New("no dns") },
+			VerifyOperationalCreds: func(time.Time) error { return nil },
+			Now:                    func() time.Time { return now },
+			ReadDHCPLease:          func(context.Context) (*WANDHCPLease, error) { return nil, nil },
+			QueryCDS:               func(context.Context, string) (string, error) { return "fallback.example.com:15002", nil },
+			ApplyCandidate: func(_ context.Context, c DiscoveryCandidate) error {
+				appliedCand = c
+				return nil
+			},
+			ClearCandidate: func(context.Context) error {
+				clearCalls++
+				return nil
+			},
+			CheckControllerOnline: func(context.Context, DiscoveryCandidate) (bool, error) { return true, nil },
+		}
+		rec := &DiscoveryStateRecord{
+			State:              DiscoveryStateDiscover,
+			LastLeaseOption224: "controller-b.example.com",
+			LastLeaseIP:        "192.0.2.10",
+			LastLeaseExpiry:    now.Add(time.Hour).Unix(),
+			DeferredCandidate:  &DiscoveryCandidate{Source: "dhcp_option_224", Endpoint: "wss://controller-b.example.com:15002"},
+		}
+		rec2, err := StepDiscoveryFSM(context.Background(), opts, rec)
+		if err != nil {
+			t.Fatalf("StepDiscoveryFSM fallback apply failed: %v", err)
+		}
+		if clearCalls != 0 {
+			t.Fatalf("must NOT clear/stop replacement fallback, got %d clears", clearCalls)
+		}
+		if appliedCand.Source != "cds" || rec2.DeferredCandidate != nil || rec2.PendingClear {
+			t.Fatalf("expected clean fallback adoption (applied=%+v rec=%+v)", appliedCand, rec2)
+		}
+	})
 }
