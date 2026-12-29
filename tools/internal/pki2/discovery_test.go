@@ -849,7 +849,7 @@ func TestDiscoveryFSMRetainsActiveLeaseAcrossTransientKVReadError(t *testing.T) 
 	cfgPath := filepath.Join(dir, "config.json")
 	lockPath := filepath.Join(dir, "pki2-lifecycle.lock")
 	_ = os.WriteFile(cfgPath, []byte(`{"cloud":{"url":"wss://opt224.example.com:15002","tls":{"server_name":"opt224.example.com","ca_file":"/etc/olg/device-certs/ca.pem"}}}`), 0o600)
-	if err := clearDiscoveryCandidateSerialized(context.Background(), cfgPath, "", lockPath, ""); err != nil {
+	if err := clearDiscoveryCandidateSerialized(context.Background(), cfgPath, "", lockPath, nil); err != nil {
 		t.Fatalf("clearDiscoveryCandidateSerialized failed: %v", err)
 	}
 	raw, _ := os.ReadFile(cfgPath)
@@ -2647,7 +2647,7 @@ func TestF98DeferredOnlyRecoveryAndEndpointCheckedCleanup(t *testing.T) {
 
 		cfgC := `{"cloud":{"url":"wss://controller-c.example.com:15002","tls":{"server_name":"controller-c.example.com"}}}`
 		_ = os.WriteFile(cfgPath, []byte(cfgC), 0o600)
-		if err := clearDiscoveryCandidateSerialized(context.Background(), cfgPath, "", lockPath, "wss://controller-b.example.com:15002"); err != nil {
+		if err := clearDiscoveryCandidateSerialized(context.Background(), cfgPath, "", lockPath, []string{"wss://controller-b.example.com:15002"}); err != nil {
 			t.Fatalf("stale cleanup for B returned error: %v", err)
 		}
 		afterC, _ := os.ReadFile(cfgPath)
@@ -2657,12 +2657,71 @@ func TestF98DeferredOnlyRecoveryAndEndpointCheckedCleanup(t *testing.T) {
 
 		cfgB := `{"cloud":{"url":"wss://controller-b.example.com:15002","tls":{"server_name":"controller-b.example.com"}}}`
 		_ = os.WriteFile(cfgPath, []byte(cfgB), 0o600)
-		if err := clearDiscoveryCandidateSerialized(context.Background(), cfgPath, "", lockPath, "wss://controller-b.example.com:15002"); err != nil {
+		if err := clearDiscoveryCandidateSerialized(context.Background(), cfgPath, "", lockPath, []string{"wss://controller-b.example.com:15002"}); err != nil {
 			t.Fatalf("matching cleanup for B failed: %v", err)
 		}
 		afterB, _ := os.ReadFile(cfgPath)
 		if strings.Contains(string(afterB), "controller-b.example.com") {
 			t.Fatalf("matching cleanup for B must clear url and server_name, got %s", string(afterB))
+		}
+	})
+
+	// 4. Applied A + Deferred B: lifecycle activated B before RELEASE arrived.
+	//    Cleanup MUST match both A and B so B is cleared while unrelated C is preserved.
+	t.Run("applied_A_and_deferred_B_clears_B_and_preserves_C", func(t *testing.T) {
+		dir := t.TempDir()
+		cfgPath := filepath.Join(dir, "config.json")
+		lockPath := filepath.Join(dir, "pki2-lifecycle.lock")
+		cfgB := `{"cloud":{"url":"wss://controller-b.example.com:15002","tls":{"server_name":"controller-b.example.com"}}}`
+		_ = os.WriteFile(cfgPath, []byte(cfgB), 0o600)
+
+		opts := DiscoveryOptions{
+			DiscoveryStatePath:     filepath.Join(dir, "discovery.state.json"),
+			PendingEndpointPath:    filepath.Join(dir, "discovery-pending.json"),
+			LifecycleLockPath:      lockPath,
+			FlashGatewayPath:       filepath.Join(dir, "no-flash"),
+			ImageDetailsPath:       filepath.Join(dir, "no-img"),
+			LocalFQDN:              "",
+			DNSResolver:            func(context.Context, string) ([]string, error) { return nil, errors.New("no dns") },
+			VerifyOperationalCreds: func(time.Time) error { return nil },
+			Now:                    func() time.Time { return now },
+			ReadDHCPLease: func(context.Context) (*WANDHCPLease, error) {
+				return &WANDHCPLease{EventType: "RELEASE", LeaseIP: "192.0.2.10", LeaseExpiry: 0, Timestamp: now.Unix()}, nil
+			},
+			QueryCDS: func(context.Context, string) (string, error) { return "", nil },
+			ClearCandidateForEndpoints: func(cCtx context.Context, expectedURLs []string) error {
+				return clearDiscoveryCandidateSerialized(cCtx, cfgPath, "", lockPath, expectedURLs)
+			},
+		}
+		rec := &DiscoveryStateRecord{
+			State:              DiscoveryStateDiscover,
+			AppliedCandidate:   &DiscoveryCandidate{Source: "dhcp_option_224", Endpoint: "wss://controller-a.example.com:15002"},
+			DeferredCandidate:  &DiscoveryCandidate{Source: "dhcp_option_224", Endpoint: "wss://controller-b.example.com:15002"},
+			LastLeaseOption224: "controller-b.example.com",
+			LastLeaseIP:        "192.0.2.10",
+			LastLeaseExpiry:    now.Add(time.Hour).Unix(),
+		}
+		next, err := StepDiscoveryFSM(context.Background(), opts, rec)
+		if err != nil {
+			t.Fatalf("StepDiscoveryFSM failed: %v", err)
+		}
+		afterB, _ := os.ReadFile(cfgPath)
+		if strings.Contains(string(afterB), "controller-b.example.com") {
+			t.Fatalf("expected deferred B cleared even with older applied A present, got %s", string(afterB))
+		}
+		if next.AppliedCandidate != nil || next.DeferredCandidate != nil || next.PendingClear {
+			t.Fatalf("expected candidates and PendingClear cleared, got %+v", next)
+		}
+
+		// With replacement C active, neither A nor B matches so C stays untouched.
+		cfgC := `{"cloud":{"url":"wss://controller-c.example.com:15002","tls":{"server_name":"controller-c.example.com"}}}`
+		_ = os.WriteFile(cfgPath, []byte(cfgC), 0o600)
+		if _, err := StepDiscoveryFSM(context.Background(), opts, rec); err != nil {
+			t.Fatalf("StepDiscoveryFSM with replacement C failed: %v", err)
+		}
+		afterC, _ := os.ReadFile(cfgPath)
+		if string(afterC) != cfgC {
+			t.Fatalf("expected unrelated replacement C preserved, got %s", string(afterC))
 		}
 	})
 }

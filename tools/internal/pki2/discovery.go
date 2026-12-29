@@ -225,8 +225,9 @@ type DiscoveryOptions struct {
 	VerifyOperationalCreds func(now time.Time) error
 	QueryCDS               func(ctx context.Context, serial string) (string, error)
 	ApplyCandidate         func(ctx context.Context, candidate DiscoveryCandidate) error
-	ClearCandidate            func(ctx context.Context) error
-	ClearCandidateForEndpoint func(ctx context.Context, expectedURL string) error
+	ClearCandidate             func(ctx context.Context) error
+	ClearCandidateForEndpoint  func(ctx context.Context, expectedURL string) error
+	ClearCandidateForEndpoints func(ctx context.Context, expectedURLs []string) error
 	CheckControllerOnline  func(ctx context.Context, candidate DiscoveryCandidate) (bool, error)
 }
 
@@ -567,23 +568,48 @@ func StepDiscoveryFSM(ctx context.Context, opts DiscoveryOptions, rec *Discovery
 	}
 
 	invokeClear := func(cCtx context.Context) error {
-		expectedURL := ""
-		if isDHCPCandidate(next.AppliedCandidate) {
-			expectedURL = next.AppliedCandidate.Endpoint
-		} else if isDHCPCandidate(next.DeferredCandidate) {
-			expectedURL = next.DeferredCandidate.Endpoint
-		} else if isDHCPCandidate(rec.Candidate) {
-			expectedURL = rec.Candidate.Endpoint
+		seenURLs := make(map[string]struct{}, 3)
+		expectedURLs := make([]string, 0, 3)
+		addURL := func(c *DiscoveryCandidate) {
+			if !isDHCPCandidate(c) {
+				return
+			}
+			ep := strings.TrimSpace(c.Endpoint)
+			if ep == "" {
+				return
+			}
+			key := ep
+			if n, _, err := normalizeCandidateURL(ep); err == nil {
+				key = n
+			}
+			if _, ok := seenURLs[key]; ok {
+				return
+			}
+			seenURLs[key] = struct{}{}
+			expectedURLs = append(expectedURLs, ep)
+		}
+		// Include all applicable withdrawn DHCP candidates so a lifecycle-activated
+		// DeferredCandidate B is still cleared even when an older AppliedCandidate A exists.
+		addURL(next.DeferredCandidate)
+		addURL(next.AppliedCandidate)
+		addURL(rec.Candidate)
+
+		if opts.ClearCandidateForEndpoints != nil {
+			return opts.ClearCandidateForEndpoints(cCtx, expectedURLs)
 		}
 		if opts.ClearCandidateForEndpoint != nil {
-			return opts.ClearCandidateForEndpoint(cCtx, expectedURL)
+			primary := ""
+			if len(expectedURLs) > 0 {
+				primary = expectedURLs[0]
+			}
+			return opts.ClearCandidateForEndpoint(cCtx, primary)
 		}
 		if opts.ClearCandidate != nil {
 			return opts.ClearCandidate(cCtx)
 		}
 		return nil
 	}
-	hasClearFn := opts.ClearCandidate != nil || opts.ClearCandidateForEndpoint != nil
+	hasClearFn := opts.ClearCandidate != nil || opts.ClearCandidateForEndpoint != nil || opts.ClearCandidateForEndpoints != nil
 
 	switch next.State {
 	case DiscoveryStateDiscover, DiscoveryStateOrphan:
@@ -1427,25 +1453,42 @@ func applyDiscoveryCandidateWithDeps(ctx context.Context, configPath, composeFil
 // and stops ucentral-client under the shared PKI lifecycle lock when a DHCP lease is withdrawn
 // and no fallback candidate is available. Local VyOS routing is untouched.
 func DefaultClearDiscoveryCandidate(ctx context.Context, configPath, composeFile string) error {
-	return clearDiscoveryCandidateSerialized(ctx, configPath, composeFile, DefaultLifecycleLockPath, "")
+	return clearDiscoveryCandidateSerialized(ctx, configPath, composeFile, DefaultLifecycleLockPath, nil)
 }
 
 // DefaultClearDiscoveryCandidateForEndpoint clears `cloud.url` / `cloud.tls.server_name` and stops
 // ucentral-client ONLY if config.json still points at expectedURL (or has no URL). This prevents a
 // stale cleanup for a withdrawn DHCP controller B from clobbering a replacement controller C.
 func DefaultClearDiscoveryCandidateForEndpoint(ctx context.Context, configPath, composeFile, expectedURL string) error {
-	return clearDiscoveryCandidateSerialized(ctx, configPath, composeFile, DefaultLifecycleLockPath, expectedURL)
+	var urls []string
+	if strings.TrimSpace(expectedURL) != "" {
+		urls = []string{expectedURL}
+	}
+	return clearDiscoveryCandidateSerialized(ctx, configPath, composeFile, DefaultLifecycleLockPath, urls)
 }
 
-func clearDiscoveryCandidateSerialized(ctx context.Context, configPath, composeFile, lockPath, expectedURL string) error {
+// DefaultClearDiscoveryCandidateForEndpoints clears `cloud.url` / `cloud.tls.server_name` and stops
+// ucentral-client ONLY if config.json matches one of expectedURLs (or has no URL), preserving any
+// unrelated replacement controller C while still clearing a deferred B when A was previously applied.
+func DefaultClearDiscoveryCandidateForEndpoints(ctx context.Context, configPath, composeFile string, expectedURLs []string) error {
+	return clearDiscoveryCandidateSerialized(ctx, configPath, composeFile, DefaultLifecycleLockPath, expectedURLs)
+}
+
+func clearDiscoveryCandidateSerialized(ctx context.Context, configPath, composeFile, lockPath string, expectedURLs []string) error {
 	if strings.TrimSpace(lockPath) == "" {
 		lockPath = DefaultLifecycleLockPath
 	}
-	normExpected := ""
-	if strings.TrimSpace(expectedURL) != "" {
-		if n, _, err := normalizeCandidateURL(expectedURL); err == nil {
-			normExpected = n
+	normExpected := make(map[string]struct{}, len(expectedURLs))
+	for _, rawURL := range expectedURLs {
+		trimmed := strings.TrimSpace(rawURL)
+		if trimmed == "" {
+			continue
 		}
+		key := trimmed
+		if n, _, err := normalizeCandidateURL(trimmed); err == nil {
+			key = n
+		}
+		normExpected[key] = struct{}{}
 	}
 	return withAuthLock(lockPath, 10*time.Second, func() error {
 		if strings.TrimSpace(configPath) != "" {
@@ -1459,14 +1502,14 @@ func clearDiscoveryCandidateSerialized(ctx context.Context, configPath, composeF
 					return fmt.Errorf("parse ucentral config %q: %w", configPath, err)
 				}
 				// Recheck active endpoint under LifecycleLockPath before any destructive cleanup.
-				if normExpected != "" {
+				if len(normExpected) > 0 {
 					if cloudMap, ok := cfg["cloud"].(map[string]any); ok {
 						if curURL, _ := cloudMap["url"].(string); strings.TrimSpace(curURL) != "" {
 							curNorm := strings.TrimSpace(curURL)
 							if n, _, nErr := normalizeCandidateURL(curURL); nErr == nil {
 								curNorm = n
 							}
-							if curNorm != normExpected {
+							if _, match := normExpected[curNorm]; !match {
 								// A different replacement/fallback endpoint is already active; abort stale cleanup.
 								return nil
 							}
