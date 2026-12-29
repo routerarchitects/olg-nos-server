@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"math/big"
 	"net"
 	"net/http"
@@ -786,6 +787,9 @@ func TestDiscoveryFSMRetainsActiveLeaseAcrossTransientKVReadError(t *testing.T) 
 	applyCalls := 0
 	opts := DiscoveryOptions{
 		DiscoveryStatePath:     statePath,
+		LifecycleLockPath:      filepath.Join(filepath.Dir(statePath), "lifecycle.lock"),
+		PendingEndpointPath:    filepath.Join(filepath.Dir(statePath), "discovery-pending.json"),
+		ClientConfigPath:       filepath.Join(filepath.Dir(statePath), "client.json"),
 		FlashGatewayPath:       filepath.Join(t.TempDir(), "no-flash"),
 		ImageDetailsPath:       filepath.Join(t.TempDir(), "no-img"),
 		LocalFQDN:              "",
@@ -978,6 +982,9 @@ func TestDiscoveryFSMPendingClearRetryAndStartStoppedClient(t *testing.T) {
 	failClear := true
 	opts := DiscoveryOptions{
 		DiscoveryStatePath:     statePath,
+		LifecycleLockPath:      filepath.Join(filepath.Dir(statePath), "lifecycle.lock"),
+		PendingEndpointPath:    filepath.Join(filepath.Dir(statePath), "discovery-pending.json"),
+		ClientConfigPath:       filepath.Join(filepath.Dir(statePath), "client.json"),
 		FlashGatewayPath:       filepath.Join(t.TempDir(), "no-flash"),
 		ImageDetailsPath:       filepath.Join(t.TempDir(), "no-img"),
 		LocalFQDN:              "",
@@ -1156,6 +1163,9 @@ func TestDiscoveryFSMSameIPRenewalOmitsOptions(t *testing.T) {
 
 	opts := DiscoveryOptions{
 		DiscoveryStatePath:     statePath,
+		LifecycleLockPath:      filepath.Join(filepath.Dir(statePath), "lifecycle.lock"),
+		PendingEndpointPath:    filepath.Join(filepath.Dir(statePath), "discovery-pending.json"),
+		ClientConfigPath:       filepath.Join(filepath.Dir(statePath), "client.json"),
 		FlashGatewayPath:       filepath.Join(t.TempDir(), "no-flash"),
 		ImageDetailsPath:       filepath.Join(t.TempDir(), "no-img"),
 		LocalFQDN:              "",
@@ -1329,6 +1339,9 @@ func TestDiscoveryFSMPurgesAppliedDHCPAfterValidationTimeout(t *testing.T) {
 
 	opts := DiscoveryOptions{
 		DiscoveryStatePath:     statePath,
+		LifecycleLockPath:      filepath.Join(filepath.Dir(statePath), "lifecycle.lock"),
+		PendingEndpointPath:    filepath.Join(filepath.Dir(statePath), "discovery-pending.json"),
+		ClientConfigPath:       filepath.Join(filepath.Dir(statePath), "client.json"),
 		FlashGatewayPath:       filepath.Join(t.TempDir(), "no-flash"),
 		ImageDetailsPath:       filepath.Join(t.TempDir(), "no-img"),
 		LocalFQDN:              "",
@@ -1495,17 +1508,17 @@ func newDiscoveryAuthFixture(t *testing.T, initialCfg string) *discoveryAuthFixt
 		cfgPath:   cfgPath,
 		bootCtx:   bootCtx,
 		deps: discoveryApplyDeps{
-			LifecycleLockPath:  filepath.Join(dir, "pki2-lifecycle.lock"),
-			AuthLockPath:       filepath.Join(dir, "pki2-auth.lock"),
-			LocalStatePath:     localStatePath,
-			BootContextPath:    bootCtxPath,
-			CloudStatePath:     cloudStatePath,
+			LifecycleLockPath:   filepath.Join(dir, "pki2-lifecycle.lock"),
+			AuthLockPath:        filepath.Join(dir, "pki2-auth.lock"),
+			LocalStatePath:      localStatePath,
+			BootContextPath:     bootCtxPath,
+			CloudStatePath:      cloudStatePath,
 			RebootRequiredPath:  rebootPath,
 			UCentralAuthPath:    authPath,
 			PendingEndpointPath: filepath.Join(dir, "discovery-pending.json"),
 			DiscoveryStatePath:  filepath.Join(dir, "discovery.state.json"),
-			ReadBootID:         func() (string, error) { return "boot-1", nil },
-			Now:                time.Now,
+			ReadBootID:          func() (string, error) { return "boot-1", nil },
+			Now:                 time.Now,
 			VerifyOperational: func(OperationalVerificationOptions) (*OperationalVerificationResult, error) {
 				return &OperationalVerificationResult{Serial: "089798eeb450"}, nil
 			},
@@ -1928,6 +1941,7 @@ func TestDiscoveryWithdrawalClearsDeferredPendingEndpointAndLifecyclePropagatesE
 	}
 	opts := DiscoveryOptions{
 		DiscoveryStatePath:     statePath,
+		LifecycleLockPath:      filepath.Join(filepath.Dir(statePath), "lifecycle.lock"),
 		PendingEndpointPath:    pendingPath,
 		FlashGatewayPath:       filepath.Join(dir, "no-flash"),
 		ImageDetailsPath:       filepath.Join(dir, "no-img"),
@@ -2724,4 +2738,201 @@ func TestF98DeferredOnlyRecoveryAndEndpointCheckedCleanup(t *testing.T) {
 			t.Fatalf("expected unrelated replacement C preserved, got %s", string(afterC))
 		}
 	})
+}
+
+func TestF98WithdrawalSynchronization(t *testing.T) {
+	for _, scenario := range []string{
+		"cancellation wins", "lifecycle wins", "active B and pending C",
+		"same URL newer handoff", "active C and pending B", "active fallback and pending fallback",
+		"remove failure", "unreadable pending", "invalid pending JSON",
+	} {
+		t.Run(scenario, func(t *testing.T) {
+			dir := t.TempDir()
+			now := time.Unix(1800000000, 0).UTC()
+			const controllerB = "wss://controller-b.example.com:15002"
+			const controllerC = "wss://controller-c.example.com:15002"
+			config := func(endpoint string) string {
+				return fmt.Sprintf(`{"cloud":{"url":%q,"tls":{"server_name":"configured"}}}`, endpoint)
+			}
+			writeFile := func(path, data string) {
+				t.Helper()
+				if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			readFile := func(path string) string {
+				t.Helper()
+				raw, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return string(raw)
+			}
+			stops := 0
+			lease := &WANDHCPLease{EventType: "RELEASE", Timestamp: now.Unix()}
+			opts := DiscoveryOptions{
+				DiscoveryStatePath:      filepath.Join(dir, "state.json"),
+				LifecycleLockPath:       filepath.Join(dir, "lifecycle.lock"),
+				ClientConfigPath:        filepath.Join(dir, "client.json"),
+				PendingEndpointPath:     filepath.Join(dir, "pending.json"),
+				FlashGatewayPath:        filepath.Join(dir, "no-flash"),
+				ImageDetailsPath:        filepath.Join(dir, "no-img"),
+				DNSResolver:             func(context.Context, string) ([]string, error) { return nil, errors.New("no DNS") },
+				VerifyOperationalCreds:  func(time.Time) error { return errors.New("no CDS") },
+				ReadDHCPLease:           func(context.Context) (*WANDHCPLease, error) { return lease, nil },
+				Now:                     func() time.Time { return now },
+				withdrawalLockTimeout:   25 * time.Millisecond,
+				stopWithdrawnController: func(context.Context, string) error { stops++; return nil },
+			}
+			b := PendingDiscoveryEndpoint{
+				Source: "dhcp_option_224", URL: controllerB, BootID: "boot", ExecutionID: "exec",
+				ExpiresAt: now.Add(time.Hour).Unix(), UpdatedAt: now.Add(-time.Minute).Format(time.RFC3339Nano),
+			}
+			savePending := func(pending PendingDiscoveryEndpoint) {
+				t.Helper()
+				if err := savePendingDiscoveryEndpoint(opts.PendingEndpointPath, pending); err != nil {
+					t.Fatal(err)
+				}
+			}
+			savePending(b)
+			initialConfig := `{"cloud":{"tls":{}}}`
+			writeFile(opts.ClientConfigPath, initialConfig)
+			rec := &DiscoveryStateRecord{
+				State: DiscoveryStateDiscover, LastLeaseExpiry: b.ExpiresAt,
+				DeferredCandidate: &DiscoveryCandidate{
+					Source: b.Source, Endpoint: b.URL, ExpiresAt: b.ExpiresAt,
+					HandoffAt: b.UpdatedAt, ExecutionID: b.ExecutionID,
+				},
+			}
+			ctx := context.Background()
+			hold, err := acquireFileLock(opts.LifecycleLockPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if hold != nil {
+					hold()
+				}
+			}()
+			pendingBefore := readFile(opts.PendingEndpointPath)
+			if _, err := StepDiscoveryFSM(ctx, opts, rec); err == nil || !strings.Contains(err.Error(), "timed out") {
+				t.Fatalf("expected bounded lock timeout, got %v", err)
+			}
+			if readFile(opts.PendingEndpointPath) != pendingBefore || readFile(opts.ClientConfigPath) != initialConfig || stops != 0 {
+				t.Fatal("withdrawal modified the handoff, config or container during contention")
+			}
+			rec, err = loadDiscoveryState(opts.DiscoveryStatePath)
+			if err != nil || rec == nil || !rec.PendingClear || rec.Withdrawal == nil ||
+				rec.LastLeaseExpiry != b.ExpiresAt || len(rec.Withdrawal.Targets) != 1 ||
+				rec.Withdrawal.Targets[0].HandoffAt != b.UpdatedAt ||
+				rec.Withdrawal.Targets[0].Endpoint != controllerB {
+				t.Fatalf("withdrawal identity missing after reload: rec=%+v err=%v", rec, err)
+			}
+			lease = nil
+			wantStops := 0
+			wantActive := ""
+			wantPending := ""
+			switch scenario {
+			case "lifecycle wins":
+				var applied bool
+				applied, err = applyValidPendingDiscoveryEndpoint(opts.PendingEndpointPath, opts.ClientConfigPath, b.BootID, b.ExecutionID, now)
+				if err != nil || !applied {
+					t.Fatalf("lifecycle failed to consume pending B: applied=%v err=%v", applied, err)
+				}
+				if err := os.Remove(opts.PendingEndpointPath); err != nil {
+					t.Fatal(err)
+				}
+				wantStops = 1
+			case "active B and pending C", "same URL newer handoff", "active fallback and pending fallback":
+				c := b
+				c.URL = controllerC
+				c.UpdatedAt = now.Add(-time.Second).Format(time.RFC3339Nano)
+				writeFile(opts.ClientConfigPath, config(controllerB))
+				wantStops = 1
+				if scenario == "same URL newer handoff" {
+					c.URL = controllerB
+				}
+				if scenario == "active fallback and pending fallback" {
+					c.Source = "flash_gateway"
+					wantActive = controllerC
+					wantStops = 0
+					writeFile(opts.ClientConfigPath, config(controllerC))
+				}
+				savePending(c)
+				wantPending = readFile(opts.PendingEndpointPath)
+			case "active C and pending B":
+				writeFile(opts.ClientConfigPath, config(controllerC))
+				wantActive = controllerC
+			}
+			hold()
+			hold = nil
+			switch scenario {
+			case "remove failure", "unreadable pending", "invalid pending JSON":
+				removeErr := errors.New("injected removal error")
+				switch scenario {
+				case "remove failure":
+					opts.removePendingEndpoint = func(string) error { return removeErr }
+				case "unreadable pending":
+					if err := os.Remove(opts.PendingEndpointPath); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Mkdir(opts.PendingEndpointPath, 0o700); err != nil {
+						t.Fatal(err)
+					}
+				case "invalid pending JSON":
+					writeFile(opts.PendingEndpointPath, "{")
+				}
+				writeFile(opts.ClientConfigPath, config(controllerB))
+				next, err := StepDiscoveryFSM(ctx, opts, rec)
+				if err == nil || next.LastError == "" || !next.PendingClear || next.Withdrawal == nil ||
+					stops != 0 || readFile(opts.ClientConfigPath) != config(controllerB) {
+					t.Fatalf("expected retryable cleanup failure: rec=%+v err=%v stops=%d", next, err, stops)
+				}
+				if scenario == "remove failure" {
+					if !errors.Is(err, removeErr) || readFile(opts.PendingEndpointPath) != pendingBefore {
+						t.Fatalf("removal failure did not leave the handoff intact: %v", err)
+					}
+					opts.removePendingEndpoint = nil
+				} else {
+					if err := os.Remove(opts.PendingEndpointPath); err != nil {
+						t.Fatal(err)
+					}
+					savePending(b)
+				}
+				rec = next
+				wantStops = 1
+			}
+			rec, err = StepDiscoveryFSM(ctx, opts, rec)
+			if err != nil || rec.PendingClear || rec.Withdrawal != nil || stops != wantStops {
+				t.Fatalf("unexpected cleanup result: rec=%+v err=%v stops=%d want=%d", rec, err, stops, wantStops)
+			}
+			if wantPending != "" {
+				if got := readFile(opts.PendingEndpointPath); got != wantPending {
+					t.Fatal("cleanup changed newer pending handoff")
+				}
+			} else if _, err := os.Stat(opts.PendingEndpointPath); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("withdrawn handoff was not removed: %v", err)
+			}
+			if got := readFile(opts.ClientConfigPath); wantActive != "" {
+				if got != config(wantActive) {
+					t.Fatal("cleanup changed replacement config")
+				}
+			} else if strings.Contains(got, controllerB) || strings.Contains(got, "server_name") {
+				t.Fatal("withdrawn URL or TLS server name remains active")
+			}
+			if scenario == "cancellation wins" {
+				unlock, err := acquireFileLock(opts.LifecycleLockPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer unlock()
+				if applied, err := applyValidPendingDiscoveryEndpoint(opts.PendingEndpointPath, opts.ClientConfigPath, b.BootID, b.ExecutionID, now); err != nil || applied {
+					t.Fatalf("lifecycle consumed withdrawn B: applied=%v err=%v", applied, err)
+				}
+			}
+			if _, err := StepDiscoveryFSM(ctx, opts, rec); err != nil || stops != wantStops {
+				t.Fatalf("later poll repeated cleanup: err=%v stops=%d", err, stops)
+			}
+		})
+	}
 }

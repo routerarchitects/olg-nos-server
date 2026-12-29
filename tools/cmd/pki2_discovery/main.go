@@ -65,29 +65,20 @@ func runCLI(args []string) int {
 		}
 
 		opts := pki2.DiscoveryOptions{
-			Serial:                 serial,
-			HostEnvironment:        env,
-			CDSBaseURL:             cdsURL,
-			DiscoveryStatePath:     *statePath,
-			NATSServerURL:          *natsURL,
-			DiscoveryCredsPath:     *credsPath,
-			NATSCAPath:             *natsCAPath,
-			FlashGatewayPath:       *flashPath,
-			ImageDetailsPath:       *imageDetailsPath,
-			DeviceCertsDir:         *deviceDir,
-			ClientConfigPath:       *clientCfgPath,
-			ComposeFile:            activeCompose,
+			Serial:             serial,
+			HostEnvironment:    env,
+			CDSBaseURL:         cdsURL,
+			DiscoveryStatePath: *statePath,
+			NATSServerURL:      *natsURL,
+			DiscoveryCredsPath: *credsPath,
+			NATSCAPath:         *natsCAPath,
+			FlashGatewayPath:   *flashPath,
+			ImageDetailsPath:   *imageDetailsPath,
+			DeviceCertsDir:     *deviceDir,
+			ClientConfigPath:   *clientCfgPath,
+			ComposeFile:        activeCompose,
 			ApplyCandidate: func(cCtx context.Context, cand pki2.DiscoveryCandidate) error {
-				return pki2.DefaultApplyDiscoveryCandidate(cCtx, *clientCfgPath, activeCompose, cand)
-			},
-			ClearCandidate: func(cCtx context.Context) error {
-				return pki2.DefaultClearDiscoveryCandidate(cCtx, *clientCfgPath, activeCompose)
-			},
-			ClearCandidateForEndpoint: func(cCtx context.Context, expectedURL string) error {
-				return pki2.DefaultClearDiscoveryCandidateForEndpoint(cCtx, *clientCfgPath, activeCompose, expectedURL)
-			},
-			ClearCandidateForEndpoints: func(cCtx context.Context, expectedURLs []string) error {
-				return pki2.DefaultClearDiscoveryCandidateForEndpoints(cCtx, *clientCfgPath, activeCompose, expectedURLs)
+				return pki2.DefaultApplyDiscoveryCandidate(cCtx, *clientCfgPath, activeCompose, *statePath, cand)
 			},
 			CheckControllerOnline: func(cCtx context.Context, cand pki2.DiscoveryCandidate) (bool, error) {
 				return pki2.DefaultCheckUCentralControllerOnline(cCtx, activeCompose, *clientCfgPath, cand)
