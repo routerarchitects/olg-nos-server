@@ -398,6 +398,25 @@ func runCheckExpiryMode(hostCfgPath, deviceCertsDir, journalPath, rebootReqPath,
 						},
 					})
 					if rErr != nil {
+						if errors.Is(rErr, pki2.ErrPendingRotationExpiredToLifecycle) {
+							if strings.EqualFold(strings.TrimSpace(output), "json") {
+								_ = json.NewEncoder(stdout).Encode(map[string]any{
+									"state":               "CERT_EXPIRED_LIFECYCLE_REQUESTED",
+									"lifecycle_requested": true,
+								})
+							} else {
+								fmt.Fprintf(stdout, "CERT_EXPIRED_LIFECYCLE_REQUESTED: %v\n", rErr)
+							}
+							return 0
+						}
+						if errors.Is(rErr, pki2.ErrPendingRotationSuperseded) {
+							if strings.EqualFold(strings.TrimSpace(output), "json") {
+								_ = json.NewEncoder(stdout).Encode(resumed)
+							} else {
+								fmt.Fprintf(stdout, "PENDING_ROTATION_SUPERSEDED: %v\n", rErr)
+							}
+							return 0
+						}
 						fmt.Fprintf(stderr, "pki2_client: resume pending rotation: %v\n", rErr)
 						return 1
 					}

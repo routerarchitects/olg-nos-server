@@ -1007,3 +1007,104 @@ func TestReenrollPost202DeadlinePersistFailureDistinctFromPending(t *testing.T) 
 		t.Fatalf("expected 2 EST calls with identical CSR, got %d", callNum)
 	}
 }
+
+func TestResumePendingRotationHandlesExpiredAndObsoleteGeneration(t *testing.T) {
+	// 1. Pending FILES_INSTALLED whose active cert expired during outage reconciles journal,
+	//    clears stale pending-reenroll.json, skips probes, and requests lifecycle Birth enrollment.
+	f := newLifecycleFixture(t, true, true)
+	gen1 := installGenCert(t, f, f.now.Add(-200*24*time.Hour), f.now.Add(180*24*time.Hour))
+	gen2 := installGenCert(t, f, f.now.Add(-10*24*time.Hour), f.now.Add(-time.Hour))
+	journalPath := filepath.Join(t.TempDir(), "operational-rotation.json")
+	pendingPath := filepath.Join(f.deviceDir, PendingReenrollFileName)
+	rebootMarker := filepath.Join(t.TempDir(), "reboot-required")
+	_ = os.WriteFile(pendingPath, []byte(`{"serial":"`+f.serial+`"}`), 0o600)
+	_ = saveRotationJournal(journalPath, RotationJournal{
+		State:              JournalStateFilesInstalled,
+		Generation:         gen2,
+		PreviousGeneration: gen1,
+		Participants:       []string{"operational.pem", "operational.ca", "key.pem"},
+		ProbeBootID:        "boot-exp",
+	})
+	lifecycleCalls := 0
+	probeCalls := 0
+	j, err := ResumePendingRotationProbes(context.Background(), RenewalOptions{
+		DeviceCertsDir:      f.deviceDir,
+		JournalPath:         journalPath,
+		PendingReenrollPath: pendingPath,
+		LifecycleLockPath:   f.lockPath,
+		RebootRequiredPath:  rebootMarker,
+		HostEnvironment:     EnvQA,
+		LiveBootID:          "boot-exp",
+		Now:                 func() time.Time { return f.now },
+		ProbeUCentral:       func(context.Context, string) error { probeCalls++; return nil },
+		ProbeGuestReadiness: func(context.Context, string, string) error { probeCalls++; return nil },
+		RequestLifecycle:    func(context.Context) { lifecycleCalls++ },
+	})
+	if !errors.Is(err, ErrPendingRotationExpiredToLifecycle) {
+		t.Fatalf("expected ErrPendingRotationExpiredToLifecycle, got j=%+v err=%v", j, err)
+	}
+	if j.State != JournalStateRollbackCompleted || j.ProbeBootID != "" || lifecycleCalls != 1 || probeCalls != 0 {
+		t.Fatalf("expected reconciled journal + 1 lifecycle call + 0 probe calls, got j=%+v lc=%d probes=%d", j, lifecycleCalls, probeCalls)
+	}
+	if _, statErr := os.Stat(pendingPath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected stale pending-reenroll.json removed, got err=%v", statErr)
+	}
+
+	// 2. Obsolete pending journal (referencing gen2) while valid gen3 is active reconciles without calling lifecycle.
+	gen3 := installGenCert(t, f, f.now.Add(-time.Hour), f.now.Add(60*24*time.Hour))
+	_ = saveRotationJournal(journalPath, RotationJournal{
+		State:              JournalStateFilesInstalled,
+		Generation:         gen2,
+		PreviousGeneration: gen1,
+		Participants:       []string{"operational.pem", "operational.ca", "key.pem"},
+		ProbeBootID:        "boot-exp",
+	})
+	lifecycleCalls = 0
+	j, err = ResumePendingRotationProbes(context.Background(), RenewalOptions{
+		DeviceCertsDir:      f.deviceDir,
+		JournalPath:         journalPath,
+		PendingReenrollPath: pendingPath,
+		LifecycleLockPath:   f.lockPath,
+		RebootRequiredPath:  rebootMarker,
+		HostEnvironment:     EnvQA,
+		LiveBootID:          "boot-exp",
+		Now:                 func() time.Time { return f.now },
+		ProbeUCentral:       func(context.Context, string) error { probeCalls++; return nil },
+		ProbeGuestReadiness: func(context.Context, string, string) error { probeCalls++; return nil },
+		RequestLifecycle:    func(context.Context) { lifecycleCalls++ },
+	})
+	if !errors.Is(err, ErrPendingRotationSuperseded) || j.State != JournalStateRollbackCompleted || currentGenerationName(f.deviceDir) != gen3 || lifecycleCalls != 0 || probeCalls != 0 {
+		t.Fatalf("expected superseded reconcile keeping %s with 0 calls, got j=%+v cur=%s lc=%d probes=%d err=%v", gen3, j, currentGenerationName(f.deviceDir), lifecycleCalls, probeCalls, err)
+	}
+
+	// 3. Obsolete pending journal (referencing gen2) while active gen4 is EXPIRED reconciles and requests lifecycle Birth enrollment.
+	gen4 := installGenCert(t, f, f.now.Add(-10*24*time.Hour), f.now.Add(-time.Hour))
+	_ = os.WriteFile(pendingPath, []byte(`{"serial":"`+f.serial+`"}`), 0o600)
+	_ = saveRotationJournal(journalPath, RotationJournal{
+		State:              JournalStateFilesInstalled,
+		Generation:         gen2,
+		PreviousGeneration: gen1,
+		Participants:       []string{"operational.pem", "operational.ca", "key.pem"},
+		ProbeBootID:        "boot-exp",
+	})
+	lifecycleCalls = 0
+	j, err = ResumePendingRotationProbes(context.Background(), RenewalOptions{
+		DeviceCertsDir:      f.deviceDir,
+		JournalPath:         journalPath,
+		PendingReenrollPath: pendingPath,
+		LifecycleLockPath:   f.lockPath,
+		RebootRequiredPath:  rebootMarker,
+		HostEnvironment:     EnvQA,
+		LiveBootID:          "boot-exp",
+		Now:                 func() time.Time { return f.now },
+		ProbeUCentral:       func(context.Context, string) error { probeCalls++; return nil },
+		ProbeGuestReadiness: func(context.Context, string, string) error { probeCalls++; return nil },
+		RequestLifecycle:    func(context.Context) { lifecycleCalls++ },
+	})
+	if !errors.Is(err, ErrPendingRotationExpiredToLifecycle) || j.State != JournalStateRollbackCompleted || currentGenerationName(f.deviceDir) != gen4 || lifecycleCalls != 1 || probeCalls != 0 {
+		t.Fatalf("expected obsolete+expired handoff keeping %s with 1 lifecycle call, got j=%+v cur=%s lc=%d probes=%d err=%v", gen4, j, currentGenerationName(f.deviceDir), lifecycleCalls, probeCalls, err)
+	}
+	if _, statErr := os.Stat(pendingPath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected stale pending-reenroll.json removed on obsolete+expired handoff, got err=%v", statErr)
+	}
+}

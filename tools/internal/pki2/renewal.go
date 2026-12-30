@@ -110,6 +110,14 @@ type ExpiryCheckResult struct {
 // rather than an operational mTLS handshake rejection; validly installed credentials must NOT be rolled back.
 var ErrTransientProbeOutage = errors.New("transient controller/WAN outage during activation probe")
 
+// ErrPendingRotationExpiredToLifecycle indicates a pending FILES_INSTALLED rotation's active
+// certificate expired before commit; the stale journal was reconciled and Birth enrollment requested.
+var ErrPendingRotationExpiredToLifecycle = errors.New("pending rotation certificate expired; handed off to lifecycle Birth enrollment")
+
+// ErrPendingRotationSuperseded indicates a pending FILES_INSTALLED journal referenced an obsolete
+// generation after another valid generation became active; the stale journal was reconciled.
+var ErrPendingRotationSuperseded = errors.New("pending rotation superseded by active generation")
+
 // RenewalOptions configures Phase 7 expiry checking, 4-phase rotation, and crash recovery.
 type RenewalOptions struct {
 	ESTURL             string
@@ -350,12 +358,8 @@ func ResumePendingRotationProbes(ctx context.Context, opts RenewalOptions) (*Rot
 	if len(missingProbes) > 0 {
 		return nil, fmt.Errorf("missing mandatory consumer probes (%s); refusing to resume rotation", strings.Join(missingProbes, ", "))
 	}
-	if strings.TrimSpace(opts.RebootRequiredPath) != "" {
-		if _, statErr := os.Stat(opts.RebootRequiredPath); statErr == nil {
-			return nil, fmt.Errorf("rotation resume aborted: reset/reboot marker %q is present", opts.RebootRequiredPath)
-		} else if !os.IsNotExist(statErr) {
-			return nil, fmt.Errorf("rotation resume aborted: stat reboot marker %q: %w", opts.RebootRequiredPath, statErr)
-		}
+	if err := ensureNotResetting(opts.RebootRequiredPath, "rotation resume aborted"); err != nil {
+		return nil, err
 	}
 	raw, err := os.ReadFile(opts.JournalPath)
 	if err != nil {
@@ -372,8 +376,63 @@ func ResumePendingRotationProbes(ctx context.Context, opts RenewalOptions) (*Rot
 	if liveBootID == "" || journal.ProbeBootID == "" || journal.ProbeBootID != liveBootID {
 		return &journal, fmt.Errorf("cannot resume rotation for generation %q: journal probe_boot_id %q does not match live boot_id %q", journal.Generation, journal.ProbeBootID, liveBootID)
 	}
-	if cur := currentGenerationName(opts.DeviceCertsDir); journal.Generation == "" || cur != journal.Generation {
+
+	// Check for obsolete pending generation (e.g. lifecycle already installed a newer generation)
+	// or an expired active certificate BEFORE resuming probes.
+	cur := currentGenerationName(opts.DeviceCertsDir)
+	if cur != "" && journal.Generation != "" && cur != journal.Generation {
+		var expExpired bool
+		if exp, expErr := CheckOperationalExpiry(opts.DeviceCertsDir, opts.HostEnvironment, opts.Now().UTC()); expErr == nil && exp.Remaining <= 0 {
+			expExpired = true
+		}
+		if recErr := withAuthLock(opts.LifecycleLockPath, 10*time.Second, func() error {
+			if rErr := ensureNotResetting(opts.RebootRequiredPath, "obsolete journal reconcile aborted"); rErr != nil {
+				return rErr
+			}
+			nowCur := currentGenerationName(opts.DeviceCertsDir)
+			if nowCur == journal.Generation {
+				return nil
+			}
+			journal.State = JournalStateRollbackCompleted
+			journal.ProbeBootID = ""
+			journal.LastError = fmt.Sprintf("superseded: active generation is %q, pending journal referenced %q", nowCur, journal.Generation)
+			journal.UpdatedAt = opts.Now().UTC().Format(time.RFC3339)
+			return saveRotationJournal(opts.JournalPath, journal)
+		}); recErr != nil {
+			return &journal, recErr
+		}
+		if journal.State == JournalStateRollbackCompleted {
+			if expExpired {
+				if hErr := RequestBirthReenrollmentOnExpiry(ctx, opts); hErr != nil {
+					return &journal, hErr
+				}
+				return &journal, ErrPendingRotationExpiredToLifecycle
+			}
+			return &journal, ErrPendingRotationSuperseded
+		}
+		cur = currentGenerationName(opts.DeviceCertsDir)
+	}
+	if journal.Generation == "" || cur != journal.Generation {
 		return &journal, fmt.Errorf("cannot resume rotation for generation %q: active generation is %q", journal.Generation, cur)
+	}
+
+	if exp, expErr := CheckOperationalExpiry(opts.DeviceCertsDir, opts.HostEnvironment, opts.Now().UTC()); expErr == nil && exp.Remaining <= 0 {
+		if recErr := withAuthLock(opts.LifecycleLockPath, 10*time.Second, func() error {
+			if rErr := ensureNotResetting(opts.RebootRequiredPath, "expired pending rotation reconcile aborted"); rErr != nil {
+				return rErr
+			}
+			journal.State = JournalStateRollbackCompleted
+			journal.ProbeBootID = ""
+			journal.LastError = fmt.Sprintf("pending rotation certificate %q expired at %s; handed off to lifecycle Birth enrollment", journal.Generation, exp.NotAfter)
+			journal.UpdatedAt = opts.Now().UTC().Format(time.RFC3339)
+			return saveRotationJournal(opts.JournalPath, journal)
+		}); recErr != nil {
+			return &journal, recErr
+		}
+		if hErr := RequestBirthReenrollmentOnExpiry(ctx, opts); hErr != nil {
+			return &journal, hErr
+		}
+		return &journal, ErrPendingRotationExpiredToLifecycle
 	}
 	return finalizeRotationProbes(ctx, opts, journal, journal.PreviousGeneration, journal.Generation)
 }
