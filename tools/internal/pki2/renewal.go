@@ -24,7 +24,7 @@ const (
 
 const (
 	DefaultJournalPath       = "/etc/olg/credential-generation.json"
-	DefaultProdRenewWindow   = 30 * 24 * time.Hour
+	DefaultProdRenewWindow   = 365 * 24 * time.Hour
 	DefaultDemoQARenewWindow = 3 * 24 * time.Hour
 )
 
@@ -35,6 +35,7 @@ type RotationJournal struct {
 	PreviousGeneration string               `json:"previous_generation,omitempty"`
 	Participants       []string             `json:"participants"`
 	Serial             string               `json:"serial,omitempty"`
+	ProbeBootID        string               `json:"probe_boot_id,omitempty"`
 	LastError          string               `json:"last_error,omitempty"`
 	UpdatedAt          string               `json:"updated_at"`
 }
@@ -48,6 +49,7 @@ func (j *RotationJournal) UnmarshalJSON(data []byte) error {
 		PreviousGeneration json.RawMessage      `json:"previous_generation"`
 		Participants       []string             `json:"participants"`
 		Serial             string               `json:"serial"`
+		ProbeBootID        string               `json:"probe_boot_id"`
 		LastError          string               `json:"last_error"`
 		UpdatedAt          string               `json:"updated_at"`
 	}
@@ -67,6 +69,7 @@ func (j *RotationJournal) UnmarshalJSON(data []byte) error {
 	j.PreviousGeneration = prevGen
 	j.Participants = raw.Participants
 	j.Serial = raw.Serial
+	j.ProbeBootID = raw.ProbeBootID
 	j.LastError = raw.LastError
 	j.UpdatedAt = raw.UpdatedAt
 	return nil
@@ -120,8 +123,9 @@ type RenewalOptions struct {
 	Now                func() time.Time
 	Sleep              func(context.Context, time.Duration) error
 	ReenrollFn         func(ctx context.Context, opts ESTClientOptions) (*ESTEnrollmentResult, error)
-	ProbeUCentral      func(ctx context.Context, generation string) error
+	ProbeUCentral       func(ctx context.Context, generation string) error
 	ProbeGuestReadiness func(ctx context.Context, generation, certPath string) error
+	RequestLifecycle    func(ctx context.Context)
 }
 
 func (o RenewalOptions) withDefaults() RenewalOptions {
@@ -146,11 +150,14 @@ func (o RenewalOptions) withDefaults() RenewalOptions {
 	if o.ReenrollFn == nil {
 		o.ReenrollFn = ReenrollOperational
 	}
+	if o.RequestLifecycle == nil {
+		o.RequestLifecycle = requestLifecycleReconcile
+	}
 	return o
 }
 
 // CheckOperationalExpiry evaluates whether /etc/olg/device-certs/operational.pem is within
-// the renewal window (30 days or 20% remaining validity in production; 3 days in QA/demo).
+// the renewal window (absolute 1 year remaining in production; 3 days in QA/demo).
 func CheckOperationalExpiry(deviceCertsDir string, env Environment, now time.Time) (*ExpiryCheckResult, error) {
 	if strings.TrimSpace(deviceCertsDir) == "" {
 		deviceCertsDir = DefaultDeviceCertsDir
@@ -163,12 +170,9 @@ func CheckOperationalExpiry(deviceCertsDir string, env Environment, now time.Tim
 	if err != nil {
 		return nil, fmt.Errorf("load operational.pem: %w", err)
 	}
-	totalValidity := leaf.NotAfter.Sub(leaf.NotBefore)
 	threshold := DefaultProdRenewWindow
 	if env == EnvQA || env == EnvDevelopment {
 		threshold = DefaultDemoQARenewWindow
-	} else if pct20 := totalValidity / 5; pct20 > threshold {
-		threshold = pct20
 	}
 	remaining := leaf.NotAfter.Sub(now)
 	return &ExpiryCheckResult{
@@ -269,7 +273,12 @@ func RotateOperationalCredentials(ctx context.Context, opts RenewalOptions) (*Ro
 	}
 
 	// Phase 3: Files installed (current symlink switched atomically by ReenrollOperational).
+	// Record the current kernel boot_id so olg-pki2.service does not prematurely roll back
+	// an active same-boot rotation probe when ProbeUCentral triggers lifecycle reconciliation.
 	journal.State = JournalStateFilesInstalled
+	if bid, bErr := os.ReadFile("/proc/sys/kernel/random/boot_id"); bErr == nil {
+		journal.ProbeBootID = strings.TrimSpace(string(bid))
+	}
 	journal.UpdatedAt = opts.Now().UTC().Format(time.RFC3339)
 	if err := saveRotationJournal(opts.JournalPath, journal); err != nil {
 		return &journal, err
@@ -288,16 +297,17 @@ func RotateOperationalCredentials(ctx context.Context, opts RenewalOptions) (*Ro
 			return &journal, pErr
 		}
 		// Handshake rejection / revocation: immediate rollback to previous generation.
-		return &journal, rollbackAndPersist(opts, &journal, prevGen, "probe 1", pErr)
+		return &journal, rollbackAndPersist(ctx, opts, &journal, prevGen, "probe 1", pErr)
 	}
 
 	certPath := filepath.Join(opts.DeviceCertsDir, "operational.pem")
 	if gErr := opts.ProbeGuestReadiness(ctx, newGen, certPath); gErr != nil {
-		return &journal, rollbackAndPersist(opts, &journal, prevGen, "probe 2 guest readiness", gErr)
+		return &journal, rollbackAndPersist(ctx, opts, &journal, prevGen, "probe 2 guest readiness", gErr)
 	}
 
 	// Commit transition.
 	journal.State = JournalStateCommitted
+	journal.ProbeBootID = ""
 	journal.LastError = ""
 	journal.UpdatedAt = opts.Now().UTC().Format(time.RFC3339)
 	if err := saveRotationJournal(opts.JournalPath, journal); err != nil {
@@ -307,8 +317,9 @@ func RotateOperationalCredentials(ctx context.Context, opts RenewalOptions) (*Ro
 	return &journal, nil
 }
 
-func rollbackAndPersist(opts RenewalOptions, journal *RotationJournal, prevGen, label string, probeErr error) error {
+func rollbackAndPersist(ctx context.Context, opts RenewalOptions, journal *RotationJournal, prevGen, label string, probeErr error) error {
 	var rbErr, jErr error
+	rolledBack := false
 	lockErr := withAuthLock(opts.LifecycleLockPath, 10*time.Second, func() error {
 		if cur := currentGenerationName(opts.DeviceCertsDir); journal.Generation != "" && cur != journal.Generation {
 			rbErr = fmt.Errorf("refusing rollback of %q: active generation is now %q", journal.Generation, cur)
@@ -322,7 +333,9 @@ func rollbackAndPersist(opts RenewalOptions, journal *RotationJournal, prevGen, 
 			journal.LastError = fmt.Sprintf("%s rollback failed (%v): %v", label, rbErr, probeErr)
 			fmt.Fprintf(os.Stderr, "pki2 renewal: ERROR %s rollback to %q failed: %v (probe error: %v)\n", label, prevGen, rbErr, probeErr)
 		} else {
+			rolledBack = true
 			journal.State = JournalStateRollbackCompleted
+			journal.ProbeBootID = ""
 			journal.LastError = fmt.Sprintf("%s rollback: %v", label, probeErr)
 			fmt.Fprintf(os.Stderr, "pki2 renewal: %s failed (%v); rolled back to %q\n", label, probeErr, prevGen)
 		}
@@ -333,12 +346,23 @@ func rollbackAndPersist(opts RenewalOptions, journal *RotationJournal, prevGen, 
 		}
 		return nil
 	})
+	if rolledBack && opts.RequestLifecycle != nil {
+		reconcileCtx := context.Background()
+		if ctx != nil {
+			reconcileCtx = context.WithoutCancel(ctx)
+		}
+		opts.RequestLifecycle(reconcileCtx)
+	}
 	return errors.Join(probeErr, lockErr, rbErr, jErr)
 }
 
 // RecoverPendingRotation implements REQ-OLG-REN-07.3 cold-boot crash recovery:
 // if a previous rotation was interrupted in PREPARED or FILES_INSTALLED, roll back to previous_generation.
 func RecoverPendingRotation(journalPath, deviceCertsDir string, now time.Time) (*RotationJournal, error) {
+	return recoverPendingRotationForBoot(journalPath, deviceCertsDir, "", now)
+}
+
+func recoverPendingRotationForBoot(journalPath, deviceCertsDir, liveBootID string, now time.Time) (*RotationJournal, error) {
 	if strings.TrimSpace(journalPath) == "" {
 		journalPath = DefaultJournalPath
 	}
@@ -360,6 +384,13 @@ func RecoverPendingRotation(journalPath, deviceCertsDir string, now time.Time) (
 		return nil, fmt.Errorf("parse rotation journal %q: %w", journalPath, err)
 	}
 	if journal.State == JournalStatePrepared || journal.State == JournalStateFilesInstalled {
+		// When called from lifecycle on the same boot as an active Probe 1/2 rotation,
+		// do NOT roll back FILES_INSTALLED so lifecycle can authorize and start the new
+		// generation for ProbeUCentral. A reboot (different boot_id) still rolls back.
+		if liveBootID != "" && journal.State == JournalStateFilesInstalled &&
+			journal.ProbeBootID != "" && journal.ProbeBootID == liveBootID {
+			return &journal, nil
+		}
 		if strings.TrimSpace(journal.PreviousGeneration) == "" {
 			return &journal, fmt.Errorf("cannot recover interrupted rotation in state %q: previous_generation is empty", journal.State)
 		}

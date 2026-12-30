@@ -462,3 +462,33 @@ func TestPKI2ClientCheckExpiryAuditOnly(t *testing.T) {
 		t.Fatalf("expected OK exit 0, got code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 	}
 }
+
+func TestRecoverRotationUsesCustomJournalFile(t *testing.T) {
+	dir := t.TempDir()
+	deviceDir := filepath.Join(dir, "device-certs")
+	_ = os.MkdirAll(filepath.Join(deviceDir, "generations", "001"), 0o755)
+	_ = os.WriteFile(filepath.Join(deviceDir, "generations", "001", "operational.pem"), []byte("cert-v1\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(deviceDir, "generations", "001", "operational.ca"), []byte("ca-v1\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(deviceDir, "generations", "001", "key.pem"), []byte("key-v1\n"), 0o600)
+	_ = os.Symlink("generations/001", filepath.Join(deviceDir, "current"))
+
+	customJournal := filepath.Join(dir, "custom-journal.json")
+	_ = os.WriteFile(customJournal, []byte(`{"state":"FILES_INSTALLED","generation":"002","previous_generation":"001","participants":["operational.pem","operational.ca","key.pem"]}`), 0o600)
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{
+		"--mode", "recover-rotation",
+		"--device-certs-dir", deviceDir,
+		"--journal-file", customJournal,
+	}, &stdout, &stderr, stubInspector{})
+	if code != 0 {
+		t.Fatalf("expected recover-rotation with custom --journal-file to succeed, got code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+	raw, err := os.ReadFile(customJournal)
+	if err != nil {
+		t.Fatalf("read custom journal: %v", err)
+	}
+	if !strings.Contains(string(raw), "ROLLBACK_COMPLETED") {
+		t.Fatalf("expected custom journal updated to ROLLBACK_COMPLETED, got %s", string(raw))
+	}
+}

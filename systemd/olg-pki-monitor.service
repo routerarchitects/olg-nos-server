@@ -5,4 +5,4 @@ Wants=olg-orchestrator.service
 
 [Service]
 Type=oneshot
-ExecStart=/opt/olg/tools/pki2_client --mode check-expiry
+ExecStart=/opt/olg/tools/pki2_client --mode check-expiry --rotate

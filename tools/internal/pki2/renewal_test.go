@@ -47,24 +47,44 @@ func installGenCert(t *testing.T, f *lifecycleFixture, notBefore, notAfter time.
 
 func TestCheckOperationalExpiryThresholds(t *testing.T) {
 	f := newLifecycleFixture(t, true, true)
-	// 1-year certificate
-	installGenCert(t, f, f.now.Add(-time.Hour), f.now.Add(365*24*time.Hour))
+	// 5-year certificate (production threshold is absolute 1 year = 365 days; QA is 3 days).
+	installGenCert(t, f, f.now.Add(-time.Hour), f.now.Add(5*365*24*time.Hour))
 
-	// 25 days remaining -> renewal needed in production (threshold ~73d = 20% of 365d), NOT in QA (3d)
-	checkAt := f.now.Add((365 - 25) * 24 * time.Hour)
+	// 400 days remaining -> renewal NOT needed in production (> 1 year).
+	farCheckAt := f.now.Add((5*365 - 400) * 24 * time.Hour)
+	farProdRes, err := CheckOperationalExpiry(f.deviceDir, EnvProduction, farCheckAt)
+	if err != nil {
+		t.Fatalf("CheckOperationalExpiry prod far: %v", err)
+	}
+	if farProdRes.NeedsRenewal || farProdRes.Threshold != DefaultProdRenewWindow {
+		t.Fatalf("expected production renewal NOT needed at 400d remaining with 365d threshold, got %+v", farProdRes)
+	}
+
+	// 364 days remaining -> renewal needed in production (<= 1 year), NOT in QA (3d).
+	checkAt := f.now.Add((5*365 - 364) * 24 * time.Hour)
 	prodRes, err := CheckOperationalExpiry(f.deviceDir, EnvProduction, checkAt)
 	if err != nil {
 		t.Fatalf("CheckOperationalExpiry prod: %v", err)
 	}
 	if !prodRes.NeedsRenewal {
-		t.Fatalf("expected production renewal needed at 25d remaining, got %+v", prodRes)
+		t.Fatalf("expected production renewal needed at 364d remaining, got %+v", prodRes)
 	}
 	qaRes, err := CheckOperationalExpiry(f.deviceDir, EnvQA, checkAt)
 	if err != nil {
 		t.Fatalf("CheckOperationalExpiry qa: %v", err)
 	}
 	if qaRes.NeedsRenewal {
-		t.Fatalf("expected QA renewal NOT needed at 25d remaining (3d threshold), got %+v", qaRes)
+		t.Fatalf("expected QA renewal NOT needed at 364d remaining (3d threshold), got %+v", qaRes)
+	}
+
+	// 2 days remaining -> renewal needed in QA (<= 3d).
+	qaDueAt := f.now.Add((5*365 - 2) * 24 * time.Hour)
+	qaDueRes, err := CheckOperationalExpiry(f.deviceDir, EnvQA, qaDueAt)
+	if err != nil {
+		t.Fatalf("CheckOperationalExpiry qa due: %v", err)
+	}
+	if !qaDueRes.NeedsRenewal {
+		t.Fatalf("expected QA renewal needed at 2d remaining, got %+v", qaDueRes)
 	}
 }
 
@@ -115,14 +135,16 @@ func TestRotateOperationalCredentialsCommitRollbackAndTransientOutage(t *testing
 		t.Fatalf("expected FILES_INSTALLED preserved on transient outage, got state=%v cur=%s err=%v", j2, currentGenerationName(f.deviceDir), err)
 	}
 
-	// 3. Handshake rejection during Probe 1 -> rolls back to previous generation (gen3) and marks ROLLBACK_COMPLETED.
+	// 3. Handshake rejection during Probe 1 -> rolls back to previous generation (gen3), marks ROLLBACK_COMPLETED,
+	// and requests lifecycle reconciliation so ucentral-client moves back onto gen3.
+	reconcileCalls := 0
 	j3, err := RotateOperationalCredentials(context.Background(), RenewalOptions{
-		FactoryDir:     f.factoryDir,
+		FactoryDir:         f.factoryDir,
 		DeviceCertsDir:     f.deviceDir,
 		JournalPath:        journalPath,
 		LifecycleLockPath:  f.lockPath,
 		RebootRequiredPath: filepath.Join(filepath.Dir(f.lockPath), "reboot-required"),
-		Now:            func() time.Time { return f.now },
+		Now:                func() time.Time { return f.now },
 		ReenrollFn: func(context.Context, ESTClientOptions) (*ESTEnrollmentResult, error) {
 			_ = installGenCert(t, f, f.now.Add(-time.Hour), f.now.Add(365*24*time.Hour))
 			return &ESTEnrollmentResult{Mode: "reenroll", Serial: f.serial}, nil
@@ -131,9 +153,13 @@ func TestRotateOperationalCredentialsCommitRollbackAndTransientOutage(t *testing
 			return errors.New("mTLS handshake rejected: certificate revoked")
 		},
 		ProbeGuestReadiness: func(context.Context, string, string) error { return nil },
+		RequestLifecycle:    func(context.Context) { reconcileCalls++ },
 	})
 	if err == nil || j3.State != JournalStateRollbackCompleted || currentGenerationName(f.deviceDir) != gen3 {
 		t.Fatalf("expected ROLLBACK_COMPLETED back to %s, got state=%v cur=%s err=%v", gen3, j3, currentGenerationName(f.deviceDir), err)
+	}
+	if reconcileCalls != 1 {
+		t.Fatalf("expected 1 lifecycle reconcile request after successful rollback, got %d", reconcileCalls)
 	}
 
 	// 4. Cold-boot crash recovery: interrupted FILES_INSTALLED rolls back to gen1.
@@ -208,13 +234,14 @@ func TestRotateOperationalCredentialsRollbackFailurePreservesRecoverableState(t 
 	journalPath := filepath.Join(t.TempDir(), "credential-generation.json")
 
 	// Remove previous generation directory inside ReenrollFn so rollback MUST fail.
+	reconcileCalls := 0
 	j, err := RotateOperationalCredentials(context.Background(), RenewalOptions{
-		FactoryDir:     f.factoryDir,
+		FactoryDir:         f.factoryDir,
 		DeviceCertsDir:     f.deviceDir,
 		JournalPath:        journalPath,
 		LifecycleLockPath:  f.lockPath,
 		RebootRequiredPath: filepath.Join(filepath.Dir(f.lockPath), "reboot-required"),
-		Now:            func() time.Time { return f.now },
+		Now:                func() time.Time { return f.now },
 		ReenrollFn: func(context.Context, ESTClientOptions) (*ESTEnrollmentResult, error) {
 			_ = installGenCert(t, f, f.now.Add(-time.Hour), f.now.Add(365*24*time.Hour))
 			_ = os.RemoveAll(filepath.Join(f.deviceDir, "generations", gen1))
@@ -224,6 +251,7 @@ func TestRotateOperationalCredentialsRollbackFailurePreservesRecoverableState(t 
 			return errors.New("mTLS handshake rejected")
 		},
 		ProbeGuestReadiness: func(context.Context, string, string) error { return nil },
+		RequestLifecycle:    func(context.Context) { reconcileCalls++ },
 	})
 	if err == nil {
 		t.Fatal("expected error when both probe and rollback fail")
@@ -233,6 +261,9 @@ func TestRotateOperationalCredentialsRollbackFailurePreservesRecoverableState(t 
 	}
 	if j.State != JournalStateFilesInstalled {
 		t.Fatalf("expected recoverable FILES_INSTALLED state when rollback fails, got %q", j.State)
+	}
+	if reconcileCalls != 0 {
+		t.Fatalf("expected 0 lifecycle reconcile requests when rollback failed, got %d", reconcileCalls)
 	}
 	raw, readErr := os.ReadFile(journalPath)
 	if readErr != nil {
@@ -401,6 +432,7 @@ func TestRotateOperationalCredentialsAbortsOnResetOrNewerGeneration(t *testing.T
 	}
 
 	// 3. Rollback must refuse to overwrite a newer generation.
+	reconcileCalls := 0
 	opts := RenewalOptions{
 		FactoryDir:         f.factoryDir,
 		DeviceCertsDir:     f.deviceDir,
@@ -408,11 +440,15 @@ func TestRotateOperationalCredentialsAbortsOnResetOrNewerGeneration(t *testing.T
 		LifecycleLockPath:  f.lockPath,
 		RebootRequiredPath: rebootMarker,
 		Now:                func() time.Time { return f.now },
+		RequestLifecycle:   func(context.Context) { reconcileCalls++ },
 	}
 	j := RotationJournal{State: JournalStateFilesInstalled, Generation: gen1, PreviousGeneration: "000"}
-	rbErr := rollbackAndPersist(opts, &j, "000", "probe 1", errors.New("revoked"))
+	rbErr := rollbackAndPersist(context.Background(), opts, &j, "000", "probe 1", errors.New("revoked"))
 	if rbErr == nil || !strings.Contains(rbErr.Error(), "refusing rollback") || currentGenerationName(f.deviceDir) != gen2 {
 		t.Fatalf("expected rollback refused leaving newer generation %s intact, got cur=%s err=%v", gen2, currentGenerationName(f.deviceDir), rbErr)
+	}
+	if reconcileCalls != 0 {
+		t.Fatalf("expected 0 lifecycle reconcile requests when rollback refused, got %d", reconcileCalls)
 	}
 }
 
