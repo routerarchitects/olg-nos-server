@@ -918,15 +918,15 @@ The reference PKI 2.0 implementation in OpenWiFi was written for monolithic embe
        - Restarts container: `docker restart ucentral-client`.
        - Structured status check: Rather than relying on fragile free-form string matching in container logs, the orchestrator queries `ucentral-client`'s structured telemetry on NATS subject `status.ucentral.connection` (or local health endpoint `/healthz`).
        - Verification criteria: Confirms `{"state": "connected", "cert_generation": N+1}` and zero authorization violations within a 15-second probe window.
-     - **Probe 2 (VyOS Guest Credential-Readiness Verification):**
+     - **Probe 2 (Host-Side Credential-Readiness Verification for VyOS VirtIO-FS Share):**
        - Because RTTY is an on-demand process rather than a persistent service (`rtty.service`), rotation does **not** require an active RTTY session, systemd service restart, or live RTTY TCP socket verification.
-       - The orchestrator executes a structured guest credential-readiness verification via QEMU Guest Agent (QGA) or agent-local status check:
-         1. Verifies guest can access the read-only VirtIO-FS mount at `/etc/rtty/`.
-         2. Verifies `/etc/rtty/cert.pem` contains the generation $N+1$ leaf certificate (matching the staged leaf SHA-256 fingerprint).
-         3. Verifies `/etc/rtty/key.pem` is readable by UID 0 (`root` passthrough).
-         4. Verifies algorithm-neutral public key correspondence between `/etc/rtty/cert.pem` and `/etc/rtty/key.pem`.
-         5. Reports successful guest credential readiness to the lifecycle manager.
-       - *Crucial Distinction:* This probe verifies **guest credential readiness**, not an active RTTY TLS connection. No active RTTY process or session is required.
+       - Because VyOS 2026.03 does not ship `qemu-guest-agent` and mounts `/etc/olg/device-certs/` directly via VirtIO-FS (with `/etc/rtty/` pointing to it), Probe 2 verifies credential readiness on the host side (no QGA / `virsh guest-exec` dependency required):
+         1. Verifies the `current` symlink resolves to the expected generation $N+1$.
+         2. Verifies `operational.pem`, `operational.ca`, and `key.pem` exist, are readable, and are regular files.
+         3. Verifies algorithm-neutral public key correspondence between `operational.pem` and `key.pem`.
+         4. Verifies `cert.pem` matches the `operational.pem` SHA-256 fingerprint and `ca.pem` is readable when those RTTY symlinks are present.
+       - *Note:* An optional in-guest QGA probe helper (`ProbeGuestCredentialReadiness`) may remain available if `qemu-guest-agent` is installed in a future image.
+       - *Crucial Distinction:* This probe verifies **credential readiness**, not an active RTTY TLS connection. No active RTTY process or session is required.
      - **Active RTTY Session Behavior:**
        - Any pre-existing RTTY session established prior to rotation continues uninterrupted using its existing TLS socket until closed naturally.
        - Any newly spawned on-demand RTTY session launched after Phase 3 automatically consumes the generation $N+1$ credentials from `/etc/rtty/`, validated by OWGW on connect.

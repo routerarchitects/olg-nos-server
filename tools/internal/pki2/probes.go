@@ -169,8 +169,78 @@ func (d GuestProbeDeps) withDefaults() GuestProbeDeps {
 }
 
 // DefaultProbeGuestReadiness is the production Phase 7 Probe 2 implementation.
-func DefaultProbeGuestReadiness(ctx context.Context, domain, deviceCertsDir, generation, certPath string) error {
-	return ProbeGuestCredentialReadiness(ctx, domain, deviceCertsDir, generation, certPath, GuestProbeDeps{})
+// Because VyOS mounts the host's /etc/olg/device-certs directly via virtiofs (and /etc/rtty
+// points to it) without qemu-guest-agent installed in VyOS, Probe 2 validates credential
+// readiness on the host side: active generation symlink, readable regular files
+// (operational.pem, operational.ca, key.pem), host keypair match, and cert.pem/ca.pem
+// symlink consistency when present.
+func DefaultProbeGuestReadiness(_ context.Context, _, deviceCertsDir, generation, certPath string) error {
+	return ProbeHostCredentialReadiness(deviceCertsDir, generation, certPath)
+}
+
+// ProbeHostCredentialReadiness verifies that the active host credential directory shared into
+// VyOS via virtiofs points to the expected generation, contains readable operational.pem,
+// operational.ca, and key.pem files, passes public/private keypair correspondence, and keeps
+// RTTY compatibility symlinks (cert.pem, ca.pem) aligned when present.
+func ProbeHostCredentialReadiness(deviceCertsDir, generation, certPath string) error {
+	if strings.TrimSpace(deviceCertsDir) == "" {
+		deviceCertsDir = DefaultDeviceCertsDir
+	}
+	if strings.TrimSpace(generation) != "" {
+		if cur := currentGenerationName(deviceCertsDir); cur != generation {
+			return fmt.Errorf("active credential generation %q does not match expected %q", cur, generation)
+		}
+	}
+	if strings.TrimSpace(certPath) == "" {
+		certPath = filepath.Join(deviceCertsDir, "operational.pem")
+	}
+	caPath := filepath.Join(deviceCertsDir, "operational.ca")
+	keyPath := filepath.Join(deviceCertsDir, "key.pem")
+	for _, p := range []string{certPath, caPath, keyPath} {
+		info, err := os.Stat(p)
+		if err != nil {
+			return fmt.Errorf("credential file %q unreadable or missing: %w", p, err)
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("credential file %q is not a regular file", p)
+		}
+	}
+	certBytes, err := os.ReadFile(certPath)
+	if err != nil {
+		return fmt.Errorf("read host operational cert %q: %w", certPath, err)
+	}
+	if _, err := os.ReadFile(caPath); err != nil {
+		return fmt.Errorf("read host operational CA %q: %w", caPath, err)
+	}
+	leaf, _, err := LoadCertificateFile(certPath)
+	if err != nil {
+		return fmt.Errorf("parse host operational cert %q: %w", certPath, err)
+	}
+	privKey, err := LoadPrivateKeyFile(keyPath)
+	if err != nil {
+		return fmt.Errorf("load host operational key %q: %w", keyPath, err)
+	}
+	if err := VerifyKeyPairMatch(leaf, privKey); err != nil {
+		return fmt.Errorf("host operational keypair mismatch for generation %q: %w", generation, err)
+	}
+	expectedSum := sha256.Sum256(certBytes)
+	expectedSHA := hex.EncodeToString(expectedSum[:])
+
+	rttyCertPath := filepath.Join(deviceCertsDir, "cert.pem")
+	if rttyCertBytes, rErr := os.ReadFile(rttyCertPath); rErr == nil {
+		rttySum := sha256.Sum256(rttyCertBytes)
+		if rttySHA := hex.EncodeToString(rttySum[:]); rttySHA != expectedSHA {
+			return fmt.Errorf("rtty cert.pem SHA-256 mismatch for generation %q (cert.pem=%q operational.pem=%q)", generation, rttySHA, expectedSHA)
+		}
+	} else if !os.IsNotExist(rErr) {
+		return fmt.Errorf("read rtty cert symlink %q: %w", rttyCertPath, rErr)
+	}
+
+	rttyCAPath := filepath.Join(deviceCertsDir, "ca.pem")
+	if _, rErr := os.ReadFile(rttyCAPath); rErr != nil && !os.IsNotExist(rErr) {
+		return fmt.Errorf("read rtty ca symlink %q: %w", rttyCAPath, rErr)
+	}
+	return nil
 }
 
 // ProbeGuestCredentialReadiness verifies host keypair correspondence and confirms via QEMU

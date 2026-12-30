@@ -180,3 +180,69 @@ func TestProbeGuestCredentialReadiness(t *testing.T) {
 		t.Fatalf("expected keypair mismatch before guest exec (called=%v err=%v)", called, err)
 	}
 }
+
+func TestProbeHostCredentialReadiness(t *testing.T) {
+	dir := t.TempDir()
+	deviceDir := filepath.Join(dir, "device-certs")
+	genDir := filepath.Join(deviceDir, "generations", "002")
+	_ = os.MkdirAll(genDir, 0o755)
+
+	key1, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	key2, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "089798eeb450"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().AddDate(0, 6, 0),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}
+	der, _ := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key1.PublicKey, key1)
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	key1DER, _ := x509.MarshalPKCS8PrivateKey(key1)
+	key2DER, _ := x509.MarshalPKCS8PrivateKey(key2)
+	key1PEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: key1DER})
+	key2PEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: key2DER})
+
+	_ = os.WriteFile(filepath.Join(genDir, "operational.pem"), certPEM, 0o644)
+	_ = os.WriteFile(filepath.Join(genDir, "operational.ca"), []byte("ca-pem\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(genDir, "key.pem"), key1PEM, 0o600)
+	_ = os.Symlink("generations/002", filepath.Join(deviceDir, "current"))
+	_ = os.Symlink("current/operational.pem", filepath.Join(deviceDir, "operational.pem"))
+	_ = os.Symlink("current/operational.ca", filepath.Join(deviceDir, "operational.ca"))
+	_ = os.Symlink("current/key.pem", filepath.Join(deviceDir, "key.pem"))
+	_ = os.Symlink("current/operational.pem", filepath.Join(deviceDir, "cert.pem"))
+	_ = os.Symlink("current/operational.ca", filepath.Join(deviceDir, "ca.pem"))
+
+	// 1. Valid active generation, readable files, matching keypair and rtty symlinks pass.
+	if err := DefaultProbeGuestReadiness(context.Background(), "vyos-router", deviceDir, "002", ""); err != nil {
+		t.Fatalf("expected host readiness probe to succeed, got %v", err)
+	}
+
+	// 2. Wrong active generation fails.
+	if err := ProbeHostCredentialReadiness(deviceDir, "003", ""); err == nil || !strings.Contains(err.Error(), "does not match expected") {
+		t.Fatalf("expected generation mismatch error, got %v", err)
+	}
+
+	// 3. Mismatched cert.pem symlink target fails.
+	_ = os.Remove(filepath.Join(deviceDir, "cert.pem"))
+	_ = os.WriteFile(filepath.Join(deviceDir, "cert.pem"), []byte("stale-cert\n"), 0o644)
+	if err := ProbeHostCredentialReadiness(deviceDir, "002", ""); err == nil || !strings.Contains(err.Error(), "SHA-256 mismatch") {
+		t.Fatalf("expected cert.pem SHA-256 mismatch error, got %v", err)
+	}
+	_ = os.Remove(filepath.Join(deviceDir, "cert.pem"))
+	_ = os.Symlink("current/operational.pem", filepath.Join(deviceDir, "cert.pem"))
+
+	// 4. Keypair mismatch fails.
+	_ = os.WriteFile(filepath.Join(genDir, "key.pem"), key2PEM, 0o600)
+	if err := ProbeHostCredentialReadiness(deviceDir, "002", ""); err == nil || !strings.Contains(err.Error(), "keypair mismatch") {
+		t.Fatalf("expected keypair mismatch error, got %v", err)
+	}
+	_ = os.WriteFile(filepath.Join(genDir, "key.pem"), key1PEM, 0o600)
+
+	// 5. Missing operational.ca fails.
+	_ = os.Remove(filepath.Join(genDir, "operational.ca"))
+	if err := ProbeHostCredentialReadiness(deviceDir, "002", ""); err == nil || !strings.Contains(err.Error(), "operational.ca") {
+		t.Fatalf("expected missing operational.ca error, got %v", err)
+	}
+}

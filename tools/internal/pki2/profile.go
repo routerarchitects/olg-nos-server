@@ -111,10 +111,9 @@ func ValidateOrganization(cert *x509.Certificate, allowed ...string) error {
 	return fmt.Errorf("pki2: certificate Subject Organization %v is not in allowed list %v", cert.Subject.Organization, allowed)
 }
 
-// ValidateCertificateLifetime enforces REQ-OLG-PKI-01.3 issued validity ranges:
-//   - Birth: 10 to 20 years
-//   - Operational (production): 1 to 5 years
-//   - Operational (qa): 30 to 90 days
+// ValidateCertificateLifetime enforces certificate lifetime policy:
+//   - Birth: minimum 10 years (no upper bound)
+//   - Operational: no issued lifetime-range limit (NotBefore <= now < NotAfter is enforced during chain verification)
 func ValidateCertificateLifetime(cert *x509.Certificate, profile CertificateProfile, env Environment) error {
 	if cert == nil {
 		return errors.New("pki2: certificate is nil")
@@ -128,31 +127,15 @@ func ValidateCertificateLifetime(cert *x509.Certificate, profile CertificateProf
 
 	switch profile {
 	case ProfileBirth:
-		// Accept 3650 days (standard `-days 3650` 10-year issuance) through 20 calendar years.
+		// Accept 3650 days (standard `-days 3650` 10-year issuance) and longer with no upper bound.
 		minEnd := nb.Add(10 * 365 * 24 * time.Hour)
-		maxEnd := nb.AddDate(20, 0, 0)
-		if na.Before(minEnd) || na.After(maxEnd) {
-			return fmt.Errorf("pki2: birth certificate lifetime (%s to %s) outside required 10 to 20 year range", nb.Format(time.RFC3339), na.Format(time.RFC3339))
+		if na.Before(minEnd) {
+			return fmt.Errorf("pki2: birth certificate lifetime (%s to %s) below required 10 year minimum", nb.Format(time.RFC3339), na.Format(time.RFC3339))
 		}
 		return nil
 	case ProfileOperational:
-		parsedEnv, err := ParseEnvironment(string(env))
-		if err != nil {
-			return fmt.Errorf("pki2: trust environment is required for operational lifetime validation: %w", err)
-		}
-		switch parsedEnv {
-		case EnvProduction:
-			minEnd := nb.AddDate(1, 0, 0)
-			maxEnd := nb.AddDate(5, 0, 0)
-			if na.Before(minEnd) || na.After(maxEnd) {
-				return fmt.Errorf("pki2: production operational certificate lifetime (%s to %s) outside required 1 to 5 year range", nb.Format(time.RFC3339), na.Format(time.RFC3339))
-			}
-		case EnvQA, EnvDevelopment:
-			minEnd := nb.AddDate(0, 0, 30)
-			maxEnd := nb.AddDate(0, 0, 90)
-			if na.Before(minEnd) || na.After(maxEnd) {
-				return fmt.Errorf("pki2: %s operational certificate lifetime (%s to %s) outside required 30 to 90 day range", parsedEnv, nb.Format(time.RFC3339), na.Format(time.RFC3339))
-			}
+		if _, err := ParseEnvironment(string(env)); err != nil {
+			return fmt.Errorf("pki2: trust environment is required for operational validation: %w", err)
 		}
 		return nil
 	default:

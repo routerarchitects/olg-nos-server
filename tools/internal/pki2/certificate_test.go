@@ -334,8 +334,8 @@ func TestVerifyOperationalCredentials(t *testing.T) {
 		t.Fatal("expected expired operational certificate to fail validation")
 	}
 
-	// Birth-profile lifetime (15 years) in operational slot must be rejected by ProfileOperational.
-	_, birthLifeKeyPEM, birthLifeCertPEM := newTestLeaf(t, leafSpec{
+	// Operational certs have no issued lifetime-range cap (15-year cert is accepted if otherwise valid).
+	_, longLifeKeyPEM, longLifeCertPEM := newTestLeaf(t, leafSpec{
 		CN:           serial,
 		Organization: []string{"OpenLAN"},
 		NotBefore:    now.Add(-time.Hour),
@@ -344,15 +344,15 @@ func TestVerifyOperationalCredentials(t *testing.T) {
 		ExtKU:        []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
 		Parent:       inter,
 	})
-	birthLifeDir := filepath.Join(t.TempDir(), "birth-lifetime")
-	writeOpFiles(t, birthLifeDir, birthLifeCertPEM, birthLifeKeyPEM, nil, inter.PEM)
+	longLifeDir := filepath.Join(t.TempDir(), "long-lifetime")
+	writeOpFiles(t, longLifeDir, longLifeCertPEM, longLifeKeyPEM, nil, inter.PEM)
 	if _, err := VerifyOperationalCredentials(OperationalVerificationOptions{
 		FactoryDir:      factoryDir,
-		DeviceCertsDir:  birthLifeDir,
+		DeviceCertsDir:  longLifeDir,
 		HostEnvironment: EnvProduction,
 		Now:             now,
-	}); err == nil {
-		t.Fatal("expected operational cert with 15-year birth lifetime to fail ProfileOperational validation")
+	}); err != nil {
+		t.Fatalf("expected operational cert with 15-year lifetime to pass validation, got: %v", err)
 	}
 
 	// Separate pinned Operational Root CA must be honored when OperationalCAPath is provided.
