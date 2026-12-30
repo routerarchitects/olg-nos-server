@@ -30,8 +30,8 @@ Implementing **PKI 2.0** brings dynamic zero-touch cloud onboarding, cryptograph
 ## 2. Upstream OpenWiFi PKI 2.0 Reference Context
 
 Based on the source-code analysis of `wlan-ap/feeds/tip/` documented in `PKI-2.0-OpenLAN-Design.md`, PKI 2.0 establishes a decoupled, two-certificate architecture:
-1. **Birth Certificate (`cert.pem`, `key.pem`):** Injected at the factory, valid for 10–20 years. Subject CN matches the hardware serial number. Used exclusively to authenticate to the EST server during `simpleenroll`.
-2. **Operational Certificate (`operational.pem`, `operational.ca`):** Issued dynamically post-boot via RFC 7030 EST. Valid for 1–5 years (production) or 30–90 days (demo). Reused for daily cloud WebSocket mTLS (`ucentral-client`), remote terminal console (`rtty`), and CDS queries.
+1. **Birth Certificate (`cert.pem`, `key.pem`):** Injected at the factory, valid for a minimum of 10 years (`3,650 days`, no upper bound). Subject CN matches the hardware serial number. Used exclusively to authenticate to the EST server during `simpleenroll`.
+2. **Operational Certificate (`operational.pem`, `operational.ca`):** Issued dynamically post-boot via RFC 7030 EST. No issued lifetime-range restriction (must satisfy `NotBefore <= now < NotAfter`). Reused for daily cloud WebSocket mTLS (`ucentral-client`), remote terminal console (`rtty`), and CDS queries.
 3. **Cloud Discovery Engine:** Prioritizes DHCP Option 138/224, fallback to flash gateway, standard local FQDN (`openwifi.wlan.local`), and global Cloud Discovery Service (CDS) REST lookup.
 4. **Lifecycle Management:** Hourly background expiry monitoring triggering automated re-enrollment (`simplereenroll`).
 
@@ -134,11 +134,11 @@ The reference PKI 2.0 implementation in OpenWiFi was written for monolithic embe
   * **Birth Certificate (`birth.crt`):**
     * `KeyUsage`: `digitalSignature, keyEncipherment` for RSA certificates; `digitalSignature` for ECDSA certificates.
     * `ExtendedKeyUsage`: `clientAuth`
-    * Validity: 10 to 20 years.
+    * Validity: Minimum 10 years (`3,650 days`, no upper bound).
   * **Operational Certificate (`operational.pem`):**
     * `KeyUsage`: `digitalSignature, keyEncipherment` for RSA certificates; `digitalSignature` for ECDSA certificates.
     * `ExtendedKeyUsage`: `clientAuth`
-    * Validity: 1 to 5 years (production) or 30 to 90 days (staging/demo).
+    * Validity: No issued lifetime-range restriction (`NotBefore <= now < NotAfter` enforced during chain verification).
 * **REQ-OLG-PKI-01.4 (Subject DN Standard):**
   * The `CommonName` (CN) of both Birth and Operational certificates must match the authoritative appliance serial number:
     `CN = <SYS_SERIAL>` (e.g. `CN = 9602497672` or standardized uppercase MAC without colons `CN = 001122334455`).
@@ -889,8 +889,8 @@ The reference PKI 2.0 implementation in OpenWiFi was written for monolithic embe
 ### Phase 7: Automated Lifecycle, Expiry Monitoring & Rollback (REQ-OLG-REN-07)
 
 * **REQ-OLG-REN-07.1 (Hourly Expiry Audit):**
-  * An automated systemd timer (`olg-pki-monitor.timer`) executes `/opt/olg/tools/pki2_client --mode check-expiry` once every hour.
-  * Evaluates: `openssl x509 -checkend 2592000 -noout -in /etc/olg/device-certs/operational.pem` (30 days in production, 3 days in demo).
+  * An automated systemd timer (`olg-pki-monitor.timer`) executes `/opt/olg/tools/pki2_client --mode check-expiry --rotate` once every hour.
+  * Evaluates remaining validity of `/etc/olg/device-certs/operational.pem` against an absolute threshold of **1 year (`365 days` / `31536000` seconds)** in production and **`3 days`** in QA/development.
   * If validity is below threshold, triggers transactional re-enrollment.
 * **REQ-OLG-REN-07.2 (Transactional 4-Phase Rotation Journal with Dual-Consumer Acknowledgment):**
   Certificate renewal must integrate into the appliance credential transaction journal (`/etc/olg/credential-generation.json`):

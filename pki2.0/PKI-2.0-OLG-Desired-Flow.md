@@ -175,7 +175,7 @@
 ### Point 8: Background Monitoring & Zero-Downtime Renewal (`simplereenroll`)
 * **The Operational Flow:** Certificates are monitored continuously and automatically rotated before expiration without disconnecting active network routing, backed by durable disk sync and dual-consumer live acknowledgment.
 * **How It Is Achieved:**
-  * **Hourly Polling:** A systemd timer (`olg-pki-monitor.timer`) executes `openssl x509 -checkend 2592000` (evaluates if $< 30$ days remain).
+  * **Hourly Polling:** A systemd timer (`olg-pki-monitor.timer`) executes `/opt/olg/tools/pki2_client --mode check-expiry --rotate` (evaluates remaining validity against an absolute threshold of `1 year` / `365 days` in production and `3 days` in QA/development).
   * **Automated `simplereenroll`:** Contacts EST `/.well-known/est/simplereenroll`. **Crucial:** Authenticates using the **active Operational Certificate**, not the Birth Certificate.
   * **4-Phase Atomic Swap with Directory Fsync & Live Probes:**
     1. **Phase 1 (Staging & Pre-Installation Validation):**
@@ -432,7 +432,7 @@ The following 24 test specifications define the formal validation criteria for t
 
 ### TC-17: Operational Certificate Renewal Flow
 * **Scenario:** System clock approaches operational certificate expiration window ($< 30$ days remaining).
-* **Preconditions:** Active operational certificate expiring within 30 days.
+* **Preconditions:** Active operational certificate expiring within `1 year` (production) or `3 days` (QA/development).
 * **Expected Behavior:** Hourly timer triggers `pki2_client reenroll`; client sends `simplereenroll` authenticated with current operational cert; stages candidate files; verifies key match; atomically installs new cert; restarts uCentral; confirms connection.
 * **Failure Handling:** Retries hourly if renewal fails on first attempt.
 * **Acceptance Criteria:** Operational certificate validity extended; zero interruption to VyOS dataplane routing.
@@ -446,7 +446,7 @@ The following 24 test specifications define the formal validation criteria for t
 
 ### TC-19: Operational Certificate Renewal Under On-Demand RTTY & Structured Dual Verification
 * **Scenario:** Automated operational certificate rotation succeeds while RTTY is idle, verifying uCentral live activation, guest credential readiness, rotation commit without active RTTY sessions, subsequent on-demand session adoption, credential precedence enforcement, and pre-existing session non-interruption.
-* **Preconditions:** Active operational certificate expiring within 30 days; candidate certificate passes Phase 1 cryptographic staging checks (valid signature, valid `clientAuth` EKU, matching public key, matching serial CN); candidate files installed atomically to active targets in Phase 3 (`operational.pem`, `key.pem`).
+* **Preconditions:** Active operational certificate expiring within `1 year` (production) or `3 days` (QA/development); candidate certificate passes Phase 1 cryptographic staging checks (valid signature, valid `clientAuth` EKU, matching public key, matching serial CN); candidate files installed atomically to active targets in Phase 3 (`operational.pem`, `key.pem`).
 * **Expected Behavior:**
   - **Rotation When No RTTY Session Exists:**
     - The lifecycle manager installs generation $N+1$ into `/etc/olg/device-certs/` and updates journal to `FILES_INSTALLED`.

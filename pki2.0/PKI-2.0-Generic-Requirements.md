@@ -27,7 +27,7 @@ PKI 2.0 establishes a multi-tiered cryptographic trust model that decouples fact
       |        BIRTH CERTIFICATE          |             |      OPERATIONAL CERTIFICATE      |
       | - Storage: Protected Partition    |             | - Storage: Dynamic Runtime Store  |
       | - CN = Device Hardware Identifier |             | - CN = Device Hardware Identifier |
-      | - Validity: 10–20 Years           |             | - Validity: 1–5 Years             |
+      | - Validity: >= 10 Years           |             | - Validity: No range cap          |
       | - Purpose: Client mTLS to EST     |             | - Purpose: mTLS to Cloud Gateway, |
       |   server simpleenroll only        |             |   rtty, & CDS Redirector          |
       +-----------------------------------+             +-----------------------------------+
@@ -58,8 +58,8 @@ PKI 2.0 establishes a multi-tiered cryptographic trust model that decouples fact
   * **Operational Certificate:** `KeyUsage = digitalSignature, keyEncipherment`; `ExtendedKeyUsage = clientAuth`.
   * **Controller/Gateway Certificate:** `KeyUsage = digitalSignature, keyEncipherment`; `ExtendedKeyUsage = serverAuth`.
 * **REQ-PKI-02.4 (Validity Periods):**
-  * Birth Certificates: 10 to 20 years.
-  * Operational Certificates: 1 to 5 years (production) or 30 to 90 days (staging/demo).
+  * Birth Certificates: Minimum 10 years (`3,650 days`, no upper bound).
+  * Operational Certificates: No issued lifetime-range restriction (`NotBefore <= now < NotAfter` enforced during chain verification).
 
 ---
 
@@ -179,7 +179,7 @@ The discovery daemon must implement a 5-state finite state machine:
 ### REQ-REN-01: Expiry Monitoring & Background Renewal
 * **REQ-REN-01.1 (Periodic Expiry Audit):** The system must execute a recurring expiry check at least once every hour.
 * **REQ-REN-01.2 (Renewal Threshold):** 
-  * Production threshold: 30 days (or 20% of total validity remaining).
+  * Production threshold: absolute 1 year (`365 days` / `31536000` seconds) remaining.
   * Demo/QA threshold: 3 days.
 * **REQ-REN-01.3 (Renewal Execution):**
   * When the operational certificate enters the expiration window, the daemon invokes EST `simplereenroll`.
