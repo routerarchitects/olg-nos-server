@@ -24,15 +24,16 @@ const (
 
 // UCentralProbeDeps allows deterministic unit testing of ProbeUCentralActivation.
 type UCentralProbeDeps struct {
-	Timeout          time.Duration
-	PollInterval     time.Duration
-	DeviceCertsDir   string
-	UCentralAuthPath string
-	Now              func() time.Time
-	Sleep            func(context.Context, time.Duration) error
-	RequestLifecycle func(ctx context.Context)
-	ReadAuthRecord   func(path string) (*UCentralAuthRecord, error)
-	ReadLogs         func(ctx context.Context, containerID, sinceRFC3339 string) (string, error)
+	Timeout                time.Duration
+	PollInterval           time.Duration
+	DeviceCertsDir         string
+	UCentralAuthPath       string
+	ResumeFromExistingAuth bool
+	Now                    func() time.Time
+	Sleep                  func(context.Context, time.Duration) error
+	RequestLifecycle       func(ctx context.Context)
+	ReadAuthRecord         func(path string) (*UCentralAuthRecord, error)
+	ReadLogs               func(ctx context.Context, containerID, sinceRFC3339 string) (string, error)
 }
 
 func (d UCentralProbeDeps) withDefaults() UCentralProbeDeps {
@@ -75,6 +76,17 @@ func DefaultProbeUCentral(ctx context.Context, deviceCertsDir, generation string
 	})
 }
 
+// DefaultResumeProbeUCentral resumes Probe 1 for an existing same-boot FILES_INSTALLED
+// generation. When ucentral-auth.json already matches the active generation, it reads logs
+// since authRec.UpdatedAt (catching a reconnection that occurred after an earlier outage)
+// without needlessly re-triggering lifecycle.
+func DefaultResumeProbeUCentral(ctx context.Context, deviceCertsDir, generation string) error {
+	return ProbeUCentralActivation(ctx, generation, UCentralProbeDeps{
+		DeviceCertsDir:         deviceCertsDir,
+		ResumeFromExistingAuth: true,
+	})
+}
+
 // ProbeUCentralActivation requests lifecycle reconciliation (never restarting Docker directly)
 // and polls until ucentral-auth.json reflects the newly installed credential generation AND
 // ucentral-client confirms WebSocket connection.
@@ -87,8 +99,19 @@ func ProbeUCentralActivation(ctx context.Context, generation string, deps UCentr
 		return fmt.Errorf("%w: unable to compute active operational fingerprint in %q for generation %q", ErrTransientProbeOutage, deps.DeviceCertsDir, generation)
 	}
 	probeStartAt := deps.Now().UTC().Format(time.RFC3339Nano)
-	// Strictly delegate container stop/start/authorization to olg-pki2.service.
-	deps.RequestLifecycle(ctx)
+	needLifecycle := true
+	if deps.ResumeFromExistingAuth {
+		if authRec, authErr := deps.ReadAuthRecord(deps.UCentralAuthPath); authErr == nil && authRec != nil &&
+			authRec.CredentialFingerprint == expectedFP &&
+			authRec.CredentialGeneration == expectedGen &&
+			strings.TrimSpace(authRec.ContainerID) != "" {
+			needLifecycle = false
+		}
+	}
+	if needLifecycle {
+		// Strictly delegate container stop/start/authorization to olg-pki2.service.
+		deps.RequestLifecycle(ctx)
+	}
 
 	deadline := deps.Now().Add(deps.Timeout)
 	for {
@@ -97,14 +120,27 @@ func ProbeUCentralActivation(ctx context.Context, generation string, deps UCentr
 			authRec.CredentialFingerprint == expectedFP &&
 			authRec.CredentialGeneration == expectedGen &&
 			strings.TrimSpace(authRec.ContainerID) != "" {
-			logs, lErr := deps.ReadLogs(ctx, strings.TrimSpace(authRec.ContainerID), probeStartAt)
+			since := probeStartAt
+			if deps.ResumeFromExistingAuth && strings.TrimSpace(authRec.UpdatedAt) != "" {
+				since = strings.TrimSpace(authRec.UpdatedAt)
+			}
+			logs, lErr := deps.ReadLogs(ctx, strings.TrimSpace(authRec.ContainerID), since)
 			if lErr == nil {
-				if rej := detectMTLSHandshakeRejection(logs); rej != "" {
-					return fmt.Errorf("uCentral mTLS handshake/auth rejected for generation %q: %s", generation, rej)
-				}
 				_, lastState := scanUCentralWSStatus(strings.NewReader(logs))
-				if strings.EqualFold(lastState, "connected") {
-					return nil
+				if deps.ResumeFromExistingAuth {
+					if strings.EqualFold(lastState, "connected") {
+						return nil
+					}
+					if rej := detectMTLSHandshakeRejection(logs); rej != "" {
+						return fmt.Errorf("uCentral mTLS handshake/auth rejected for generation %q: %s", generation, rej)
+					}
+				} else {
+					if rej := detectMTLSHandshakeRejection(logs); rej != "" {
+						return fmt.Errorf("uCentral mTLS handshake/auth rejected for generation %q: %s", generation, rej)
+					}
+					if strings.EqualFold(lastState, "connected") {
+						return nil
+					}
 				}
 			}
 		}

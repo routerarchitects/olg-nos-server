@@ -378,6 +378,35 @@ func runCheckExpiryMode(hostCfgPath, deviceCertsDir, journalPath, factoryDir, op
 				return 1
 			}
 			if journal.State == pki2.JournalStatePrepared || journal.State == pki2.JournalStateFilesInstalled {
+				liveBootID := pki2.ReadLiveBootID()
+				if rotate && journal.State == pki2.JournalStateFilesInstalled &&
+					liveBootID != "" && journal.ProbeBootID != "" && journal.ProbeBootID == liveBootID {
+					ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+					defer cancel()
+					resumed, rErr := pki2.ResumePendingRotationProbes(ctx, pki2.RenewalOptions{
+						FactoryDir:        factoryDir,
+						DeviceCertsDir:    deviceCertsDir,
+						OperationalCAPath: opCAPath,
+						JournalPath:       journalPath,
+						HostEnvironment:   effectiveEnv,
+						ProbeUCentral: func(pCtx context.Context, gen string) error {
+							return pki2.DefaultResumeProbeUCentral(pCtx, deviceCertsDir, gen)
+						},
+						ProbeGuestReadiness: func(pCtx context.Context, gen, certPath string) error {
+							return pki2.DefaultProbeGuestReadiness(pCtx, vyosDomain, deviceCertsDir, gen, certPath)
+						},
+					})
+					if rErr != nil {
+						fmt.Fprintf(stderr, "pki2_client: resume pending rotation: %v\n", rErr)
+						return 1
+					}
+					if strings.EqualFold(strings.TrimSpace(output), "json") {
+						_ = json.NewEncoder(stdout).Encode(resumed)
+					} else if resumed != nil {
+						fmt.Fprintf(stdout, "ROTATED: generation=%s state=%s\n", resumed.Generation, resumed.State)
+					}
+					return 0
+				}
 				if strings.EqualFold(strings.TrimSpace(output), "json") {
 					_ = json.NewEncoder(stdout).Encode(journal)
 				} else {
@@ -431,6 +460,19 @@ func runCheckExpiryMode(hostCfgPath, deviceCertsDir, journalPath, factoryDir, op
 		},
 	})
 	if rErr != nil {
+		var pendingErr *pki2.ESTPendingError
+		if errors.As(rErr, &pendingErr) {
+			if strings.EqualFold(strings.TrimSpace(output), "json") {
+				_ = json.NewEncoder(stdout).Encode(map[string]any{
+					"state":        "PENDING_REENROLL",
+					"retry_after":  pendingErr.RetryAfter.Round(time.Second).String(),
+					"next_poll_at": pendingErr.NextPollAt.UTC().Format(time.RFC3339),
+				})
+			} else {
+				fmt.Fprintf(stdout, "PENDING_REENROLL: next_poll_at=%s retry_after=%s\n", pendingErr.NextPollAt.UTC().Format(time.RFC3339), pendingErr.RetryAfter.Round(time.Second))
+			}
+			return 0
+		}
 		fmt.Fprintf(stderr, "pki2_client: rotate operational credentials: %v\n", rErr)
 		return 1
 	}

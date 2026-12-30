@@ -34,6 +34,7 @@ const (
 	DefaultDockerCacheDir     = "/opt/olg/docker-cache"
 	DefaultUCentralImage      = "ucentral-client:latest"
 	PendingEnrollFileName     = "pending-enroll.json"
+	PendingReenrollFileName   = "pending-reenroll.json"
 )
 
 const (

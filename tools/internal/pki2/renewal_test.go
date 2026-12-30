@@ -5,13 +5,20 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"io"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -112,6 +119,9 @@ func TestRotateOperationalCredentialsCommitRollbackAndTransientOutage(t *testing
 	if err != nil || j1.State != JournalStateCommitted || currentGenerationName(f.deviceDir) != gen2 {
 		t.Fatalf("expected COMMITTED on %s, got state=%v cur=%s err=%v", gen2, j1, currentGenerationName(f.deviceDir), err)
 	}
+	if _, statErr := os.Stat(filepath.Join(f.deviceDir, "generations", gen1)); !os.IsNotExist(statErr) {
+		t.Fatalf("expected superseded generation %s to be pruned after COMMITTED on %s (err=%v)", gen1, gen2, statErr)
+	}
 
 	// 2. Transient WAN outage during Probe 1 -> keeps FILES_INSTALLED on gen3, does NOT roll back.
 	var gen3 string
@@ -162,17 +172,17 @@ func TestRotateOperationalCredentialsCommitRollbackAndTransientOutage(t *testing
 		t.Fatalf("expected 1 lifecycle reconcile request after successful rollback, got %d", reconcileCalls)
 	}
 
-	// 4. Cold-boot crash recovery: interrupted FILES_INSTALLED rolls back to gen1.
+	// 4. Cold-boot crash recovery: interrupted FILES_INSTALLED rolls back to gen2 (gen1 was pruned after step 1 COMMITTED).
 	_ = saveRotationJournal(journalPath, RotationJournal{
 		State:              JournalStateFilesInstalled,
 		Generation:         gen3,
-		PreviousGeneration: gen1,
+		PreviousGeneration: gen2,
 		Participants:       []string{"operational.pem", "operational.ca", "key.pem"},
 		UpdatedAt:          f.now.Format(time.RFC3339),
 	})
 	recov, err := RecoverPendingRotation(journalPath, f.deviceDir, f.now)
-	if err != nil || recov.State != JournalStateRollbackCompleted || currentGenerationName(f.deviceDir) != gen1 {
-		t.Fatalf("expected crash recovery rollback to %s, got state=%v cur=%s err=%v", gen1, recov, currentGenerationName(f.deviceDir), err)
+	if err != nil || recov.State != JournalStateRollbackCompleted || currentGenerationName(f.deviceDir) != gen2 {
+		t.Fatalf("expected crash recovery rollback to %s, got state=%v cur=%s err=%v", gen2, recov, currentGenerationName(f.deviceDir), err)
 	}
 }
 
@@ -465,5 +475,242 @@ func TestRecoverPendingRotationAcceptsNumericJournalFromStartupNode(t *testing.T
 	}
 	if rec.State != JournalStateCommitted || rec.Generation != "001" || rec.PreviousGeneration != "" {
 		t.Fatalf("unexpected parsed journal: %+v", rec)
+	}
+}
+
+func TestResumePendingRotationProbes(t *testing.T) {
+	f := newLifecycleFixture(t, true, true)
+	gen1 := installGenCert(t, f, f.now.Add(-time.Hour), f.now.Add(5*365*24*time.Hour))
+	gen2 := installGenCert(t, f, f.now.Add(-time.Hour), f.now.Add(180*24*time.Hour))
+	journalPath := filepath.Join(t.TempDir(), "credential-generation.json")
+	rebootMarker := filepath.Join(t.TempDir(), "reboot-required")
+
+	seedPending := func(bootID string) {
+		if err := saveRotationJournal(journalPath, RotationJournal{
+			State:              JournalStateFilesInstalled,
+			Generation:         gen2,
+			PreviousGeneration: gen1,
+			Participants:       []string{"operational.pem", "operational.ca", "key.pem"},
+			Serial:             f.serial,
+			ProbeBootID:        bootID,
+			LastError:          "previous transient outage",
+			UpdatedAt:          f.now.Format(time.RFC3339),
+		}); err != nil {
+			t.Fatalf("seedPending: %v", err)
+		}
+	}
+
+	// 1. Different boot_id must refuse to resume (cold-boot rollback stays with lifecycle).
+	seedPending("boot-old")
+	if _, err := ResumePendingRotationProbes(context.Background(), RenewalOptions{
+		DeviceCertsDir:      f.deviceDir,
+		JournalPath:         journalPath,
+		LifecycleLockPath:   f.lockPath,
+		RebootRequiredPath:  rebootMarker,
+		LiveBootID:          "boot-now",
+		Now:                 func() time.Time { return f.now },
+		ProbeUCentral:       func(context.Context, string) error { return nil },
+		ProbeGuestReadiness: func(context.Context, string, string) error { return nil },
+		RequestLifecycle:    func(context.Context) {},
+	}); err == nil || !strings.Contains(err.Error(), "probe_boot_id") {
+		t.Fatalf("expected boot_id mismatch refusal, got %v", err)
+	}
+
+	// 2. Same boot + controller still down -> stays FILES_INSTALLED with ProbeBootID preserved.
+	seedPending("boot-now")
+	reconcileCalls := 0
+	j, err := ResumePendingRotationProbes(context.Background(), RenewalOptions{
+		DeviceCertsDir:      f.deviceDir,
+		JournalPath:         journalPath,
+		LifecycleLockPath:   f.lockPath,
+		RebootRequiredPath:  rebootMarker,
+		LiveBootID:          "boot-now",
+		Now:                 func() time.Time { return f.now },
+		ProbeUCentral:       func(context.Context, string) error { return ErrTransientProbeOutage },
+		ProbeGuestReadiness: func(context.Context, string, string) error { return nil },
+		RequestLifecycle:    func(context.Context) { reconcileCalls++ },
+	})
+	if !errors.Is(err, ErrTransientProbeOutage) || j.State != JournalStateFilesInstalled || j.ProbeBootID != "boot-now" || reconcileCalls != 0 {
+		t.Fatalf("expected FILES_INSTALLED preserved on transient outage, got j=%+v calls=%d err=%v", j, reconcileCalls, err)
+	}
+
+	// 3. Same boot + controller back and Probe 2 passes -> COMMITTED (clears ProbeBootID/LastError and prunes gen1).
+	j, err = ResumePendingRotationProbes(context.Background(), RenewalOptions{
+		DeviceCertsDir:      f.deviceDir,
+		JournalPath:         journalPath,
+		LifecycleLockPath:   f.lockPath,
+		RebootRequiredPath:  rebootMarker,
+		LiveBootID:          "boot-now",
+		Now:                 func() time.Time { return f.now },
+		ProbeUCentral:       func(context.Context, string) error { return nil },
+		ProbeGuestReadiness: func(context.Context, string, string) error { return nil },
+		RequestLifecycle:    func(context.Context) { reconcileCalls++ },
+	})
+	if err != nil || j.State != JournalStateCommitted || j.ProbeBootID != "" || j.LastError != "" || currentGenerationName(f.deviceDir) != gen2 || reconcileCalls != 0 {
+		t.Fatalf("expected COMMITTED on %s, got j=%+v cur=%s calls=%d err=%v", gen2, j, currentGenerationName(f.deviceDir), reconcileCalls, err)
+	}
+	if _, statErr := os.Stat(filepath.Join(f.deviceDir, "generations", gen1)); !os.IsNotExist(statErr) {
+		t.Fatalf("expected old generation %s to be pruned after resume COMMITTED (err=%v)", gen1, statErr)
+	}
+
+	// 4. Same boot + handshake rejection -> rolls back to newly staged gen1 and requests lifecycle reconciliation.
+	gen1 = installGenCert(t, f, f.now.Add(-time.Hour), f.now.Add(5*365*24*time.Hour))
+	gen2 = installGenCert(t, f, f.now.Add(-time.Hour), f.now.Add(180*24*time.Hour))
+	seedPending("boot-now")
+	j, err = ResumePendingRotationProbes(context.Background(), RenewalOptions{
+		DeviceCertsDir:      f.deviceDir,
+		JournalPath:         journalPath,
+		LifecycleLockPath:   f.lockPath,
+		RebootRequiredPath:  rebootMarker,
+		LiveBootID:          "boot-now",
+		Now:                 func() time.Time { return f.now },
+		ProbeUCentral:       func(context.Context, string) error { return errors.New("certificate revoked") },
+		ProbeGuestReadiness: func(context.Context, string, string) error { return nil },
+		RequestLifecycle:    func(context.Context) { reconcileCalls++ },
+	})
+	if err == nil || j.State != JournalStateRollbackCompleted || currentGenerationName(f.deviceDir) != gen1 || reconcileCalls != 1 {
+		t.Fatalf("expected ROLLBACK_COMPLETED back to %s with 1 reconcile, got j=%+v cur=%s calls=%d err=%v", gen1, j, currentGenerationName(f.deviceDir), reconcileCalls, err)
+	}
+}
+
+func TestRotateOperationalCredentialsResumesHTTP202SameCSR(t *testing.T) {
+	f := newLifecycleFixture(t, true, true)
+	gen1 := installGenCert(t, f, f.now.Add(-time.Hour), f.now.Add(180*24*time.Hour))
+	journalPath := filepath.Join(t.TempDir(), "credential-generation.json")
+	pendingPath := filepath.Join(f.deviceDir, PendingReenrollFileName)
+	rebootMarker := filepath.Join(t.TempDir(), "reboot-required")
+
+	var mu sync.Mutex
+	var receivedCSRs []string
+	var reenrollCalls int
+	now := f.now
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/.well-known/est/cacerts", func(w http.ResponseWriter, r *http.Request) {
+		der, _ := EncodePKCS7CertsOnly([]*x509.Certificate{f.intCA.Cert})
+		w.Header().Set("Content-Type", "application/pkcs7-mime; smime-type=certs-only")
+		_, _ = w.Write([]byte(base64.StdEncoding.EncodeToString(der)))
+	})
+	mux.HandleFunc("/.well-known/est/simplereenroll", func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		reenrollCalls++
+		callNum := reenrollCalls
+		receivedCSRs = append(receivedCSRs, string(body))
+		mu.Unlock()
+
+		// First call returns HTTP 202 with Retry-After: 600s (> 3m rotation timeout).
+		if callNum == 1 {
+			w.Header().Set("Retry-After", "600")
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+
+		csrDER, err := DecodeBase64Body(body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		csr, err := x509.ParseCertificateRequest(csrDER)
+		if err != nil || csr.CheckSignature() != nil {
+			http.Error(w, "invalid CSR", http.StatusBadRequest)
+			return
+		}
+		tmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(100),
+			Subject:      csr.Subject,
+			NotBefore:    now.Add(-time.Hour),
+			NotAfter:     now.Add(2 * 365 * 24 * time.Hour),
+			KeyUsage:     x509.KeyUsageDigitalSignature,
+			ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		}
+		certDER, err := x509.CreateCertificate(rand.Reader, tmpl, f.intCA.Cert, csr.PublicKey, f.intCA.Key)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		leaf, _ := x509.ParseCertificate(certDER)
+		p7, _ := EncodePKCS7CertsOnly([]*x509.Certificate{leaf, f.intCA.Cert})
+		w.Header().Set("Content-Type", "application/pkcs7-mime; smime-type=certs-only")
+		_, _ = w.Write([]byte(base64.StdEncoding.EncodeToString(p7)))
+	})
+
+	srv := httptest.NewUnstartedServer(mux)
+	clientPool := x509.NewCertPool()
+	clientPool.AppendCertsFromPEM(f.rootCA.PEM)
+	srv.TLS = &tls.Config{
+		ClientAuth: tls.RequireAndVerifyClientCert,
+		ClientCAs:  clientPool,
+	}
+	srv.StartTLS()
+	defer srv.Close()
+
+	serverPool := x509.NewCertPool()
+	serverPool.AddCert(srv.Certificate())
+
+	makeOpts := func() RenewalOptions {
+		return RenewalOptions{
+			ESTURL:              srv.URL + "/.well-known/est",
+			FactoryDir:          f.factoryDir,
+			DeviceCertsDir:      f.deviceDir,
+			JournalPath:         journalPath,
+			PendingReenrollPath: pendingPath,
+			LifecycleLockPath:   f.lockPath,
+			RebootRequiredPath:  rebootMarker,
+			HostEnvironment:     EnvProduction,
+			SkipEgressCheck:     true,
+			ExtraRootCAs:        serverPool,
+			LiveBootID:          "boot-202",
+			Now:                 func() time.Time { return now },
+			ProbeUCentral:       func(context.Context, string) error { return nil },
+			ProbeGuestReadiness: func(context.Context, string, string) error { return nil },
+			RequestLifecycle:    func(context.Context) {},
+		}
+	}
+
+	// 1. Run 1 under 3m timeout receives HTTP 202 Retry-After: 600s and returns immediately without losing CSR.
+	ctx1, cancel1 := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel1()
+	start := time.Now()
+	_, err := RotateOperationalCredentials(ctx1, makeOpts())
+	elapsed := time.Since(start)
+	var pendingErr *ESTPendingError
+	if !errors.As(err, &pendingErr) {
+		t.Fatalf("expected *ESTPendingError, got %v", err)
+	}
+	if elapsed > 5*time.Second {
+		t.Fatalf("expected immediate return on HTTP 202, blocked for %s", elapsed)
+	}
+	if currentGenerationName(f.deviceDir) != gen1 {
+		t.Fatalf("expected active generation to stay %s during HTTP 202, got %s", gen1, currentGenerationName(f.deviceDir))
+	}
+	if info, statErr := os.Stat(pendingPath); statErr != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 pending-reenroll.json persisted, got info=%v err=%v", info, statErr)
+	}
+
+	// 2. Run 2 before Retry-After deadline (t+300s) returns pending without hitting EST again.
+	now = now.Add(300 * time.Second)
+	_, err = RotateOperationalCredentials(context.Background(), makeOpts())
+	if !errors.As(err, &pendingErr) {
+		t.Fatalf("expected *ESTPendingError before deadline, got %v", err)
+	}
+	if reenrollCalls != 1 {
+		t.Fatalf("expected EST not polled before Retry-After deadline, got %d calls", reenrollCalls)
+	}
+
+	// 3. Run 3 after Retry-After deadline (t+601s) submits the EXACT same CSR, commits, and removes pending file.
+	now = now.Add(301 * time.Second)
+	j, err := RotateOperationalCredentials(context.Background(), makeOpts())
+	if err != nil {
+		t.Fatalf("expected resumed reenrollment to succeed, got %v", err)
+	}
+	if j.State != JournalStateCommitted || currentGenerationName(f.deviceDir) == gen1 {
+		t.Fatalf("expected COMMITTED on new generation, got j=%+v cur=%s", j, currentGenerationName(f.deviceDir))
+	}
+	if reenrollCalls != 2 || len(receivedCSRs) != 2 || receivedCSRs[0] != receivedCSRs[1] {
+		t.Fatalf("expected identical CSR resumed on retry (calls=%d, csrs=%d)", reenrollCalls, len(receivedCSRs))
+	}
+	if _, statErr := os.Stat(pendingPath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected pending-reenroll.json removed after completion, got err=%v", statErr)
 	}
 }

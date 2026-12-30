@@ -2,10 +2,13 @@ package pki2
 
 import (
 	"context"
+	"crypto"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -114,8 +117,9 @@ type RenewalOptions struct {
 	FactoryDir         string
 	DeviceCertsDir     string
 	OperationalCAPath  string
-	JournalPath        string
-	LifecycleLockPath  string
+	JournalPath            string
+	PendingReenrollPath    string
+	LifecycleLockPath      string
 	RebootRequiredPath string
 	HostEnvironment    Environment
 	SkipEgressCheck    bool
@@ -123,9 +127,10 @@ type RenewalOptions struct {
 	Now                func() time.Time
 	Sleep              func(context.Context, time.Duration) error
 	ReenrollFn         func(ctx context.Context, opts ESTClientOptions) (*ESTEnrollmentResult, error)
-	ProbeUCentral       func(ctx context.Context, generation string) error
-	ProbeGuestReadiness func(ctx context.Context, generation, certPath string) error
-	RequestLifecycle    func(ctx context.Context)
+	ProbeUCentral          func(ctx context.Context, generation string) error
+	ProbeGuestReadiness    func(ctx context.Context, generation, certPath string) error
+	RequestLifecycle       func(ctx context.Context)
+	LiveBootID             string // optional override for tests; defaults to /proc/sys/kernel/random/boot_id
 }
 
 func (o RenewalOptions) withDefaults() RenewalOptions {
@@ -138,6 +143,9 @@ func (o RenewalOptions) withDefaults() RenewalOptions {
 	if strings.TrimSpace(o.JournalPath) == "" {
 		o.JournalPath = DefaultJournalPath
 	}
+	if strings.TrimSpace(o.PendingReenrollPath) == "" {
+		o.PendingReenrollPath = filepath.Join(o.DeviceCertsDir, PendingReenrollFileName)
+	}
 	if strings.TrimSpace(o.LifecycleLockPath) == "" {
 		o.LifecycleLockPath = DefaultLifecycleLockPath
 	}
@@ -148,7 +156,9 @@ func (o RenewalOptions) withDefaults() RenewalOptions {
 		o.Now = time.Now
 	}
 	if o.ReenrollFn == nil {
-		o.ReenrollFn = ReenrollOperational
+		o.ReenrollFn = func(ctx context.Context, estOpts ESTClientOptions) (*ESTEnrollmentResult, error) {
+			return reenrollOperationalDurable(ctx, estOpts, o.PendingReenrollPath)
+		}
 	}
 	if o.RequestLifecycle == nil {
 		o.RequestLifecycle = requestLifecycleReconcile
@@ -276,16 +286,73 @@ func RotateOperationalCredentials(ctx context.Context, opts RenewalOptions) (*Ro
 	// Record the current kernel boot_id so olg-pki2.service does not prematurely roll back
 	// an active same-boot rotation probe when ProbeUCentral triggers lifecycle reconciliation.
 	journal.State = JournalStateFilesInstalled
-	if bid, bErr := os.ReadFile("/proc/sys/kernel/random/boot_id"); bErr == nil {
-		journal.ProbeBootID = strings.TrimSpace(string(bid))
+	if bid := firstNonEmpty(opts.LiveBootID, ReadLiveBootID()); bid != "" {
+		journal.ProbeBootID = bid
 	}
 	journal.UpdatedAt = opts.Now().UTC().Format(time.RFC3339)
 	if err := saveRotationJournal(opts.JournalPath, journal); err != nil {
 		return &journal, err
 	}
 
-	// Phase 4: Dual-consumer probes (Probe 1: uCentral activation, Probe 2: VyOS guest readiness).
-	if pErr := opts.ProbeUCentral(ctx, newGen); pErr != nil {
+	return finalizeRotationProbes(ctx, opts, journal, prevGen, newGen)
+}
+
+// ReadLiveBootID returns the trimmed Linux kernel boot_id, or empty string if unavailable.
+func ReadLiveBootID() string {
+	bid, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(bid))
+}
+
+// ResumePendingRotationProbes re-runs Probe 1 and Probe 2 for an unresolved same-boot
+// FILES_INSTALLED rotation (e.g. after a transient controller outage) without re-enrolling.
+// It refuses to resume if the boot_id changed (leaving cold-boot rollback to lifecycle) or if
+// the active symlink no longer points at journal.Generation.
+func ResumePendingRotationProbes(ctx context.Context, opts RenewalOptions) (*RotationJournal, error) {
+	opts = opts.withDefaults()
+	var missingProbes []string
+	if opts.ProbeUCentral == nil {
+		missingProbes = append(missingProbes, "ProbeUCentral")
+	}
+	if opts.ProbeGuestReadiness == nil {
+		missingProbes = append(missingProbes, "ProbeGuestReadiness")
+	}
+	if len(missingProbes) > 0 {
+		return nil, fmt.Errorf("missing mandatory consumer probes (%s); refusing to resume rotation", strings.Join(missingProbes, ", "))
+	}
+	if strings.TrimSpace(opts.RebootRequiredPath) != "" {
+		if _, statErr := os.Stat(opts.RebootRequiredPath); statErr == nil {
+			return nil, fmt.Errorf("rotation resume aborted: reset/reboot marker %q is present", opts.RebootRequiredPath)
+		} else if !os.IsNotExist(statErr) {
+			return nil, fmt.Errorf("rotation resume aborted: stat reboot marker %q: %w", opts.RebootRequiredPath, statErr)
+		}
+	}
+	raw, err := os.ReadFile(opts.JournalPath)
+	if err != nil {
+		return nil, fmt.Errorf("read rotation journal %q: %w", opts.JournalPath, err)
+	}
+	var journal RotationJournal
+	if err := json.Unmarshal(raw, &journal); err != nil {
+		return nil, fmt.Errorf("parse rotation journal %q: %w", opts.JournalPath, err)
+	}
+	if journal.State != JournalStateFilesInstalled {
+		return &journal, fmt.Errorf("cannot resume rotation in state %q (expected %s)", journal.State, JournalStateFilesInstalled)
+	}
+	liveBootID := firstNonEmpty(opts.LiveBootID, ReadLiveBootID())
+	if liveBootID == "" || journal.ProbeBootID == "" || journal.ProbeBootID != liveBootID {
+		return &journal, fmt.Errorf("cannot resume rotation for generation %q: journal probe_boot_id %q does not match live boot_id %q", journal.Generation, journal.ProbeBootID, liveBootID)
+	}
+	if cur := currentGenerationName(opts.DeviceCertsDir); journal.Generation == "" || cur != journal.Generation {
+		return &journal, fmt.Errorf("cannot resume rotation for generation %q: active generation is %q", journal.Generation, cur)
+	}
+	return finalizeRotationProbes(ctx, opts, journal, journal.PreviousGeneration, journal.Generation)
+}
+
+func finalizeRotationProbes(ctx context.Context, opts RenewalOptions, journal RotationJournal, prevGen, targetGen string) (*RotationJournal, error) {
+	// Phase 4: Dual-consumer probes (Probe 1: uCentral activation, Probe 2: host/VirtIO-FS readiness).
+	if pErr := opts.ProbeUCentral(ctx, targetGen); pErr != nil {
 		if errors.Is(pErr, ErrTransientProbeOutage) {
 			// Transient outage invariant: keep FILES_INSTALLED and do NOT roll back valid certs.
 			journal.LastError = pErr.Error()
@@ -301,7 +368,7 @@ func RotateOperationalCredentials(ctx context.Context, opts RenewalOptions) (*Ro
 	}
 
 	certPath := filepath.Join(opts.DeviceCertsDir, "operational.pem")
-	if gErr := opts.ProbeGuestReadiness(ctx, newGen, certPath); gErr != nil {
+	if gErr := opts.ProbeGuestReadiness(ctx, targetGen, certPath); gErr != nil {
 		return &journal, rollbackAndPersist(ctx, opts, &journal, prevGen, "probe 2 guest readiness", gErr)
 	}
 
@@ -314,7 +381,49 @@ func RotateOperationalCredentials(ctx context.Context, opts RenewalOptions) (*Ro
 		fmt.Fprintf(os.Stderr, "pki2 renewal: failed to persist COMMITTED journal %q: %v\n", opts.JournalPath, err)
 		return &journal, err
 	}
+	// Best-effort cleanup of superseded generations (including old key.pem) once COMMITTED.
+	pruneOldGenerations(opts.LifecycleLockPath, opts.DeviceCertsDir, targetGen)
 	return &journal, nil
+}
+
+// pruneOldGenerations removes every generation directory under <deviceCertsDir>/generations
+// except the active keepGen while holding LifecycleLockPath. Failures are logged and never
+// fail an already-COMMITTED rotation.
+func pruneOldGenerations(lockPath, deviceCertsDir, keepGen string) {
+	if strings.TrimSpace(keepGen) == "" {
+		return
+	}
+	lockErr := withAuthLock(lockPath, 10*time.Second, func() error {
+		if cur := currentGenerationName(deviceCertsDir); cur != keepGen {
+			return fmt.Errorf("skipping generation prune: active generation is %q, expected %q", cur, keepGen)
+		}
+		gensDir := filepath.Join(deviceCertsDir, "generations")
+		entries, err := os.ReadDir(gensDir)
+		if err != nil {
+			return fmt.Errorf("read generations dir %q: %w", gensDir, err)
+		}
+		removedAny := false
+		for _, entry := range entries {
+			if !entry.IsDir() || entry.Name() == keepGen {
+				continue
+			}
+			oldDir := filepath.Join(gensDir, entry.Name())
+			if rmErr := os.RemoveAll(oldDir); rmErr != nil {
+				fmt.Fprintf(os.Stderr, "pki2 renewal: WARNING failed to remove old generation %q: %v\n", oldDir, rmErr)
+				continue
+			}
+			removedAny = true
+		}
+		if removedAny {
+			if syncErr := syncDir(gensDir); syncErr != nil {
+				fmt.Fprintf(os.Stderr, "pki2 renewal: WARNING failed to sync generations dir %q: %v\n", gensDir, syncErr)
+			}
+		}
+		return nil
+	})
+	if lockErr != nil {
+		fmt.Fprintf(os.Stderr, "pki2 renewal: WARNING generation prune skipped: %v\n", lockErr)
+	}
 }
 
 func rollbackAndPersist(ctx context.Context, opts RenewalOptions, journal *RotationJournal, prevGen, label string, probeErr error) error {
@@ -453,4 +562,214 @@ func saveRotationJournal(path string, j RotationJournal) error {
 		return err
 	}
 	return writeAtomicFile(path, append(raw, '\n'), 0o644)
+}
+
+// reenrollOperationalDurable performs a single non-sleeping /simplereenroll attempt with
+// durable HTTP 202 state persisted at pendingPath so delayed approvals (Retry-After exceeding
+// the execution timeout) resume the exact same private key and CSR on subsequent runs.
+func reenrollOperationalDurable(ctx context.Context, opts ESTClientOptions, pendingPath string) (*ESTEnrollmentResult, error) {
+	opts = opts.withDefaults()
+	if strings.TrimSpace(pendingPath) == "" {
+		pendingPath = filepath.Join(opts.DeviceCertsDir, PendingReenrollFileName)
+	}
+
+	pending, loadErr := loadPendingEnrollState(pendingPath)
+	if loadErr != nil && !os.IsNotExist(loadErr) {
+		return nil, fmt.Errorf("est: load pending reenroll state %q: %w", pendingPath, loadErr)
+	}
+	now := opts.Now().UTC()
+	if pending != nil && strings.TrimSpace(pending.NextPollAt) != "" {
+		if nextPoll, pErr := time.Parse(time.RFC3339, strings.TrimSpace(pending.NextPollAt)); pErr == nil && now.Before(nextPoll) {
+			return nil, &ESTPendingError{
+				RetryAfter: nextPoll.Sub(now),
+				ReceivedAt: now,
+				NextPollAt: nextPoll,
+			}
+		}
+	}
+
+	baseURL, err := ResolveESTBaseURL(opts.ESTURL, opts.HostConfigPath)
+	if err != nil {
+		return nil, err
+	}
+	birthCA, err := LoadCABundle(filepath.Join(opts.FactoryDir, "birth.ca"), opts.HostEnvironment)
+	if err != nil {
+		return nil, fmt.Errorf("est: load factory birth.ca: %w", err)
+	}
+	pinnedOpTrust, err := loadPinnedOperationalTrust(opts.OperationalCAPath, opts.HostEnvironment)
+	if err != nil {
+		return nil, fmt.Errorf("est: %w", err)
+	}
+	serialBytes, err := os.ReadFile(filepath.Join(opts.FactoryDir, "serial.txt"))
+	if err != nil {
+		return nil, fmt.Errorf("est: read factory serial.txt: %w", err)
+	}
+	serial, err := NormalizeSerial(string(serialBytes))
+	if err != nil {
+		return nil, fmt.Errorf("est: invalid factory serial: %w", err)
+	}
+	if _, err := VerifyOperationalCredentials(OperationalVerificationOptions{
+		FactoryDir:        opts.FactoryDir,
+		DeviceCertsDir:    opts.DeviceCertsDir,
+		OperationalCAPath: opts.OperationalCAPath,
+		HostEnvironment:   opts.HostEnvironment,
+		Now:               now,
+	}); err != nil {
+		return nil, fmt.Errorf("est: active operational credentials failed validation: %w", err)
+	}
+
+	tlsCert, err := loadClientTLSCert(opts, true)
+	if err != nil {
+		return nil, err
+	}
+	serverRoots := buildESTServerTrustPool(birthCA)
+	if opts.ExtraRootCAs != nil {
+		serverRoots = opts.ExtraRootCAs
+	}
+	httpClient := &http.Client{
+		Timeout:       opts.HTTPTimeout,
+		CheckRedirect: rejectHTTPRedirect,
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{
+				MinVersion:   tls.VersionTLS12,
+				RootCAs:      serverRoots,
+				Certificates: []tls.Certificate{tlsCert},
+			},
+		},
+	}
+	if !opts.SkipEgressCheck {
+		if err := VerifyWANEgress(ctx, baseURL, httpClient, opts); err != nil {
+			return nil, err
+		}
+	}
+
+	deferCACerts := false
+	caIntermediates, caErr := fetchCACerts(ctx, baseURL, httpClient)
+	if caErr != nil {
+		if !isESTAuthDenied(caErr) {
+			return nil, caErr
+		}
+		deferCACerts = true
+	}
+
+	var opKey crypto.Signer
+	var opKeyPEM []byte
+	var csrB64 []byte
+	var nextPending *PendingEnrollState
+	if pending != nil && len(pending.PrivateKeyPEM) > 0 && len(pending.CSRB64) > 0 &&
+		pending.ESTBaseURL == baseURL && (pending.Serial == "" || pending.Serial == serial) {
+		if parsedKey, keyErr := ParsePrivateKeyPEM(pending.PrivateKeyPEM); keyErr == nil {
+			opKey = parsedKey
+			opKeyPEM = pending.PrivateKeyPEM
+			csrB64 = pending.CSRB64
+			nextPending = &PendingEnrollState{
+				Serial:        serial,
+				ESTBaseURL:    baseURL,
+				PrivateKeyPEM: opKeyPEM,
+				CSRB64:        csrB64,
+				Attempt:       pending.Attempt + 1,
+				CreatedAt:     pending.CreatedAt,
+			}
+		}
+	}
+	if opKey == nil {
+		opKey, opKeyPEM, err = generateOperationalKey()
+		if err != nil {
+			return nil, err
+		}
+		csrB64, err = createPKCS10Base64(serial, opKey)
+		if err != nil {
+			return nil, err
+		}
+		nextPending = &PendingEnrollState{
+			Serial:        serial,
+			ESTBaseURL:    baseURL,
+			PrivateKeyPEM: opKeyPEM,
+			CSRB64:        csrB64,
+			Attempt:       1,
+			CreatedAt:     now.Format(time.RFC3339),
+		}
+	}
+
+	// Persist candidate key and CSR BEFORE submitting /simplereenroll so a timeout, crash,
+	// or delayed HTTP 202 approval resumes the exact same transaction.
+	if saveErr := savePendingEnrollState(pendingPath, nextPending); saveErr != nil {
+		return nil, fmt.Errorf("est: persist pending reenroll key/CSR %q: %w", pendingPath, saveErr)
+	}
+
+	issuedCerts, err := postESTEnrollOnce(ctx, baseURL+"/simplereenroll", csrB64, httpClient, opts)
+	if err != nil {
+		var pendingErr *ESTPendingError
+		if errors.As(err, &pendingErr) {
+			nextPending.NextPollAt = pendingErr.NextPollAt.UTC().Format(time.RFC3339)
+			if saveErr := savePendingEnrollState(pendingPath, nextPending); saveErr != nil {
+				return nil, errors.Join(pendingErr, fmt.Errorf("est: persist pending reenroll retry deadline %q: %w", pendingPath, saveErr))
+			}
+			return nil, pendingErr
+		}
+		var httpErr *ESTHTTPError
+		if errors.As(err, &httpErr) && httpErr.StatusCode >= 400 && httpErr.StatusCode < 500 &&
+			httpErr.StatusCode != http.StatusTooManyRequests && httpErr.StatusCode != http.StatusRequestTimeout {
+			_ = os.Remove(pendingPath)
+		}
+		return nil, err
+	}
+
+	leaf, intermediates := splitLeafAndIntermediates(issuedCerts, serial, caIntermediates)
+	if leaf == nil {
+		_ = os.Remove(pendingPath)
+		return nil, errors.New("est: reenrollment response did not contain a leaf end-entity certificate")
+	}
+	if deferCACerts {
+		caIntermediates, err = fetchCACertsWithOperationalTLS(ctx, baseURL, serverRoots, opts.HTTPTimeout, leaf, intermediates, opKey)
+		if err != nil {
+			return nil, err
+		}
+		leaf, intermediates = splitLeafAndIntermediates(issuedCerts, serial, caIntermediates)
+	}
+	opTrust := pinnedOpTrust
+	if opTrust == nil {
+		opTrust, err = buildTrustBundleFromCerts(opts.HostEnvironment, caIntermediates, birthCA.Certificates)
+		if err != nil {
+			_ = os.Remove(pendingPath)
+			return nil, fmt.Errorf("est: build operational trust from /cacerts: %w", err)
+		}
+	}
+	if err := ValidateCredentials(CredentialValidationOptions{
+		ValidationOptions: ValidationOptions{
+			Profile:        ProfileOperational,
+			Leaf:           leaf,
+			Intermediates:  intermediates,
+			Trust:          opTrust,
+			ExpectedSerial: serial,
+			Now:            opts.Now(),
+		},
+		PrivateKey: opKey,
+	}); err != nil {
+		_ = os.Remove(pendingPath)
+		return nil, fmt.Errorf("est: issued operational certificate failed validation: %w", err)
+	}
+
+	var beforeActivate func(newGen string) error
+	if opts.BeforeActivate != nil {
+		beforeActivate = func(newGen string) error {
+			return opts.BeforeActivate(serial, newGen)
+		}
+	}
+	opPEMPath, opCAPath, keyPEMPath, err := installOperationalCredentialsWithHook(opts.DeviceCertsDir, leaf, intermediates, opKeyPEM, beforeActivate)
+	if err != nil {
+		return nil, err
+	}
+	_ = os.Remove(pendingPath)
+
+	return &ESTEnrollmentResult{
+		Serial:         serial,
+		ESTBaseURL:     baseURL,
+		Mode:           "reenroll",
+		OperationalPEM: opPEMPath,
+		OperationalCA:  opCAPath,
+		PrivateKeyPath: keyPEMPath,
+		NotBefore:      leaf.NotBefore.UTC().Format(time.RFC3339),
+		NotAfter:       leaf.NotAfter.UTC().Format(time.RFC3339),
+	}, nil
 }

@@ -246,3 +246,65 @@ func TestProbeHostCredentialReadiness(t *testing.T) {
 		t.Fatalf("expected missing operational.ca error, got %v", err)
 	}
 }
+
+func TestProbeUCentralActivationResumeFromExistingAuth(t *testing.T) {
+	dir := t.TempDir()
+	deviceDir := filepath.Join(dir, "device-certs")
+	_ = os.MkdirAll(filepath.Join(deviceDir, "generations", "002"), 0o755)
+	_ = os.WriteFile(filepath.Join(deviceDir, "generations", "002", "operational.pem"), []byte("cert-v2\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(deviceDir, "generations", "002", "operational.ca"), []byte("ca-v2\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(deviceDir, "generations", "002", "key.pem"), []byte("key-v2\n"), 0o600)
+	_ = os.Symlink("generations/002", filepath.Join(deviceDir, "current"))
+	_ = os.Symlink("current/operational.pem", filepath.Join(deviceDir, "operational.pem"))
+	_ = os.Symlink("current/operational.ca", filepath.Join(deviceDir, "operational.ca"))
+	_ = os.Symlink("current/key.pem", filepath.Join(deviceDir, "key.pem"))
+
+	fp, gen := computeOperationalFingerprint(deviceDir)
+	now := time.Unix(1800000000, 0).UTC()
+	authTime := "2026-12-30T09:00:00Z"
+
+	// 1. Matching auth avoids unnecessary lifecycle trigger and reads logs since authRec.UpdatedAt.
+	lifecycleCalls := 0
+	var gotSince string
+	err := ProbeUCentralActivation(context.Background(), "002", UCentralProbeDeps{
+		Timeout:                time.Second,
+		PollInterval:           10 * time.Millisecond,
+		DeviceCertsDir:         deviceDir,
+		ResumeFromExistingAuth: true,
+		Now:                    func() time.Time { now = now.Add(200 * time.Millisecond); return now },
+		Sleep:                  func(context.Context, time.Duration) error { return nil },
+		RequestLifecycle:       func(context.Context) { lifecycleCalls++ },
+		ReadAuthRecord: func(string) (*UCentralAuthRecord, error) {
+			return &UCentralAuthRecord{CredentialFingerprint: fp, CredentialGeneration: gen, ContainerID: "cid-2", UpdatedAt: authTime}, nil
+		},
+		ReadLogs: func(_ context.Context, _, since string) (string, error) {
+			gotSince = since
+			return "dial tcp: i/o timeout\n[WS STATE] Changed to: connected\n", nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("expected resumed probe to succeed, got %v", err)
+	}
+	if lifecycleCalls != 0 || gotSince != authTime {
+		t.Fatalf("expected 0 lifecycle calls and since=%q, got calls=%d since=%q", authTime, lifecycleCalls, gotSince)
+	}
+
+	// 2. Stale auth triggers lifecycle reconciliation.
+	lifecycleCalls = 0
+	_ = ProbeUCentralActivation(context.Background(), "002", UCentralProbeDeps{
+		Timeout:                300 * time.Millisecond,
+		PollInterval:           100 * time.Millisecond,
+		DeviceCertsDir:         deviceDir,
+		ResumeFromExistingAuth: true,
+		Now:                    func() time.Time { now = now.Add(200 * time.Millisecond); return now },
+		Sleep:                  func(context.Context, time.Duration) error { return nil },
+		RequestLifecycle:       func(context.Context) { lifecycleCalls++ },
+		ReadAuthRecord: func(string) (*UCentralAuthRecord, error) {
+			return &UCentralAuthRecord{CredentialFingerprint: "old", CredentialGeneration: "generations/001", ContainerID: "cid-1"}, nil
+		},
+		ReadLogs: func(context.Context, string, string) (string, error) { return "", nil },
+	})
+	if lifecycleCalls != 1 {
+		t.Fatalf("expected 1 lifecycle call for stale auth on resume, got %d", lifecycleCalls)
+	}
+}
