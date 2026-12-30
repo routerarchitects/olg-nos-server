@@ -492,3 +492,62 @@ func TestRecoverRotationUsesCustomJournalFile(t *testing.T) {
 		t.Fatalf("expected custom journal updated to ROLLBACK_COMPLETED, got %s", string(raw))
 	}
 }
+
+func TestCheckExpiryExpiredCertRoutesToLifecycle(t *testing.T) {
+	dir := t.TempDir()
+	deviceDir := filepath.Join(dir, "device-certs")
+	hostCfgPath := filepath.Join(dir, "config.json")
+	journalPath := filepath.Join(dir, "operational-rotation.json")
+	rebootPath := filepath.Join(dir, "reboot-required")
+	if err := os.WriteFile(hostCfgPath, []byte(`{"environment":"production","est_url":"https://est.example.com/.well-known/est"}`), 0o644); err != nil {
+		t.Fatalf("write host config: %v", err)
+	}
+	// Write an already-expired operational cert.
+	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "089798eeb450"},
+		NotBefore:    time.Now().Add(-48 * time.Hour),
+		NotAfter:     time.Now().Add(-time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}
+	der, _ := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	genDir := filepath.Join(deviceDir, "generations", "001")
+	_ = os.MkdirAll(genDir, 0o755)
+	_ = os.WriteFile(filepath.Join(genDir, "operational.pem"), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o644)
+	_ = os.Symlink("generations/001", filepath.Join(deviceDir, "current"))
+	_ = os.Symlink("current/operational.pem", filepath.Join(deviceDir, "operational.pem"))
+
+	// Seed stale pending-reenroll.json that must be cleared on handoff.
+	stalePending := filepath.Join(deviceDir, pki2.PendingReenrollFileName)
+	_ = os.WriteFile(stalePending, []byte(`{"serial":"089798eeb450"}`), 0o600)
+
+	// Fake systemctl to capture lifecycle request.
+	binDir := filepath.Join(dir, "bin")
+	_ = os.MkdirAll(binDir, 0o755)
+	logFile := filepath.Join(dir, "systemctl.log")
+	fakeSystemctl := filepath.Join(binDir, "systemctl")
+	_ = os.WriteFile(fakeSystemctl, []byte("#!/bin/sh\necho \"$*\" >> \""+logFile+"\"\n"), 0o755)
+	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+
+	var stdout, stderr bytes.Buffer
+	code := run([]string{
+		"--mode", "check-expiry",
+		"--rotate",
+		"--device-certs-dir", deviceDir,
+		"--host-config", hostCfgPath,
+		"--journal-file", journalPath,
+		"--reboot-required", rebootPath,
+	}, &stdout, &stderr, stubInspector{})
+	if code != 0 || !strings.Contains(stdout.String(), "CERT_EXPIRED_LIFECYCLE_REQUESTED") {
+		t.Fatalf("expected CERT_EXPIRED_LIFECYCLE_REQUESTED exit 0, got code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+	if _, err := os.Stat(stalePending); !os.IsNotExist(err) {
+		t.Fatalf("expected stale pending-reenroll.json cleared, got err=%v", err)
+	}
+	called, err := os.ReadFile(logFile)
+	if err != nil || !strings.Contains(string(called), "start --no-block olg-pki2.service") {
+		t.Fatalf("expected systemctl start --no-block olg-pki2.service, got %q (err=%v)", string(called), err)
+	}
+}

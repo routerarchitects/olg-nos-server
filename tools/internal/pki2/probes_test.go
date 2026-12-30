@@ -35,13 +35,15 @@ func TestProbeUCentralActivation(t *testing.T) {
 	now := time.Unix(1800000000, 0).UTC()
 	baseDeps := func(auth *UCentralAuthRecord) UCentralProbeDeps {
 		return UCentralProbeDeps{
-			Timeout:          time.Second,
-			PollInterval:     10 * time.Millisecond,
-			DeviceCertsDir:   deviceDir,
-			Now:              func() time.Time { now = now.Add(300 * time.Millisecond); return now },
-			Sleep:            func(context.Context, time.Duration) error { return nil },
-			RequestLifecycle: func(context.Context) {},
-			ReadAuthRecord:   func(string) (*UCentralAuthRecord, error) { return auth, nil },
+			Timeout:             2 * time.Second,
+			PollInterval:        10 * time.Millisecond,
+			StabilizationWindow: 200 * time.Millisecond,
+			DeviceCertsDir:      deviceDir,
+			Now:                 func() time.Time { now = now.Add(300 * time.Millisecond); return now },
+			Sleep:               func(context.Context, time.Duration) error { return nil },
+			RequestLifecycle:    func(context.Context) {},
+			ReadAuthRecord:      func(string) (*UCentralAuthRecord, error) { return auth, nil },
+			IsContainerRunning:  func(context.Context, string) (bool, error) { return true, nil },
 		}
 	}
 
@@ -62,10 +64,10 @@ func TestProbeUCentralActivation(t *testing.T) {
 		t.Fatalf("expected exactly 1 lifecycle request, got %d", lifecycleCalls)
 	}
 
-	// 2. Handshake rejection is NOT transient (must trigger rollback).
+	// 2. Explicit TLS handshake rejection on WS dial line is NOT transient (must trigger rollback).
 	d = baseDeps(&UCentralAuthRecord{CredentialFingerprint: fp, CredentialGeneration: gen, ContainerID: "cid-2"})
 	d.ReadLogs = func(context.Context, string, string) (string, error) {
-		return "tls: remote error: tls: bad certificate\n", nil
+		return "ws: dial failed: remote error: tls: bad certificate\n", nil
 	}
 	err := ProbeUCentralActivation(context.Background(), "002", d)
 	if err == nil || errors.Is(err, ErrTransientProbeOutage) || !strings.Contains(err.Error(), "rejected") {
@@ -75,7 +77,7 @@ func TestProbeUCentralActivation(t *testing.T) {
 	// 3. Stale ucentral-auth.json (lifecycle still authorizing old generation) times out as ErrTransientProbeOutage.
 	d = baseDeps(&UCentralAuthRecord{CredentialFingerprint: "old-fp", CredentialGeneration: "generations/001", ContainerID: "cid-1"})
 	d.ReadLogs = func(context.Context, string, string) (string, error) {
-		return "tls: remote error: tls: bad certificate\n", nil
+		return "ws: dial failed: remote error: tls: bad certificate\n", nil
 	}
 	err = ProbeUCentralActivation(context.Background(), "002", d)
 	if !errors.Is(err, ErrTransientProbeOutage) {
@@ -85,11 +87,81 @@ func TestProbeUCentralActivation(t *testing.T) {
 	// 4. Timeout with no handshake rejection returns ErrTransientProbeOutage (must NOT rollback).
 	d = baseDeps(&UCentralAuthRecord{CredentialFingerprint: fp, CredentialGeneration: gen, ContainerID: "cid-2"})
 	d.ReadLogs = func(context.Context, string, string) (string, error) {
-		return "dial tcp: i/o timeout\n", nil
+		return "ws: dial failed: dial tcp: i/o timeout\n", nil
 	}
 	err = ProbeUCentralActivation(context.Background(), "002", d)
 	if !errors.Is(err, ErrTransientProbeOutage) {
 		t.Fatalf("expected ErrTransientProbeOutage on timeout, got %v", err)
+	}
+
+	// 5. Connect write followed by immediate session close with explicit TLS/cert rejection MUST NOT commit.
+	d = baseDeps(&UCentralAuthRecord{CredentialFingerprint: fp, CredentialGeneration: gen, ContainerID: "cid-2"})
+	d.ReadLogs = func(context.Context, string, string) (string, error) {
+		return "[WS STATE] Changed to: connected\nws: session sess-1 ended: remote error: tls: certificate revoked\n", nil
+	}
+	err = ProbeUCentralActivation(context.Background(), "002", d)
+	if err == nil || errors.Is(err, ErrTransientProbeOutage) || !strings.Contains(err.Error(), "rejected") {
+		t.Fatalf("expected non-transient rejection after immediate post-connect TLS close, got %v", err)
+	}
+
+	// 6. Connect write followed by non-auth immediate session close stays transient (never commits).
+	d = baseDeps(&UCentralAuthRecord{CredentialFingerprint: fp, CredentialGeneration: gen, ContainerID: "cid-2"})
+	d.ReadLogs = func(context.Context, string, string) (string, error) {
+		return "[WS STATE] Changed to: connected\nws: session sess-1 ended: unexpected EOF\n", nil
+	}
+	err = ProbeUCentralActivation(context.Background(), "002", d)
+	if !errors.Is(err, ErrTransientProbeOutage) {
+		t.Fatalf("expected ErrTransientProbeOutage when session ends immediately after connected, got %v", err)
+	}
+
+	// 7. Identical log histories must yield identical outcomes in both initial and resumed probe modes:
+	//    (a) old rejection followed by healthy connected session -> PASS
+	//    (b) unrelated auth error from another operation -> ignored (PASS)
+	//    (c) connected followed by explicit TLS rejection -> REJECT
+	//    (d) ambiguous bad handshake / HTTP text -> transient outage
+	parityCases := []struct {
+		name      string
+		logs      string
+		wantNil   bool
+		wantTrans bool
+	}{
+		{
+			name:    "old rejection followed by healthy connected",
+			logs:    "ws: dial failed: remote error: tls: bad certificate\n[WS STATE] Changed to: connected\n",
+			wantNil: true,
+		},
+		{
+			name:    "unrelated authorization error ignored",
+			logs:    "api-helper: request returned status 401 unauthorized\n[WS STATE] Changed to: connected\n",
+			wantNil: true,
+		},
+		{
+			name:      "connected followed by explicit TLS rejection",
+			logs:      "[WS STATE] Changed to: connected\nws: session sess-2 ended: x509: certificate expired\n",
+			wantTrans: false,
+		},
+		{
+			name:      "ambiguous bad handshake stays transient",
+			logs:      "ws: dial failed: websocket: bad handshake\n",
+			wantTrans: true,
+		},
+	}
+	for _, tc := range parityCases {
+		for _, resumeMode := range []bool{false, true} {
+			d = baseDeps(&UCentralAuthRecord{CredentialFingerprint: fp, CredentialGeneration: gen, ContainerID: "cid-2", UpdatedAt: "2026-12-30T09:00:00Z"})
+			d.ResumeFromExistingAuth = resumeMode
+			d.ReadLogs = func(context.Context, string, string) (string, error) { return tc.logs, nil }
+			err = ProbeUCentralActivation(context.Background(), "002", d)
+			if tc.wantNil && err != nil {
+				t.Fatalf("%s (resume=%v): expected nil, got %v", tc.name, resumeMode, err)
+			}
+			if !tc.wantNil && err == nil {
+				t.Fatalf("%s (resume=%v): expected error, got nil", tc.name, resumeMode)
+			}
+			if !tc.wantNil && errors.Is(err, ErrTransientProbeOutage) != tc.wantTrans {
+				t.Fatalf("%s (resume=%v): transient=%v, want %v (err=%v)", tc.name, resumeMode, errors.Is(err, ErrTransientProbeOutage), tc.wantTrans, err)
+			}
+		}
 	}
 }
 
@@ -224,14 +296,54 @@ func TestProbeHostCredentialReadiness(t *testing.T) {
 		t.Fatalf("expected generation mismatch error, got %v", err)
 	}
 
-	// 3. Mismatched cert.pem symlink target fails.
+	// 3. Mismatched cert.pem fails.
 	_ = os.Remove(filepath.Join(deviceDir, "cert.pem"))
 	_ = os.WriteFile(filepath.Join(deviceDir, "cert.pem"), []byte("stale-cert\n"), 0o644)
-	if err := ProbeHostCredentialReadiness(deviceDir, "002", ""); err == nil || !strings.Contains(err.Error(), "SHA-256 mismatch") {
-		t.Fatalf("expected cert.pem SHA-256 mismatch error, got %v", err)
+	if err := ProbeHostCredentialReadiness(deviceDir, "002", ""); err == nil || !strings.Contains(err.Error(), "active generation file") {
+		t.Fatalf("expected stale cert.pem alias error, got %v", err)
 	}
 	_ = os.Remove(filepath.Join(deviceDir, "cert.pem"))
 	_ = os.Symlink("current/operational.pem", filepath.Join(deviceDir, "cert.pem"))
+
+	// 3b. Missing cert.pem alias fails.
+	_ = os.Remove(filepath.Join(deviceDir, "cert.pem"))
+	if err := ProbeHostCredentialReadiness(deviceDir, "002", ""); err == nil || !strings.Contains(err.Error(), "missing or dangling") {
+		t.Fatalf("expected missing cert.pem alias error, got %v", err)
+	}
+	// 3c. Dangling cert.pem symlink fails.
+	_ = os.Symlink("generations/999/operational.pem", filepath.Join(deviceDir, "cert.pem"))
+	if err := ProbeHostCredentialReadiness(deviceDir, "002", ""); err == nil || !strings.Contains(err.Error(), "missing or dangling") {
+		t.Fatalf("expected dangling cert.pem symlink error, got %v", err)
+	}
+	_ = os.Remove(filepath.Join(deviceDir, "cert.pem"))
+	_ = os.Symlink("current/operational.pem", filepath.Join(deviceDir, "cert.pem"))
+
+	// 3d. Missing ca.pem alias fails.
+	_ = os.Remove(filepath.Join(deviceDir, "ca.pem"))
+	if err := ProbeHostCredentialReadiness(deviceDir, "002", ""); err == nil || !strings.Contains(err.Error(), "missing or dangling") {
+		t.Fatalf("expected missing ca.pem alias error, got %v", err)
+	}
+	// 3e. Stale readable ca.pem pointing to a previous generation fails.
+	prevGenDir := filepath.Join(deviceDir, "generations", "001")
+	_ = os.MkdirAll(prevGenDir, 0o755)
+	_ = os.WriteFile(filepath.Join(prevGenDir, "operational.ca"), []byte("old-ca-pem\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(prevGenDir, "operational.pem"), certPEM, 0o644)
+	_ = os.WriteFile(filepath.Join(prevGenDir, "key.pem"), key1PEM, 0o600)
+	_ = os.Symlink("generations/001/operational.ca", filepath.Join(deviceDir, "ca.pem"))
+	if err := ProbeHostCredentialReadiness(deviceDir, "002", ""); err == nil || !strings.Contains(err.Error(), "active generation file") {
+		t.Fatalf("expected stale ca.pem pointing to gen 001 to fail, got %v", err)
+	}
+	_ = os.Remove(filepath.Join(deviceDir, "ca.pem"))
+	_ = os.Symlink("current/operational.ca", filepath.Join(deviceDir, "ca.pem"))
+
+	// 3f. Rollback to gen 001 exposes gen 001 cert, key, and CA cleanly.
+	if err := rollbackToGeneration(deviceDir, "001"); err != nil {
+		t.Fatalf("rollbackToGeneration(001): %v", err)
+	}
+	if err := ProbeHostCredentialReadiness(deviceDir, "001", ""); err != nil {
+		t.Fatalf("expected host readiness probe to pass after rollback to 001, got %v", err)
+	}
+	_ = rollbackToGeneration(deviceDir, "002")
 
 	// 4. Keypair mismatch fails.
 	_ = os.WriteFile(filepath.Join(genDir, "key.pem"), key2PEM, 0o600)
@@ -263,12 +375,13 @@ func TestProbeUCentralActivationResumeFromExistingAuth(t *testing.T) {
 	now := time.Unix(1800000000, 0).UTC()
 	authTime := "2026-12-30T09:00:00Z"
 
-	// 1. Matching auth avoids unnecessary lifecycle trigger and reads logs since authRec.UpdatedAt.
+	// 1. Matching auth + running container avoids unnecessary lifecycle trigger and reads logs since authRec.UpdatedAt.
 	lifecycleCalls := 0
 	var gotSince string
 	err := ProbeUCentralActivation(context.Background(), "002", UCentralProbeDeps{
-		Timeout:                time.Second,
+		Timeout:                2 * time.Second,
 		PollInterval:           10 * time.Millisecond,
+		StabilizationWindow:    200 * time.Millisecond,
 		DeviceCertsDir:         deviceDir,
 		ResumeFromExistingAuth: true,
 		Now:                    func() time.Time { now = now.Add(200 * time.Millisecond); return now },
@@ -277,6 +390,7 @@ func TestProbeUCentralActivationResumeFromExistingAuth(t *testing.T) {
 		ReadAuthRecord: func(string) (*UCentralAuthRecord, error) {
 			return &UCentralAuthRecord{CredentialFingerprint: fp, CredentialGeneration: gen, ContainerID: "cid-2", UpdatedAt: authTime}, nil
 		},
+		IsContainerRunning: func(context.Context, string) (bool, error) { return true, nil },
 		ReadLogs: func(_ context.Context, _, since string) (string, error) {
 			gotSince = since
 			return "dial tcp: i/o timeout\n[WS STATE] Changed to: connected\n", nil
@@ -289,11 +403,35 @@ func TestProbeUCentralActivationResumeFromExistingAuth(t *testing.T) {
 		t.Fatalf("expected 0 lifecycle calls and since=%q, got calls=%d since=%q", authTime, lifecycleCalls, gotSince)
 	}
 
-	// 2. Stale auth triggers lifecycle reconciliation.
+	// 2. Stopped container with historical connected logs MUST NOT pass and MUST trigger lifecycle.
+	lifecycleCalls = 0
+	err = ProbeUCentralActivation(context.Background(), "002", UCentralProbeDeps{
+		Timeout:                500 * time.Millisecond,
+		PollInterval:           100 * time.Millisecond,
+		StabilizationWindow:    100 * time.Millisecond,
+		DeviceCertsDir:         deviceDir,
+		ResumeFromExistingAuth: true,
+		Now:                    func() time.Time { now = now.Add(200 * time.Millisecond); return now },
+		Sleep:                  func(context.Context, time.Duration) error { return nil },
+		RequestLifecycle:       func(context.Context) { lifecycleCalls++ },
+		ReadAuthRecord: func(string) (*UCentralAuthRecord, error) {
+			return &UCentralAuthRecord{CredentialFingerprint: fp, CredentialGeneration: gen, ContainerID: "cid-2", UpdatedAt: authTime}, nil
+		},
+		IsContainerRunning: func(context.Context, string) (bool, error) { return false, nil },
+		ReadLogs: func(context.Context, string, string) (string, error) {
+			return "[WS STATE] Changed to: connected\n", nil
+		},
+	})
+	if !errors.Is(err, ErrTransientProbeOutage) || lifecycleCalls != 1 {
+		t.Fatalf("expected stopped container to trigger lifecycle and return ErrTransientProbeOutage, got calls=%d err=%v", lifecycleCalls, err)
+	}
+
+	// 3. Stale auth triggers lifecycle reconciliation.
 	lifecycleCalls = 0
 	_ = ProbeUCentralActivation(context.Background(), "002", UCentralProbeDeps{
 		Timeout:                300 * time.Millisecond,
 		PollInterval:           100 * time.Millisecond,
+		StabilizationWindow:    100 * time.Millisecond,
 		DeviceCertsDir:         deviceDir,
 		ResumeFromExistingAuth: true,
 		Now:                    func() time.Time { now = now.Add(200 * time.Millisecond); return now },
@@ -302,7 +440,8 @@ func TestProbeUCentralActivationResumeFromExistingAuth(t *testing.T) {
 		ReadAuthRecord: func(string) (*UCentralAuthRecord, error) {
 			return &UCentralAuthRecord{CredentialFingerprint: "old", CredentialGeneration: "generations/001", ContainerID: "cid-1"}, nil
 		},
-		ReadLogs: func(context.Context, string, string) (string, error) { return "", nil },
+		IsContainerRunning: func(context.Context, string) (bool, error) { return true, nil },
+		ReadLogs:           func(context.Context, string, string) (string, error) { return "", nil },
 	})
 	if lifecycleCalls != 1 {
 		t.Fatalf("expected 1 lifecycle call for stale auth on resume, got %d", lifecycleCalls)

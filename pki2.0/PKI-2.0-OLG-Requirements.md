@@ -893,7 +893,7 @@ The reference PKI 2.0 implementation in OpenWiFi was written for monolithic embe
   * Evaluates remaining validity of `/etc/olg/device-certs/operational.pem` against an absolute threshold of **1 year (`365 days` / `31536000` seconds)** in production and **`3 days`** in QA/development.
   * If validity is below threshold, triggers transactional re-enrollment.
 * **REQ-OLG-REN-07.2 (Transactional 4-Phase Rotation Journal with Dual-Consumer Acknowledgment):**
-  Certificate renewal must integrate into the appliance credential transaction journal (`/etc/olg/credential-generation.json`):
+  Certificate renewal uses a dedicated Operational rotation journal (`/etc/olg/operational-rotation.json`), separate from the local NATS/JWT appliance journal (`/etc/olg/credential-generation.json`):
   1. **Phase 1 (Staging, Pre-Installation Validation & Durable Writes):**
      - EST client executes `simplereenroll`. Stages candidate files with `.tmp` suffixes in `/etc/olg/device-certs/`:
        `operational.pem.tmp`, `operational.ca.tmp`, `key.pem.tmp`.

@@ -15,7 +15,7 @@ import (
 	"time"
 )
 
-// RotationJournalState represents the transactional state in /etc/olg/credential-generation.json.
+// RotationJournalState represents the transactional state in /etc/olg/operational-rotation.json.
 type RotationJournalState string
 
 const (
@@ -26,7 +26,7 @@ const (
 )
 
 const (
-	DefaultJournalPath       = "/etc/olg/credential-generation.json"
+	DefaultJournalPath       = "/etc/olg/operational-rotation.json"
 	DefaultProdRenewWindow   = 365 * 24 * time.Hour
 	DefaultDemoQARenewWindow = 3 * 24 * time.Hour
 )
@@ -157,7 +157,7 @@ func (o RenewalOptions) withDefaults() RenewalOptions {
 	}
 	if o.ReenrollFn == nil {
 		o.ReenrollFn = func(ctx context.Context, estOpts ESTClientOptions) (*ESTEnrollmentResult, error) {
-			return reenrollOperationalDurable(ctx, estOpts, o.PendingReenrollPath)
+			return reenrollOperationalDurable(ctx, estOpts, o.PendingReenrollPath, o.LifecycleLockPath, o.RebootRequiredPath)
 		}
 	}
 	if o.RequestLifecycle == nil {
@@ -269,15 +269,23 @@ func RotateOperationalCredentials(ctx context.Context, opts RenewalOptions) (*Ro
 	}
 	newGen := currentGenerationName(opts.DeviceCertsDir)
 	if !preparedSaved {
-		journal = RotationJournal{
-			State:              JournalStatePrepared,
-			Generation:         newGen,
-			PreviousGeneration: prevGen,
-			Participants:       []string{"operational.pem", "operational.ca", "key.pem"},
-			Serial:             res.Serial,
-			UpdatedAt:          now.Format(time.RFC3339),
-		}
-		if err := saveRotationJournal(opts.JournalPath, journal); err != nil {
+		if err := withAuthLock(opts.LifecycleLockPath, 10*time.Second, func() error {
+			if err := ensureNotResetting(opts.RebootRequiredPath, "rotation aborted"); err != nil {
+				return err
+			}
+			if cur := currentGenerationName(opts.DeviceCertsDir); cur != newGen {
+				return fmt.Errorf("rotation aborted: active generation changed from %q to %q", newGen, cur)
+			}
+			journal = RotationJournal{
+				State:              JournalStatePrepared,
+				Generation:         newGen,
+				PreviousGeneration: prevGen,
+				Participants:       []string{"operational.pem", "operational.ca", "key.pem"},
+				Serial:             res.Serial,
+				UpdatedAt:          now.Format(time.RFC3339),
+			}
+			return saveRotationJournal(opts.JournalPath, journal)
+		}); err != nil {
 			return nil, err
 		}
 	}
@@ -285,16 +293,36 @@ func RotateOperationalCredentials(ctx context.Context, opts RenewalOptions) (*Ro
 	// Phase 3: Files installed (current symlink switched atomically by ReenrollOperational).
 	// Record the current kernel boot_id so olg-pki2.service does not prematurely roll back
 	// an active same-boot rotation probe when ProbeUCentral triggers lifecycle reconciliation.
-	journal.State = JournalStateFilesInstalled
-	if bid := firstNonEmpty(opts.LiveBootID, ReadLiveBootID()); bid != "" {
-		journal.ProbeBootID = bid
-	}
-	journal.UpdatedAt = opts.Now().UTC().Format(time.RFC3339)
-	if err := saveRotationJournal(opts.JournalPath, journal); err != nil {
-		return &journal, err
+	if err := withAuthLock(opts.LifecycleLockPath, 10*time.Second, func() error {
+		if err := ensureNotResetting(opts.RebootRequiredPath, "rotation aborted"); err != nil {
+			return err
+		}
+		if cur := currentGenerationName(opts.DeviceCertsDir); cur != newGen {
+			return fmt.Errorf("rotation aborted: active generation changed from %q to %q", newGen, cur)
+		}
+		journal.State = JournalStateFilesInstalled
+		if bid := firstNonEmpty(opts.LiveBootID, ReadLiveBootID()); bid != "" {
+			journal.ProbeBootID = bid
+		}
+		journal.UpdatedAt = opts.Now().UTC().Format(time.RFC3339)
+		return saveRotationJournal(opts.JournalPath, journal)
+	}); err != nil {
+		return nil, err
 	}
 
 	return finalizeRotationProbes(ctx, opts, journal, prevGen, newGen)
+}
+
+func ensureNotResetting(rebootRequiredPath, prefix string) error {
+	if strings.TrimSpace(rebootRequiredPath) == "" {
+		return nil
+	}
+	if _, statErr := os.Stat(rebootRequiredPath); statErr == nil {
+		return fmt.Errorf("%s: reset/reboot marker %q is present", prefix, rebootRequiredPath)
+	} else if !os.IsNotExist(statErr) {
+		return fmt.Errorf("%s: stat reboot marker %q: %w", prefix, rebootRequiredPath, statErr)
+	}
+	return nil
 }
 
 // ReadLiveBootID returns the trimmed Linux kernel boot_id, or empty string if unavailable.
@@ -355,9 +383,20 @@ func finalizeRotationProbes(ctx context.Context, opts RenewalOptions, journal Ro
 	if pErr := opts.ProbeUCentral(ctx, targetGen); pErr != nil {
 		if errors.Is(pErr, ErrTransientProbeOutage) {
 			// Transient outage invariant: keep FILES_INSTALLED and do NOT roll back valid certs.
-			journal.LastError = pErr.Error()
-			journal.UpdatedAt = opts.Now().UTC().Format(time.RFC3339)
-			if jErr := saveRotationJournal(opts.JournalPath, journal); jErr != nil {
+			// Recheck reset marker and generation ownership under the lifecycle lock before writing
+			// so a concurrent factory reset cannot have FILES_INSTALLED recreated after cleanup.
+			jErr := withAuthLock(opts.LifecycleLockPath, 10*time.Second, func() error {
+				if rErr := ensureNotResetting(opts.RebootRequiredPath, "rotation finalization aborted"); rErr != nil {
+					return rErr
+				}
+				if cur := currentGenerationName(opts.DeviceCertsDir); targetGen != "" && cur != targetGen {
+					return fmt.Errorf("rotation finalization aborted: active generation changed from %q to %q", targetGen, cur)
+				}
+				journal.LastError = pErr.Error()
+				journal.UpdatedAt = opts.Now().UTC().Format(time.RFC3339)
+				return saveRotationJournal(opts.JournalPath, journal)
+			})
+			if jErr != nil {
 				fmt.Fprintf(os.Stderr, "pki2 renewal: failed to persist transient probe journal %q: %v\n", opts.JournalPath, jErr)
 				return &journal, errors.Join(pErr, jErr)
 			}
@@ -372,28 +411,39 @@ func finalizeRotationProbes(ctx context.Context, opts RenewalOptions, journal Ro
 		return &journal, rollbackAndPersist(ctx, opts, &journal, prevGen, "probe 2 guest readiness", gErr)
 	}
 
-	// Commit transition.
-	journal.State = JournalStateCommitted
-	journal.ProbeBootID = ""
-	journal.LastError = ""
-	journal.UpdatedAt = opts.Now().UTC().Format(time.RFC3339)
-	if err := saveRotationJournal(opts.JournalPath, journal); err != nil {
+	// Commit transition under lifecycle lock after rechecking reset marker and generation ownership.
+	if err := withAuthLock(opts.LifecycleLockPath, 10*time.Second, func() error {
+		if rErr := ensureNotResetting(opts.RebootRequiredPath, "rotation commit aborted"); rErr != nil {
+			return rErr
+		}
+		if cur := currentGenerationName(opts.DeviceCertsDir); targetGen != "" && cur != targetGen {
+			return fmt.Errorf("rotation commit aborted: active generation changed from %q to %q", targetGen, cur)
+		}
+		journal.State = JournalStateCommitted
+		journal.ProbeBootID = ""
+		journal.LastError = ""
+		journal.UpdatedAt = opts.Now().UTC().Format(time.RFC3339)
+		return saveRotationJournal(opts.JournalPath, journal)
+	}); err != nil {
 		fmt.Fprintf(os.Stderr, "pki2 renewal: failed to persist COMMITTED journal %q: %v\n", opts.JournalPath, err)
 		return &journal, err
 	}
 	// Best-effort cleanup of superseded generations (including old key.pem) once COMMITTED.
-	pruneOldGenerations(opts.LifecycleLockPath, opts.DeviceCertsDir, targetGen)
+	pruneOldGenerations(opts.LifecycleLockPath, opts.RebootRequiredPath, opts.DeviceCertsDir, targetGen)
 	return &journal, nil
 }
 
 // pruneOldGenerations removes every generation directory under <deviceCertsDir>/generations
 // except the active keepGen while holding LifecycleLockPath. Failures are logged and never
 // fail an already-COMMITTED rotation.
-func pruneOldGenerations(lockPath, deviceCertsDir, keepGen string) {
+func pruneOldGenerations(lockPath, rebootRequiredPath, deviceCertsDir, keepGen string) {
 	if strings.TrimSpace(keepGen) == "" {
 		return
 	}
 	lockErr := withAuthLock(lockPath, 10*time.Second, func() error {
+		if rErr := ensureNotResetting(rebootRequiredPath, "skipping generation prune"); rErr != nil {
+			return rErr
+		}
 		if cur := currentGenerationName(deviceCertsDir); cur != keepGen {
 			return fmt.Errorf("skipping generation prune: active generation is %q, expected %q", cur, keepGen)
 		}
@@ -430,6 +480,10 @@ func rollbackAndPersist(ctx context.Context, opts RenewalOptions, journal *Rotat
 	var rbErr, jErr error
 	rolledBack := false
 	lockErr := withAuthLock(opts.LifecycleLockPath, 10*time.Second, func() error {
+		if rErr := ensureNotResetting(opts.RebootRequiredPath, "rollback aborted"); rErr != nil {
+			rbErr = rErr
+			return rErr
+		}
 		if cur := currentGenerationName(opts.DeviceCertsDir); journal.Generation != "" && cur != journal.Generation {
 			rbErr = fmt.Errorf("refusing rollback of %q: active generation is now %q", journal.Generation, cur)
 			fmt.Fprintf(os.Stderr, "pki2 renewal: ERROR %s %v\n", label, rbErr)
@@ -456,11 +510,13 @@ func rollbackAndPersist(ctx context.Context, opts RenewalOptions, journal *Rotat
 		return nil
 	})
 	if rolledBack && opts.RequestLifecycle != nil {
-		reconcileCtx := context.Background()
-		if ctx != nil {
-			reconcileCtx = context.WithoutCancel(ctx)
+		if rErr := ensureNotResetting(opts.RebootRequiredPath, "skipping post-rollback lifecycle request"); rErr == nil {
+			reconcileCtx := context.Background()
+			if ctx != nil {
+				reconcileCtx = context.WithoutCancel(ctx)
+			}
+			opts.RequestLifecycle(reconcileCtx)
 		}
-		opts.RequestLifecycle(reconcileCtx)
 	}
 	return errors.Join(probeErr, lockErr, rbErr, jErr)
 }
@@ -564,10 +620,28 @@ func saveRotationJournal(path string, j RotationJournal) error {
 	return writeAtomicFile(path, append(raw, '\n'), 0o644)
 }
 
+// PendingReenrollPersistError indicates EST returned HTTP 202 Accepted, but persisting
+// the updated Retry-After deadline failed. Unwrap exposes only Cause so errors.As(err,
+// &ESTPendingError) does NOT treat an unpersisted deadline as durably scheduled.
+type PendingReenrollPersistError struct {
+	Path       string
+	NextPollAt time.Time
+	RetryAfter time.Duration
+	Cause      error
+}
+
+func (e *PendingReenrollPersistError) Error() string {
+	return fmt.Sprintf("est: persist pending reenroll retry deadline %q (next_poll_at=%s): %v", e.Path, e.NextPollAt.UTC().Format(time.RFC3339), e.Cause)
+}
+
+func (e *PendingReenrollPersistError) Unwrap() error {
+	return e.Cause
+}
+
 // reenrollOperationalDurable performs a single non-sleeping /simplereenroll attempt with
 // durable HTTP 202 state persisted at pendingPath so delayed approvals (Retry-After exceeding
 // the execution timeout) resume the exact same private key and CSR on subsequent runs.
-func reenrollOperationalDurable(ctx context.Context, opts ESTClientOptions, pendingPath string) (*ESTEnrollmentResult, error) {
+func reenrollOperationalDurable(ctx context.Context, opts ESTClientOptions, pendingPath, lockPath, rebootRequiredPath string) (*ESTEnrollmentResult, error) {
 	opts = opts.withDefaults()
 	if strings.TrimSpace(pendingPath) == "" {
 		pendingPath = filepath.Join(opts.DeviceCertsDir, PendingReenrollFileName)
@@ -693,7 +767,12 @@ func reenrollOperationalDurable(ctx context.Context, opts ESTClientOptions, pend
 
 	// Persist candidate key and CSR BEFORE submitting /simplereenroll so a timeout, crash,
 	// or delayed HTTP 202 approval resumes the exact same transaction.
-	if saveErr := savePendingEnrollState(pendingPath, nextPending); saveErr != nil {
+	if saveErr := withAuthLock(lockPath, 10*time.Second, func() error {
+		if rErr := ensureNotResetting(rebootRequiredPath, "reenroll aborted"); rErr != nil {
+			return rErr
+		}
+		return savePendingEnrollState(pendingPath, nextPending)
+	}); saveErr != nil {
 		return nil, fmt.Errorf("est: persist pending reenroll key/CSR %q: %w", pendingPath, saveErr)
 	}
 
@@ -702,8 +781,18 @@ func reenrollOperationalDurable(ctx context.Context, opts ESTClientOptions, pend
 		var pendingErr *ESTPendingError
 		if errors.As(err, &pendingErr) {
 			nextPending.NextPollAt = pendingErr.NextPollAt.UTC().Format(time.RFC3339)
-			if saveErr := savePendingEnrollState(pendingPath, nextPending); saveErr != nil {
-				return nil, errors.Join(pendingErr, fmt.Errorf("est: persist pending reenroll retry deadline %q: %w", pendingPath, saveErr))
+			if saveErr := withAuthLock(lockPath, 10*time.Second, func() error {
+				if rErr := ensureNotResetting(rebootRequiredPath, "reenroll pending save aborted"); rErr != nil {
+					return rErr
+				}
+				return savePendingEnrollState(pendingPath, nextPending)
+			}); saveErr != nil {
+				return nil, &PendingReenrollPersistError{
+					Path:       pendingPath,
+					NextPollAt: pendingErr.NextPollAt,
+					RetryAfter: pendingErr.RetryAfter,
+					Cause:      saveErr,
+				}
 			}
 			return nil, pendingErr
 		}
@@ -772,4 +861,28 @@ func reenrollOperationalDurable(ctx context.Context, opts ESTClientOptions, pend
 		NotBefore:      leaf.NotBefore.UTC().Format(time.RFC3339),
 		NotAfter:       leaf.NotAfter.UTC().Format(time.RFC3339),
 	}, nil
+}
+
+// RequestBirthReenrollmentOnExpiry routes an already-expired active operational certificate
+// (remaining <= 0) back to lifecycle-controlled Birth-cert /simpleenroll instead of retrying
+// /simplereenroll with an expired mTLS certificate. It checks the reset/reboot marker, removes
+// any stale pending-reenroll.json so duplicate/obsolete HTTP 202 state cannot linger, and
+// requests olg-pki2.service reconciliation (preserving factory verification, authorization,
+// reset, and retry checks).
+func RequestBirthReenrollmentOnExpiry(ctx context.Context, opts RenewalOptions) error {
+	opts = opts.withDefaults()
+	if strings.TrimSpace(opts.RebootRequiredPath) != "" {
+		if _, statErr := os.Stat(opts.RebootRequiredPath); statErr == nil {
+			return fmt.Errorf("expired-cert recovery aborted: reset/reboot marker %q is present", opts.RebootRequiredPath)
+		} else if !os.IsNotExist(statErr) {
+			return fmt.Errorf("expired-cert recovery aborted: stat reboot marker %q: %w", opts.RebootRequiredPath, statErr)
+		}
+	}
+	if err := os.Remove(opts.PendingReenrollPath); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("remove stale pending reenroll state %q: %w", opts.PendingReenrollPath, err)
+	}
+	if opts.RequestLifecycle != nil {
+		opts.RequestLifecycle(ctx)
+	}
+	return nil
 }

@@ -54,6 +54,17 @@ fi
 # 3. Quiesce credential-consuming services before deleting operational state.
 if [ -z "$TARGET_ROOT" ]; then
   if command -v systemctl >/dev/null 2>&1; then
+    # Stop the renewal monitor timer first (without disabling it so normal scheduling resumes
+    # after reboot), then stop any active monitor run so it cannot recreate journals, pending
+    # keys/CSRs, or credentials during cleanup or emit a late lifecycle request.
+    if ! systemctl stop olg-pki-monitor.timer >/dev/null 2>&1 || systemctl is-active --quiet olg-pki-monitor.timer 2>/dev/null; then
+      log_error "Failed to stop olg-pki-monitor.timer; aborting reset without deleting operational state."
+      exit 1
+    fi
+    if ! systemctl stop olg-pki-monitor.service >/dev/null 2>&1 || systemctl is-active --quiet olg-pki-monitor.service 2>/dev/null; then
+      log_error "Failed to stop olg-pki-monitor.service; aborting reset without deleting operational state."
+      exit 1
+    fi
     if ! systemctl stop olg-pki2-discovery >/dev/null 2>&1 || systemctl is-active --quiet olg-pki2-discovery 2>/dev/null; then
       log_error "Failed to stop olg-pki2-discovery; aborting reset without deleting operational state."
       exit 1
@@ -128,6 +139,7 @@ rm -f  "${FS_ROOT}/run/olg/discovery.state.json"
 rm -f  "${FS_ROOT}/run/olg/discovery-pending.json"
 rm -f  "${FS_ROOT}/run/olg/client-config-clean.json"
 rm -f  "${FS_ROOT}/etc/olg/credential-generation.json"
+rm -f  "${FS_ROOT}/etc/olg/operational-rotation.json" "${FS_ROOT}/etc/olg/operational-rotation.json.legacy."*
 rm -f  "${FS_ROOT}/etc/ucentral/interface_map.json"
 rm -f  "${FS_ROOT}/run/olg/factory-verification.json"
 rm -f  "${FS_ROOT}/run/olg/boot-pki2-context.json"

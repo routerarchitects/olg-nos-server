@@ -67,7 +67,7 @@ func run(args []string, stdout, stderr io.Writer, inspector pki2.HardwareInspect
 	case "status":
 		return runStatusMode(*localStatePath, *cloudStatePath, *output, stdout, stderr)
 	case "check-expiry":
-		return runCheckExpiryMode(*hostCfgPath, *deviceCertsDir, *journalPath, *factoryDir, *operationalCA, *estURL, *composeFile, *vyosDomain, *envFlag, *output, *rotate, stdout, stderr)
+		return runCheckExpiryMode(*hostCfgPath, *deviceCertsDir, *journalPath, *rebootReqPath, *factoryDir, *operationalCA, *estURL, *composeFile, *vyosDomain, *envFlag, *output, *rotate, stdout, stderr)
 	case "recover-rotation":
 		return runRecoverRotationMode(*journalPath, *deviceCertsDir, stdout, stderr)
 	case "verify-factory":
@@ -361,7 +361,7 @@ func runStatusMode(localStatePath, cloudStatePath, output string, stdout, stderr
 // runCheckExpiryMode checks for unresolved rotation transactions before the expiry fast path.
 // By default it runs in audit-only mode; with --rotate it executes transactional 4-phase rotation
 // using ProbeUCentral and ProbeGuestReadiness.
-func runCheckExpiryMode(hostCfgPath, deviceCertsDir, journalPath, factoryDir, opCAPath, estURL, composeFile, vyosDomain, envFlag, output string, rotate bool, stdout, stderr io.Writer) int {
+func runCheckExpiryMode(hostCfgPath, deviceCertsDir, journalPath, rebootReqPath, factoryDir, opCAPath, estURL, composeFile, vyosDomain, envFlag, output string, rotate bool, stdout, stderr io.Writer) int {
 	effectiveEnv, err := resolveEffectiveEnvironment(hostCfgPath, envFlag)
 	if err != nil {
 		fmt.Fprintf(stderr, "%s: %v\n", pki2.ErrCodeEnvironmentMismatch, err)
@@ -384,11 +384,12 @@ func runCheckExpiryMode(hostCfgPath, deviceCertsDir, journalPath, factoryDir, op
 					ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 					defer cancel()
 					resumed, rErr := pki2.ResumePendingRotationProbes(ctx, pki2.RenewalOptions{
-						FactoryDir:        factoryDir,
-						DeviceCertsDir:    deviceCertsDir,
-						OperationalCAPath: opCAPath,
-						JournalPath:       journalPath,
-						HostEnvironment:   effectiveEnv,
+						FactoryDir:         factoryDir,
+						DeviceCertsDir:     deviceCertsDir,
+						OperationalCAPath:  opCAPath,
+						JournalPath:        journalPath,
+						RebootRequiredPath: rebootReqPath,
+						HostEnvironment:    effectiveEnv,
 						ProbeUCentral: func(pCtx context.Context, gen string) error {
 							return pki2.DefaultResumeProbeUCentral(pCtx, deviceCertsDir, gen)
 						},
@@ -442,16 +443,40 @@ func runCheckExpiryMode(hostCfgPath, deviceCertsDir, journalPath, factoryDir, op
 		return 1
 	}
 
+	if exp.Remaining <= 0 {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if err := pki2.RequestBirthReenrollmentOnExpiry(ctx, pki2.RenewalOptions{
+			DeviceCertsDir:     deviceCertsDir,
+			RebootRequiredPath: rebootReqPath,
+		}); err != nil {
+			fmt.Fprintf(stderr, "pki2_client: expired-cert lifecycle handoff: %v\n", err)
+			return 1
+		}
+		if strings.EqualFold(strings.TrimSpace(output), "json") {
+			_ = json.NewEncoder(stdout).Encode(map[string]any{
+				"state":               "CERT_EXPIRED_LIFECYCLE_REQUESTED",
+				"not_after":           exp.NotAfter,
+				"remaining":           exp.Remaining.Round(time.Second).String(),
+				"lifecycle_requested": true,
+			})
+		} else {
+			fmt.Fprintf(stdout, "CERT_EXPIRED_LIFECYCLE_REQUESTED: operational certificate expired at %s; requested olg-pki2.service Birth enrollment\n", exp.NotAfter)
+		}
+		return 0
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 	journal, rErr := pki2.RotateOperationalCredentials(ctx, pki2.RenewalOptions{
-		ESTURL:            estURL,
-		HostConfigPath:    hostCfgPath,
-		FactoryDir:        factoryDir,
-		DeviceCertsDir:    deviceCertsDir,
-		OperationalCAPath: opCAPath,
-		JournalPath:       journalPath,
-		HostEnvironment:   effectiveEnv,
+		ESTURL:             estURL,
+		HostConfigPath:     hostCfgPath,
+		FactoryDir:         factoryDir,
+		DeviceCertsDir:     deviceCertsDir,
+		OperationalCAPath:  opCAPath,
+		JournalPath:        journalPath,
+		RebootRequiredPath: rebootReqPath,
+		HostEnvironment:    effectiveEnv,
 		ProbeUCentral: func(pCtx context.Context, gen string) error {
 			return pki2.DefaultProbeUCentral(pCtx, deviceCertsDir, gen)
 		},
@@ -460,6 +485,20 @@ func runCheckExpiryMode(hostCfgPath, deviceCertsDir, journalPath, factoryDir, op
 		},
 	})
 	if rErr != nil {
+		var persistErr *pki2.PendingReenrollPersistError
+		if errors.As(rErr, &persistErr) {
+			if strings.EqualFold(strings.TrimSpace(output), "json") {
+				_ = json.NewEncoder(stdout).Encode(map[string]any{
+					"state":        "PENDING_REENROLL_PERSIST_FAILED",
+					"error":        persistErr.Error(),
+					"next_poll_at": persistErr.NextPollAt.UTC().Format(time.RFC3339),
+					"retry_after":  persistErr.RetryAfter.Round(time.Second).String(),
+				})
+			} else {
+				fmt.Fprintf(stderr, "PENDING_REENROLL_PERSIST_FAILED: %v\n", persistErr)
+			}
+			return 1
+		}
 		var pendingErr *pki2.ESTPendingError
 		if errors.As(rErr, &pendingErr) {
 			if strings.EqualFold(strings.TrimSpace(output), "json") {

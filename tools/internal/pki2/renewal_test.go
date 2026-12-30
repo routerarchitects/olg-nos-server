@@ -713,4 +713,297 @@ func TestRotateOperationalCredentialsResumesHTTP202SameCSR(t *testing.T) {
 	if _, statErr := os.Stat(pendingPath); !os.IsNotExist(statErr) {
 		t.Fatalf("expected pending-reenroll.json removed after completion, got err=%v", statErr)
 	}
+	if DefaultJournalPath != "/etc/olg/operational-rotation.json" {
+		t.Fatalf("DefaultJournalPath = %q, want /etc/olg/operational-rotation.json", DefaultJournalPath)
+	}
+}
+
+func TestRequestBirthReenrollmentOnExpiry(t *testing.T) {
+	f := newLifecycleFixture(t, true, true)
+	// Active cert expired 2 hours ago, with a stale pending-reenroll.json from before expiry.
+	installGenCert(t, f, f.now.Add(-200*24*time.Hour), f.now.Add(-2*time.Hour))
+	pendingReenroll := filepath.Join(f.deviceDir, PendingReenrollFileName)
+	if err := os.WriteFile(pendingReenroll, []byte(`{"serial":"`+f.serial+`","next_poll_at":"2099-01-01T00:00:00Z"}`), 0o600); err != nil {
+		t.Fatalf("write stale pending-reenroll: %v", err)
+	}
+
+	// 1. Reboot/reset marker blocks handoff and keeps pending file untouched.
+	_ = os.WriteFile(f.rebootPath, []byte("factory-reset\n"), 0o600)
+	calls := 0
+	if err := RequestBirthReenrollmentOnExpiry(context.Background(), RenewalOptions{
+		DeviceCertsDir:      f.deviceDir,
+		PendingReenrollPath: pendingReenroll,
+		RebootRequiredPath:  f.rebootPath,
+		RequestLifecycle:    func(context.Context) { calls++ },
+	}); err == nil || calls != 0 {
+		t.Fatalf("expected reboot-required to block expired-cert handoff (calls=%d err=%v)", calls, err)
+	}
+	if _, err := os.Stat(pendingReenroll); err != nil {
+		t.Fatalf("expected pending-reenroll.json preserved when blocked by reboot-required: %v", err)
+	}
+	_ = os.Remove(f.rebootPath)
+
+	// 2. Without reset marker: clears stale pending-reenroll.json and requests lifecycle once.
+	if err := RequestBirthReenrollmentOnExpiry(context.Background(), RenewalOptions{
+		DeviceCertsDir:      f.deviceDir,
+		PendingReenrollPath: pendingReenroll,
+		RebootRequiredPath:  f.rebootPath,
+		RequestLifecycle:    func(context.Context) { calls++ },
+	}); err != nil || calls != 1 {
+		t.Fatalf("expected handoff to succeed with 1 lifecycle call, got calls=%d err=%v", calls, err)
+	}
+	if _, err := os.Stat(pendingReenroll); !os.IsNotExist(err) {
+		t.Fatalf("expected stale pending-reenroll.json removed on handoff, got err=%v", err)
+	}
+
+	// 3. Invalid factory identity keeps cloud blocked (ENROLLMENT_BLOCKED) with zero EST calls.
+	fBad := newLifecycleFixture(t, false, true)
+	installGenCert(t, fBad, fBad.now.Add(-200*24*time.Hour), fBad.now.Add(-2*time.Hour))
+	estCalls := 0
+	done, _, _, _ := runLifecycleStep(context.Background(), LifecycleOptions{
+		BootContextPath:    fBad.bootCtxPath,
+		CloudStatePath:     fBad.cloudPath,
+		LocalStatePath:     fBad.localPath,
+		RebootRequiredPath: fBad.rebootPath,
+		LifecycleLockPath:  fBad.lockPath,
+		AuthLockPath:       fBad.authLockPath,
+		UCentralAuthPath:   filepath.Join(filepath.Dir(fBad.lockPath), "ucentral-auth.json"),
+		JournalPath:        filepath.Join(filepath.Dir(fBad.lockPath), "operational-rotation.json"),
+		ReadBootID:         func() (string, error) { return "boot-123", nil },
+		Now:                func() time.Time { return fBad.now },
+		VerifyIsolation:    func(context.Context, string) error { return nil },
+		EnsureUCentralImg:  func(context.Context, string, string) error { return nil },
+		ExpectedImageID:    func(context.Context, string) (string, error) { return "sha256:img", nil },
+		InspectUCentral:    func(context.Context, string) (*UCentralContainerState, error) { return &UCentralContainerState{Running: false}, nil },
+		StartUCentral:      func(context.Context, string) error { t.Fatal("must not start uCentral on invalid factory"); return nil },
+		EnrollStep: func(context.Context, ESTClientOptions, *PendingEnrollState) (*ESTEnrollmentResult, *PendingEnrollState, error) {
+			estCalls++
+			return nil, nil, errors.New("unexpected EST call")
+		},
+	}.withDefaults(), 0, nil)
+	if !done || estCalls != 0 {
+		t.Fatalf("expected permanent ENROLLMENT_BLOCKED with 0 EST calls, got done=%v estCalls=%d", done, estCalls)
+	}
+	raw, _ := os.ReadFile(fBad.cloudPath)
+	if !strings.Contains(string(raw), CloudStateEnrollmentBlocked) {
+		t.Fatalf("expected ENROLLMENT_BLOCKED in cloud state, got %s", string(raw))
+	}
+
+	// 4. Valid factory identity + expired operational cert -> lifecycle runs Birth EnrollStep once and starts uCentral.
+	fOk := newLifecycleFixture(t, true, true)
+	installGenCert(t, fOk, fOk.now.Add(-200*24*time.Hour), fOk.now.Add(-2*time.Hour))
+	enrollCalls := 0
+	startCalls := 0
+	clientCfgPath := filepath.Join(filepath.Dir(fOk.lockPath), "client-config.json")
+	_ = os.WriteFile(clientCfgPath, []byte(`{"cloud":{"url":"wss://ctrl.example.com:15002"}}`), 0o600)
+	cleanMarker := filepath.Join(filepath.Dir(fOk.lockPath), "client-config-clean.json")
+	done, _, _, stepErr := runLifecycleStep(context.Background(), LifecycleOptions{
+		BootContextPath:         fOk.bootCtxPath,
+		CloudStatePath:          fOk.cloudPath,
+		LocalStatePath:          fOk.localPath,
+		RebootRequiredPath:      fOk.rebootPath,
+		LifecycleLockPath:       fOk.lockPath,
+		AuthLockPath:            fOk.authLockPath,
+		UCentralAuthPath:        filepath.Join(filepath.Dir(fOk.lockPath), "ucentral-auth.json"),
+		ClientConfigPath:        clientCfgPath,
+		ClientConfigCleanMarker: cleanMarker,
+		JournalPath:             filepath.Join(filepath.Dir(fOk.lockPath), "operational-rotation.json"),
+		FactoryDir:              fOk.factoryDir,
+		DeviceCertsDir:          fOk.deviceDir,
+		HostConfigPath:          fOk.cfgPath,
+		HostEnvironment:         EnvProduction,
+		ReadBootID:              func() (string, error) { return "boot-123", nil },
+		Now:                     func() time.Time { return fOk.now },
+		VerifyIsolation:         func(context.Context, string) error { return nil },
+		EnsureUCentralImg:       func(context.Context, string, string) error { return nil },
+		ExpectedImageID:         func(context.Context, string) (string, error) { return "sha256:img", nil },
+		InspectUCentral: func(context.Context, string) (*UCentralContainerState, error) {
+			if startCalls == 0 {
+				return &UCentralContainerState{Running: false}, nil
+			}
+			return &UCentralContainerState{Running: true, ContainerID: "cid-new", Image: DefaultUCentralImage, ImageID: "sha256:img"}, nil
+		},
+		StartUCentral: func(context.Context, string) error { startCalls++; return nil },
+		EnrollStep: func(context.Context, ESTClientOptions, *PendingEnrollState) (*ESTEnrollmentResult, *PendingEnrollState, error) {
+			enrollCalls++
+			installGenCert(t, fOk, fOk.now.Add(-time.Hour), fOk.now.Add(2*365*24*time.Hour))
+			return &ESTEnrollmentResult{Mode: "enroll", Serial: fOk.serial}, nil, nil
+		},
+	}.withDefaults(), 0, nil)
+	if !done || stepErr != nil || enrollCalls != 1 || startCalls != 1 {
+		t.Fatalf("expected lifecycle Birth enrollment to recover expired cert (done=%v enroll=%d start=%d err=%v)", done, enrollCalls, startCalls, stepErr)
+	}
+}
+
+func TestRotationRespectsResetMidProbeAndMidResume(t *testing.T) {
+	// 1. Mid-probe transient outage, rejection, or pass after reset starts and deletes journal
+	//    must NOT recreate operational-rotation.json or emit a late lifecycle request.
+	for _, tc := range []struct {
+		name     string
+		probeErr error
+	}{
+		{name: "transient outage", probeErr: ErrTransientProbeOutage},
+		{name: "handshake rejection", probeErr: errors.New("certificate revoked")},
+		{name: "probe pass", probeErr: nil},
+	} {
+		t.Run("mid_rotate_"+tc.name, func(t *testing.T) {
+			f := newLifecycleFixture(t, true, true)
+			installGenCert(t, f, f.now.Add(-time.Hour), f.now.Add(180*24*time.Hour))
+			journalPath := filepath.Join(t.TempDir(), "operational-rotation.json")
+			rebootMarker := filepath.Join(t.TempDir(), "reboot-required")
+			reconcileCalls := 0
+			_, err := RotateOperationalCredentials(context.Background(), RenewalOptions{
+				FactoryDir:         f.factoryDir,
+				DeviceCertsDir:     f.deviceDir,
+				JournalPath:        journalPath,
+				LifecycleLockPath:  f.lockPath,
+				RebootRequiredPath: rebootMarker,
+				LiveBootID:         "boot-rst",
+				Now:                func() time.Time { return f.now },
+				ReenrollFn: func(context.Context, ESTClientOptions) (*ESTEnrollmentResult, error) {
+					installGenCert(t, f, f.now.Add(-time.Hour), f.now.Add(180*24*time.Hour))
+					return &ESTEnrollmentResult{Mode: "reenroll", Serial: f.serial}, nil
+				},
+				ProbeUCentral: func(context.Context, string) error {
+					_ = os.WriteFile(rebootMarker, []byte("factory-reset\n"), 0o600)
+					_ = os.Remove(journalPath)
+					return tc.probeErr
+				},
+				ProbeGuestReadiness: func(context.Context, string, string) error { return nil },
+				RequestLifecycle:    func(context.Context) { reconcileCalls++ },
+			})
+			if err == nil {
+				t.Fatal("expected error when reset started mid-probe")
+			}
+			if _, statErr := os.Stat(journalPath); !os.IsNotExist(statErr) {
+				t.Fatalf("expected operational-rotation.json NOT recreated after reset, got err=%v", statErr)
+			}
+			if reconcileCalls != 0 {
+				t.Fatalf("expected 0 late lifecycle calls after reset, got %d", reconcileCalls)
+			}
+		})
+	}
+
+	// 2. Resumed probe encountering reset mid-probe must NOT recreate operational-rotation.json.
+	f := newLifecycleFixture(t, true, true)
+	gen1 := installGenCert(t, f, f.now.Add(-time.Hour), f.now.Add(180*24*time.Hour))
+	gen2 := installGenCert(t, f, f.now.Add(-time.Hour), f.now.Add(180*24*time.Hour))
+	journalPath := filepath.Join(t.TempDir(), "operational-rotation.json")
+	rebootMarker := filepath.Join(t.TempDir(), "reboot-required")
+	_ = saveRotationJournal(journalPath, RotationJournal{
+		State:              JournalStateFilesInstalled,
+		Generation:         gen2,
+		PreviousGeneration: gen1,
+		Participants:       []string{"operational.pem", "operational.ca", "key.pem"},
+		ProbeBootID:        "boot-rst",
+	})
+	reconcileCalls := 0
+	_, err := ResumePendingRotationProbes(context.Background(), RenewalOptions{
+		DeviceCertsDir:     f.deviceDir,
+		JournalPath:        journalPath,
+		LifecycleLockPath:  f.lockPath,
+		RebootRequiredPath: rebootMarker,
+		LiveBootID:         "boot-rst",
+		Now:                func() time.Time { return f.now },
+		ProbeUCentral: func(context.Context, string) error {
+			_ = os.WriteFile(rebootMarker, []byte("factory-reset\n"), 0o600)
+			_ = os.Remove(journalPath)
+			return nil
+		},
+		ProbeGuestReadiness: func(context.Context, string, string) error { return nil },
+		RequestLifecycle:    func(context.Context) { reconcileCalls++ },
+	})
+	if err == nil || reconcileCalls != 0 {
+		t.Fatalf("expected resume aborted on reset with 0 lifecycle calls, got calls=%d err=%v", reconcileCalls, err)
+	}
+	if _, statErr := os.Stat(journalPath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected operational-rotation.json NOT recreated after resumed probe reset, got err=%v", statErr)
+	}
+}
+
+func TestReenrollPost202DeadlinePersistFailureDistinctFromPending(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("skipping chmod read-only test as root")
+	}
+	f := newLifecycleFixture(t, true, true)
+	installGenCert(t, f, f.now.Add(-time.Hour), f.now.Add(180*24*time.Hour))
+	pendingDir := filepath.Join(t.TempDir(), "pending")
+	if err := os.MkdirAll(pendingDir, 0o700); err != nil {
+		t.Fatalf("mkdir pendingDir: %v", err)
+	}
+	defer func() { _ = os.Chmod(pendingDir, 0o700) }()
+	pendingPath := filepath.Join(pendingDir, PendingReenrollFileName)
+	rebootMarker := filepath.Join(t.TempDir(), "reboot-required")
+
+	var firstCSR string
+	var callNum int
+	mux := http.NewServeMux()
+	mux.HandleFunc("/.well-known/est/cacerts", func(w http.ResponseWriter, r *http.Request) {
+		der, _ := EncodePKCS7CertsOnly([]*x509.Certificate{f.intCA.Cert})
+		w.Header().Set("Content-Type", "application/pkcs7-mime; smime-type=certs-only")
+		_, _ = w.Write([]byte(base64.StdEncoding.EncodeToString(der)))
+	})
+	mux.HandleFunc("/.well-known/est/simplereenroll", func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		callNum++
+		if callNum == 1 {
+			firstCSR = string(body)
+			// Initial pre-submit key/CSR save succeeded; fail the post-202 deadline write.
+			_ = os.Chmod(pendingDir, 0o500)
+			w.Header().Set("Retry-After", "600")
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		if string(body) != firstCSR {
+			http.Error(w, "CSR changed across recovery", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Retry-After", "600")
+		w.WriteHeader(http.StatusAccepted)
+	})
+	srv := httptest.NewUnstartedServer(mux)
+	clientPool := x509.NewCertPool()
+	clientPool.AppendCertsFromPEM(f.rootCA.PEM)
+	srv.TLS = &tls.Config{ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: clientPool}
+	srv.StartTLS()
+	defer srv.Close()
+
+	serverPool := x509.NewCertPool()
+	serverPool.AddCert(srv.Certificate())
+
+	estOpts := ESTClientOptions{
+		ESTURL:          srv.URL + "/.well-known/est",
+		FactoryDir:      f.factoryDir,
+		DeviceCertsDir:  f.deviceDir,
+		HostEnvironment: EnvProduction,
+		SkipEgressCheck: true,
+		ExtraRootCAs:    serverPool,
+		Now:             func() time.Time { return f.now },
+	}
+	_, err := reenrollOperationalDurable(context.Background(), estOpts, pendingPath, f.lockPath, rebootMarker)
+	var persistErr *PendingReenrollPersistError
+	var pendingErr *ESTPendingError
+	if !errors.As(err, &persistErr) {
+		t.Fatalf("expected *PendingReenrollPersistError, got %T: %v", err, err)
+	}
+	if errors.As(err, &pendingErr) {
+		t.Fatalf("post-202 persist failure must NOT match *ESTPendingError: %v", err)
+	}
+	if strings.Contains(err.Error(), "PRIVATE KEY") {
+		t.Fatalf("error must not expose private key material: %v", err)
+	}
+
+	// Restore directory permissions; original key/CSR must still be intact and reused on next run.
+	_ = os.Chmod(pendingDir, 0o700)
+	saved, loadErr := loadPendingEnrollState(pendingPath)
+	if loadErr != nil || len(saved.PrivateKeyPEM) == 0 || string(saved.CSRB64) != firstCSR {
+		t.Fatalf("expected original key/CSR preserved after failed deadline write, got err=%v saved=%+v", loadErr, saved)
+	}
+	_, err = reenrollOperationalDurable(context.Background(), estOpts, pendingPath, f.lockPath, rebootMarker)
+	if !errors.As(err, &pendingErr) {
+		t.Fatalf("expected normal *ESTPendingError once persistence succeeds, got %v", err)
+	}
+	if callNum != 2 {
+		t.Fatalf("expected 2 EST calls with identical CSR, got %d", callNum)
+	}
 }

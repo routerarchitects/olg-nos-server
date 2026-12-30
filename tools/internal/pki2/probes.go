@@ -16,16 +16,18 @@ import (
 )
 
 const (
-	DefaultUCentralProbeTimeout = 30 * time.Second
-	DefaultVyOSDomainName       = "vyos-router"
-	DefaultGuestCertPath        = "/etc/rtty/cert.pem"
-	DefaultGuestKeyPath         = "/etc/rtty/key.pem"
+	DefaultUCentralProbeTimeout        = 30 * time.Second
+	DefaultUCentralStabilizationWindow = 3 * time.Second
+	DefaultVyOSDomainName              = "vyos-router"
+	DefaultGuestCertPath               = "/etc/rtty/cert.pem"
+	DefaultGuestKeyPath                = "/etc/rtty/key.pem"
 )
 
 // UCentralProbeDeps allows deterministic unit testing of ProbeUCentralActivation.
 type UCentralProbeDeps struct {
 	Timeout                time.Duration
 	PollInterval           time.Duration
+	StabilizationWindow    time.Duration
 	DeviceCertsDir         string
 	UCentralAuthPath       string
 	ResumeFromExistingAuth bool
@@ -33,6 +35,7 @@ type UCentralProbeDeps struct {
 	Sleep                  func(context.Context, time.Duration) error
 	RequestLifecycle       func(ctx context.Context)
 	ReadAuthRecord         func(path string) (*UCentralAuthRecord, error)
+	IsContainerRunning     func(ctx context.Context, containerID string) (bool, error)
 	ReadLogs               func(ctx context.Context, containerID, sinceRFC3339 string) (string, error)
 }
 
@@ -42,6 +45,9 @@ func (d UCentralProbeDeps) withDefaults() UCentralProbeDeps {
 	}
 	if d.PollInterval <= 0 {
 		d.PollInterval = 500 * time.Millisecond
+	}
+	if d.StabilizationWindow <= 0 {
+		d.StabilizationWindow = DefaultUCentralStabilizationWindow
 	}
 	if strings.TrimSpace(d.DeviceCertsDir) == "" {
 		d.DeviceCertsDir = DefaultDeviceCertsDir
@@ -60,6 +66,9 @@ func (d UCentralProbeDeps) withDefaults() UCentralProbeDeps {
 	}
 	if d.ReadAuthRecord == nil {
 		d.ReadAuthRecord = loadUCentralAuthRecord
+	}
+	if d.IsContainerRunning == nil {
+		d.IsContainerRunning = defaultIsDockerContainerRunning
 	}
 	if d.ReadLogs == nil {
 		d.ReadLogs = defaultReadDockerContainerLogs
@@ -88,8 +97,9 @@ func DefaultResumeProbeUCentral(ctx context.Context, deviceCertsDir, generation 
 }
 
 // ProbeUCentralActivation requests lifecycle reconciliation (never restarting Docker directly)
-// and polls until ucentral-auth.json reflects the newly installed credential generation AND
-// ucentral-client confirms WebSocket connection.
+// and polls until ucentral-auth.json reflects the newly installed credential generation, the
+// authorized container is currently running, and the WebSocket session remains connected past
+// StabilizationWindow without an immediate session-end or handshake rejection.
 // Returns ErrTransientProbeOutage when authorization/connection times out without a handshake
 // rejection so validly enrolled credentials are NOT rolled back during network outages.
 func ProbeUCentralActivation(ctx context.Context, generation string, deps UCentralProbeDeps) error {
@@ -99,20 +109,26 @@ func ProbeUCentralActivation(ctx context.Context, generation string, deps UCentr
 		return fmt.Errorf("%w: unable to compute active operational fingerprint in %q for generation %q", ErrTransientProbeOutage, deps.DeviceCertsDir, generation)
 	}
 	probeStartAt := deps.Now().UTC().Format(time.RFC3339Nano)
+	requestedLifecycle := false
 	needLifecycle := true
 	if deps.ResumeFromExistingAuth {
 		if authRec, authErr := deps.ReadAuthRecord(deps.UCentralAuthPath); authErr == nil && authRec != nil &&
 			authRec.CredentialFingerprint == expectedFP &&
 			authRec.CredentialGeneration == expectedGen &&
 			strings.TrimSpace(authRec.ContainerID) != "" {
-			needLifecycle = false
+			if running, rErr := deps.IsContainerRunning(ctx, strings.TrimSpace(authRec.ContainerID)); rErr == nil && running {
+				needLifecycle = false
+			}
 		}
 	}
 	if needLifecycle {
 		// Strictly delegate container stop/start/authorization to olg-pki2.service.
 		deps.RequestLifecycle(ctx)
+		requestedLifecycle = true
 	}
 
+	var connectedSince time.Time
+	var connectedCID string
 	deadline := deps.Now().Add(deps.Timeout)
 	for {
 		authRec, authErr := deps.ReadAuthRecord(deps.UCentralAuthPath)
@@ -120,29 +136,43 @@ func ProbeUCentralActivation(ctx context.Context, generation string, deps UCentr
 			authRec.CredentialFingerprint == expectedFP &&
 			authRec.CredentialGeneration == expectedGen &&
 			strings.TrimSpace(authRec.ContainerID) != "" {
-			since := probeStartAt
-			if deps.ResumeFromExistingAuth && strings.TrimSpace(authRec.UpdatedAt) != "" {
-				since = strings.TrimSpace(authRec.UpdatedAt)
-			}
-			logs, lErr := deps.ReadLogs(ctx, strings.TrimSpace(authRec.ContainerID), since)
-			if lErr == nil {
-				_, lastState := scanUCentralWSStatus(strings.NewReader(logs))
-				if deps.ResumeFromExistingAuth {
-					if strings.EqualFold(lastState, "connected") {
-						return nil
-					}
-					if rej := detectMTLSHandshakeRejection(logs); rej != "" {
+			cid := strings.TrimSpace(authRec.ContainerID)
+			running, rErr := deps.IsContainerRunning(ctx, cid)
+			if rErr != nil || !running {
+				connectedSince = time.Time{}
+				connectedCID = ""
+				if deps.ResumeFromExistingAuth && !requestedLifecycle {
+					deps.RequestLifecycle(ctx)
+					requestedLifecycle = true
+				}
+			} else {
+				since := probeStartAt
+				if deps.ResumeFromExistingAuth && strings.TrimSpace(authRec.UpdatedAt) != "" {
+					since = strings.TrimSpace(authRec.UpdatedAt)
+				}
+				logs, lErr := deps.ReadLogs(ctx, cid, since)
+				if lErr == nil {
+					liveConnected, rej := evaluateUCentralProbeLogs(logs)
+					if rej != "" {
 						return fmt.Errorf("uCentral mTLS handshake/auth rejected for generation %q: %s", generation, rej)
 					}
-				} else {
-					if rej := detectMTLSHandshakeRejection(logs); rej != "" {
-						return fmt.Errorf("uCentral mTLS handshake/auth rejected for generation %q: %s", generation, rej)
-					}
-					if strings.EqualFold(lastState, "connected") {
-						return nil
+					if liveConnected {
+						now := deps.Now()
+						if connectedCID != cid || connectedSince.IsZero() {
+							connectedCID = cid
+							connectedSince = now
+						} else if now.Sub(connectedSince) >= deps.StabilizationWindow {
+							return nil
+						}
+					} else {
+						connectedSince = time.Time{}
+						connectedCID = ""
 					}
 				}
 			}
+		} else {
+			connectedSince = time.Time{}
+			connectedCID = ""
 		}
 		if !deps.Now().Before(deadline) {
 			return fmt.Errorf("%w: lifecycle did not authorize and connect ucentral-client for generation %q within %s", ErrTransientProbeOutage, generation, deps.Timeout)
@@ -151,6 +181,23 @@ func ProbeUCentralActivation(ctx context.Context, generation string, deps UCentr
 			return fmt.Errorf("%w: probe interrupted for generation %q: %v", ErrTransientProbeOutage, generation, err)
 		}
 	}
+}
+
+func defaultIsDockerContainerRunning(ctx context.Context, containerID string) (bool, error) {
+	iCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(iCtx, "docker", "inspect", "--format", "{{.State.Running}}", containerID).Output()
+	if err != nil {
+		return false, err
+	}
+	return strings.TrimSpace(string(out)) == "true", nil
+}
+
+func isWSLifecycleErrorLine(line string) bool {
+	if strings.Contains(line, "ws: dial failed:") {
+		return true
+	}
+	return strings.Contains(line, "ws: session ") && strings.Contains(line, " ended:")
 }
 
 func defaultReadDockerContainerLogs(ctx context.Context, containerID, sinceRFC3339 string) (string, error) {
@@ -168,18 +215,46 @@ func defaultReadDockerContainerLogs(ctx context.Context, containerID, sinceRFC33
 	return string(out), nil
 }
 
-func detectMTLSHandshakeRejection(logs string) string {
-	lower := strings.ToLower(logs)
+// evaluateUCentralProbeLogs is the single decision path shared by both initial and resumed
+// Probe 1 checks. It inspects only WebSocket lifecycle lines and tracks only the latest
+// attempt so an old rejection or unrelated container log line cannot veto a later healthy session.
+func evaluateUCentralProbeLogs(logs string) (liveConnected bool, rejection string) {
+	lastState := ""
+	sessionEnded := false
+	latestRejection := ""
+	for _, line := range strings.Split(logs, "\n") {
+		if idx := strings.Index(line, "[WS STATE] Changed to:"); idx >= 0 {
+			state := strings.TrimSpace(line[idx+len("[WS STATE] Changed to:"):])
+			lastState = state
+			if strings.EqualFold(state, "connected") {
+				sessionEnded = false
+				latestRejection = ""
+			}
+			continue
+		}
+		if isWSLifecycleErrorLine(line) {
+			if strings.Contains(line, "ws: session ") && strings.Contains(line, " ended:") {
+				sessionEnded = true
+			}
+			if rej := detectMTLSHandshakeRejection(line); rej != "" {
+				latestRejection = rej
+			}
+		}
+	}
+	return strings.EqualFold(lastState, "connected") && !sessionEnded, latestRejection
+}
+
+func detectMTLSHandshakeRejection(line string) string {
+	lower := strings.ToLower(line)
 	for _, marker := range []string{
 		"bad certificate",
 		"certificate revoked",
-		"unknown ca",
+		"unknown certificate",
 		"certificate expired",
+		"unknown ca",
+		"x509:",
 		"handshake failure",
 		"remote error: tls:",
-		"unauthorized",
-		"status 401",
-		"status 403",
 	} {
 		if strings.Contains(lower, marker) {
 			return marker
@@ -208,16 +283,17 @@ func (d GuestProbeDeps) withDefaults() GuestProbeDeps {
 // Because VyOS mounts the host's /etc/olg/device-certs directly via virtiofs (and /etc/rtty
 // points to it) without qemu-guest-agent installed in VyOS, Probe 2 validates credential
 // readiness on the host side: active generation symlink, readable regular files
-// (operational.pem, operational.ca, key.pem), host keypair match, and cert.pem/ca.pem
-// symlink consistency when present.
+// (operational.pem, operational.ca, key.pem), host keypair match, and required RTTY
+// consumer aliases (cert.pem, ca.pem, key.pem) resolving to the active generation.
 func DefaultProbeGuestReadiness(_ context.Context, _, deviceCertsDir, generation, certPath string) error {
 	return ProbeHostCredentialReadiness(deviceCertsDir, generation, certPath)
 }
 
 // ProbeHostCredentialReadiness verifies that the active host credential directory shared into
 // VyOS via virtiofs points to the expected generation, contains readable operational.pem,
-// operational.ca, and key.pem files, passes public/private keypair correspondence, and keeps
-// RTTY compatibility symlinks (cert.pem, ca.pem) aligned when present.
+// operational.ca, and key.pem files, passes public/private keypair correspondence, and requires
+// all RTTY consumer aliases (cert.pem, ca.pem, key.pem) to exist, resolve to the active
+// generation (no missing, dangling, or stale aliases), and match the active certificate and CA.
 func ProbeHostCredentialReadiness(deviceCertsDir, generation, certPath string) error {
 	if strings.TrimSpace(deviceCertsDir) == "" {
 		deviceCertsDir = DefaultDeviceCertsDir
@@ -245,7 +321,8 @@ func ProbeHostCredentialReadiness(deviceCertsDir, generation, certPath string) e
 	if err != nil {
 		return fmt.Errorf("read host operational cert %q: %w", certPath, err)
 	}
-	if _, err := os.ReadFile(caPath); err != nil {
+	caBytes, err := os.ReadFile(caPath)
+	if err != nil {
 		return fmt.Errorf("read host operational CA %q: %w", caPath, err)
 	}
 	leaf, _, err := LoadCertificateFile(certPath)
@@ -259,24 +336,56 @@ func ProbeHostCredentialReadiness(deviceCertsDir, generation, certPath string) e
 	if err := VerifyKeyPairMatch(leaf, privKey); err != nil {
 		return fmt.Errorf("host operational keypair mismatch for generation %q: %w", generation, err)
 	}
-	expectedSum := sha256.Sum256(certBytes)
-	expectedSHA := hex.EncodeToString(expectedSum[:])
 
-	rttyCertPath := filepath.Join(deviceCertsDir, "cert.pem")
-	if rttyCertBytes, rErr := os.ReadFile(rttyCertPath); rErr == nil {
-		rttySum := sha256.Sum256(rttyCertBytes)
-		if rttySHA := hex.EncodeToString(rttySum[:]); rttySHA != expectedSHA {
-			return fmt.Errorf("rtty cert.pem SHA-256 mismatch for generation %q (cert.pem=%q operational.pem=%q)", generation, rttySHA, expectedSHA)
-		}
-	} else if !os.IsNotExist(rErr) {
-		return fmt.Errorf("read rtty cert symlink %q: %w", rttyCertPath, rErr)
+	expectedCertSHA := sha256Hex(certBytes)
+	expectedCASHA := sha256Hex(caBytes)
+
+	// Verify RTTY consumer aliases are present, non-dangling, resolve to the active generation,
+	// and match the active certificate and CA bytes.
+	aliases := []struct {
+		name        string
+		targetFile  string
+		expectedSHA string
+	}{
+		{name: "cert.pem", targetFile: "operational.pem", expectedSHA: expectedCertSHA},
+		{name: "ca.pem", targetFile: "operational.ca", expectedSHA: expectedCASHA},
+		{name: "key.pem", targetFile: "key.pem"},
 	}
-
-	rttyCAPath := filepath.Join(deviceCertsDir, "ca.pem")
-	if _, rErr := os.ReadFile(rttyCAPath); rErr != nil && !os.IsNotExist(rErr) {
-		return fmt.Errorf("read rtty ca symlink %q: %w", rttyCAPath, rErr)
+	for _, a := range aliases {
+		aliasPath := filepath.Join(deviceCertsDir, a.name)
+		resolved, rErr := filepath.EvalSymlinks(aliasPath)
+		if rErr != nil {
+			return fmt.Errorf("rtty alias %q missing or dangling: %w", aliasPath, rErr)
+		}
+		info, sErr := os.Stat(resolved)
+		if sErr != nil || !info.Mode().IsRegular() {
+			return fmt.Errorf("rtty alias %q does not resolve to a readable regular file", aliasPath)
+		}
+		if strings.TrimSpace(generation) != "" {
+			wantPath, wErr := filepath.EvalSymlinks(filepath.Join(deviceCertsDir, "generations", generation, a.targetFile))
+			if wErr != nil {
+				return fmt.Errorf("active generation file %q unavailable: %w", a.targetFile, wErr)
+			}
+			if resolved != wantPath {
+				return fmt.Errorf("rtty alias %q resolves to %q, want active generation file %q", aliasPath, resolved, wantPath)
+			}
+		}
+		if a.expectedSHA != "" {
+			gotBytes, readErr := os.ReadFile(resolved)
+			if readErr != nil {
+				return fmt.Errorf("read rtty alias %q: %w", aliasPath, readErr)
+			}
+			if gotSHA := sha256Hex(gotBytes); gotSHA != a.expectedSHA {
+				return fmt.Errorf("rtty %s SHA-256 mismatch for generation %q (%s=%q %s=%q)", a.name, generation, a.name, gotSHA, a.targetFile, a.expectedSHA)
+			}
+		}
 	}
 	return nil
+}
+
+func sha256Hex(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
 }
 
 // ProbeGuestCredentialReadiness verifies host keypair correspondence and confirms via QEMU
