@@ -34,6 +34,7 @@ const (
 	DefaultDockerCacheDir     = "/opt/olg/docker-cache"
 	DefaultUCentralImage      = "ucentral-client:latest"
 	PendingEnrollFileName     = "pending-enroll.json"
+	PendingReenrollFileName   = "pending-reenroll.json"
 )
 
 const (
@@ -414,8 +415,9 @@ func runLifecycleStep(ctx context.Context, opts LifecycleOptions, failureAttempt
 	}
 
 	// Reconcile any interrupted credential rotation BEFORE authorizing or starting ucentral-client.
+	// Pass bootCtx.BootID so an active same-boot rotation probe is authorized rather than rolled back.
 	journalPath := firstNonEmpty(opts.JournalPath, DefaultJournalPath)
-	if _, recErr := RecoverPendingRotation(journalPath, deviceDir, now); recErr != nil {
+	if _, recErr := recoverPendingRotationForBoot(journalPath, deviceDir, bootCtx.BootID, now); recErr != nil {
 		_ = os.Remove(opts.UCentralAuthPath)
 		reason := fmt.Sprintf("ROTATION_RECOVERY_FAILED: %v", recErr)
 		_ = writeCloudState(opts.CloudStatePath, CloudStateRecord{

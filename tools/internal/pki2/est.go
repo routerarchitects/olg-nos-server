@@ -53,7 +53,11 @@ type ESTClientOptions struct {
 	ExtraRootCAs    *x509.CertPool
 	// BeforeActivate, when set, is invoked after staging and fsyncing the new generation directory
 	// and strictly BEFORE switching the `current` symlink. Returning an error aborts activation.
-	BeforeActivate  func(serial, newGen string) error
+	BeforeActivate func(serial, newGen string) error
+	// ActivateFn, when set, wraps the symlink switch + directory fsync (`installFn`) so callers
+	// can hold a single lock across reset/generation checks, PREPARED write, installFn(), and
+	// FILES_INSTALLED write.
+	ActivateFn func(serial, newGen string, installFn func() error) error
 }
 
 // ESTEnrollmentResult summarizes completed EST enrollment or re-enrollment.
@@ -404,7 +408,13 @@ func runESTEnrollment(ctx context.Context, opts ESTClientOptions, isReenroll boo
 			return opts.BeforeActivate(serial, newGen)
 		}
 	}
-	opPEMPath, opCAPath, keyPEMPath, err := installOperationalCredentialsWithHook(opts.DeviceCertsDir, leaf, intermediates, opKeyPEM, beforeActivate)
+	var activateFn func(newGen string, installFn func() error) error
+	if opts.ActivateFn != nil {
+		activateFn = func(newGen string, installFn func() error) error {
+			return opts.ActivateFn(serial, newGen, installFn)
+		}
+	}
+	opPEMPath, opCAPath, keyPEMPath, err := installOperationalCredentialsWithActivate(opts.DeviceCertsDir, leaf, intermediates, opKeyPEM, beforeActivate, activateFn)
 	if err != nil {
 		return nil, err
 	}
@@ -782,6 +792,17 @@ func installOperationalCredentialsWithHook(
 	keyPEM []byte,
 	beforeActivate func(newGen string) error,
 ) (string, string, string, error) {
+	return installOperationalCredentialsWithActivate(dir, leaf, intermediates, keyPEM, beforeActivate, nil)
+}
+
+func installOperationalCredentialsWithActivate(
+	dir string,
+	leaf *x509.Certificate,
+	intermediates []*x509.Certificate,
+	keyPEM []byte,
+	beforeActivate func(newGen string) error,
+	activateFn func(newGen string, installFn func() error) error,
+) (string, string, string, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", "", "", fmt.Errorf("est: mkdir %q: %w", dir, err)
 	}
@@ -837,7 +858,9 @@ func installOperationalCredentialsWithHook(
 	}
 
 	// Persist transaction journal (PREPARED) strictly BEFORE switching the active `current` symlink.
-	if beforeActivate != nil {
+	// Skip when activateFn is provided because activateFn owns the single lock covering
+	// PREPARED write, symlink switch, directory fsync, and FILES_INSTALLED write.
+	if activateFn == nil && beforeActivate != nil {
 		if err := beforeActivate(genName); err != nil {
 			return "", "", "", fmt.Errorf("est: pre-activation hook failed for generation %q: %w", genName, err)
 		}
@@ -845,32 +868,38 @@ func installOperationalCredentialsWithHook(
 
 	// Atomically switch the `current` symlink so operational.pem, operational.ca, and key.pem
 	// transition together as a single generation.
-	if err := replaceSymlink(filepath.Join("generations", genName), filepath.Join(dir, "current")); err != nil {
-		return "", "", "", err
-	}
-
 	opPEMPath := filepath.Join(dir, "operational.pem")
 	opCAPath := filepath.Join(dir, "operational.ca")
 	keyPEMPath := filepath.Join(dir, "key.pem")
-	for _, link := range []struct {
-		name   string
-		target string
-	}{
-		{name: "operational.pem", target: filepath.Join("current", "operational.pem")},
-		{name: "operational.ca", target: filepath.Join("current", "operational.ca")},
-		{name: "key.pem", target: filepath.Join("current", "key.pem")},
-		{name: "cert.pem", target: filepath.Join("current", "operational.pem")},
-		{name: "ca.pem", target: filepath.Join("current", "operational.ca")},
-	} {
-		linkPath := filepath.Join(dir, link.name)
-		if existing, err := os.Readlink(linkPath); err == nil && existing == link.target {
-			continue
+	doSwitch := func() error {
+		if err := replaceSymlink(filepath.Join("generations", genName), filepath.Join(dir, "current")); err != nil {
+			return err
 		}
-		if err := replaceSymlink(link.target, linkPath); err != nil {
-			return "", "", "", err
+		for _, link := range []struct {
+			name   string
+			target string
+		}{
+			{name: "operational.pem", target: filepath.Join("current", "operational.pem")},
+			{name: "operational.ca", target: filepath.Join("current", "operational.ca")},
+			{name: "key.pem", target: filepath.Join("current", "key.pem")},
+			{name: "cert.pem", target: filepath.Join("current", "operational.pem")},
+			{name: "ca.pem", target: filepath.Join("current", "operational.ca")},
+		} {
+			linkPath := filepath.Join(dir, link.name)
+			if existing, err := os.Readlink(linkPath); err == nil && existing == link.target {
+				continue
+			}
+			if err := replaceSymlink(link.target, linkPath); err != nil {
+				return err
+			}
 		}
+		return syncDir(dir)
 	}
-	if err := syncDir(dir); err != nil {
+	if activateFn != nil {
+		if err := activateFn(genName, doSwitch); err != nil {
+			return "", "", "", fmt.Errorf("est: activation hook failed for generation %q: %w", genName, err)
+		}
+	} else if err := doSwitch(); err != nil {
 		return "", "", "", err
 	}
 	return opPEMPath, opCAPath, keyPEMPath, nil
@@ -936,7 +965,7 @@ func writeAtomicFile(path string, data []byte, mode os.FileMode) error {
 		return fmt.Errorf("est: rename to %q: %w", path, err)
 	}
 	cleanup = false
-	return nil
+	return syncDir(filepath.Dir(path))
 }
 
 func replaceSymlink(target, linkPath string) error {

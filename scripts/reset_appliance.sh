@@ -54,6 +54,17 @@ fi
 # 3. Quiesce credential-consuming services before deleting operational state.
 if [ -z "$TARGET_ROOT" ]; then
   if command -v systemctl >/dev/null 2>&1; then
+    # Stop the renewal monitor timer first (without disabling it so normal scheduling resumes
+    # after reboot), then stop any active monitor run so it cannot recreate journals, pending
+    # keys/CSRs, or credentials during cleanup or emit a late lifecycle request.
+    if ! systemctl stop olg-pki-monitor.timer >/dev/null 2>&1 || systemctl is-active --quiet olg-pki-monitor.timer 2>/dev/null; then
+      log_error "Failed to stop olg-pki-monitor.timer; aborting reset without deleting operational state."
+      exit 1
+    fi
+    if ! systemctl stop olg-pki-monitor.service >/dev/null 2>&1 || systemctl is-active --quiet olg-pki-monitor.service 2>/dev/null; then
+      log_error "Failed to stop olg-pki-monitor.service; aborting reset without deleting operational state."
+      exit 1
+    fi
     if ! systemctl stop olg-pki2-discovery >/dev/null 2>&1 || systemctl is-active --quiet olg-pki2-discovery 2>/dev/null; then
       log_error "Failed to stop olg-pki2-discovery; aborting reset without deleting operational state."
       exit 1
@@ -121,13 +132,20 @@ if [ -z "$TARGET_ROOT" ]; then
 fi
 
 # 4. Clear mutable operational state while preserving /etc/olg/factory and /usr/share/olg/pki2.
-rm -rf "${FS_ROOT}/etc/olg/device-certs"/*
+if [ -d "${FS_ROOT}/etc/olg/device-certs" ]; then
+  # Include hidden temp files (e.g. .est-tmp-* left by interrupted atomic writes).
+  if ! find "${FS_ROOT}/etc/olg/device-certs" -mindepth 1 -maxdepth 1 -exec rm -rf {} +; then
+    log_error "Failed to clear operational credentials directory ${FS_ROOT}/etc/olg/device-certs."
+    exit 1
+  fi
+fi
 rm -rf "${FS_ROOT}/etc/olg/client"/*
 rm -f  "${FS_ROOT}/etc/olg/discovery.state.json"
 rm -f  "${FS_ROOT}/run/olg/discovery.state.json"
 rm -f  "${FS_ROOT}/run/olg/discovery-pending.json"
 rm -f  "${FS_ROOT}/run/olg/client-config-clean.json"
 rm -f  "${FS_ROOT}/etc/olg/credential-generation.json"
+rm -f  "${FS_ROOT}/etc/olg/operational-rotation.json" "${FS_ROOT}/etc/olg/operational-rotation.json.legacy."*
 rm -f  "${FS_ROOT}/etc/ucentral/interface_map.json"
 rm -f  "${FS_ROOT}/run/olg/factory-verification.json"
 rm -f  "${FS_ROOT}/run/olg/boot-pki2-context.json"

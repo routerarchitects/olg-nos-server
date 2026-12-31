@@ -78,6 +78,7 @@ CLIENT_DIR="$ETC_OLG_DIR/client"
 GUEST_SECRETS_DIR="$ETC_OLG_DIR/guest-secrets"
 DEVICE_CERTS_DIR="$ETC_OLG_DIR/device-certs"
 JOURNAL_FILE="$ETC_OLG_DIR/credential-generation.json"
+OP_ROTATION_JOURNAL_FILE="${OP_ROTATION_JOURNAL_FILE:-$ETC_OLG_DIR/operational-rotation.json}"
 HARDWARE_PROFILE="$ETC_OLG_DIR/hardware-profile.json"
 
 # CLI Defaults
@@ -628,6 +629,55 @@ if [ ! -f "$JOURNAL_FILE" ]; then
     > "$JOURNAL_FILE"
   chmod 0600 "$JOURNAL_FILE" 2>/dev/null || true
 else
+  SKIP_LOCAL_JOURNAL_AUDIT="false"
+  IS_LEGACY_OP_JOURNAL=$(jq -r '
+    if type == "object" and (
+      (.state == "ROLLBACK_COMPLETED") or
+      ((.participants // []) | any(. == "operational.pem" or . == "operational.ca" or . == "key.pem"))
+    ) then "true" else "false" end
+  ' "$JOURNAL_FILE" 2>/dev/null || echo "false")
+  if [ "$IS_LEGACY_OP_JOURNAL" = "true" ]; then
+    log_warn "Legacy Operational rotation journal detected at $JOURNAL_FILE; separating from local JWT/NATS journal."
+    MIGRATED_OK=false
+    if [ ! -e "$OP_ROTATION_JOURNAL_FILE" ]; then
+      if mkdir -p "$(dirname "$OP_ROTATION_JOURNAL_FILE")" && \
+         cp -f --preserve=mode,ownership,timestamps "$JOURNAL_FILE" "${OP_ROTATION_JOURNAL_FILE}.tmp" && \
+         chmod 0600 "${OP_ROTATION_JOURNAL_FILE}.tmp" && \
+         mv -f "${OP_ROTATION_JOURNAL_FILE}.tmp" "$OP_ROTATION_JOURNAL_FILE"; then
+        MIGRATED_OK=true
+        log_info "Migrated legacy Operational rotation journal to $OP_ROTATION_JOURNAL_FILE (recovery owned by olg-pki2.service)."
+      else
+        rm -f "${OP_ROTATION_JOURNAL_FILE}.tmp" 2>/dev/null || true
+        log_error "Failed to migrate legacy Operational journal to $OP_ROTATION_JOURNAL_FILE; preserving $JOURNAL_FILE and continuing local boot."
+      fi
+    else
+      LEGACY_BACKUP="${OP_ROTATION_JOURNAL_FILE}.legacy.$(date +%s)"
+      if cp -f --preserve=mode,ownership,timestamps "$JOURNAL_FILE" "$LEGACY_BACKUP"; then
+        chmod 0600 "$LEGACY_BACKUP" 2>/dev/null || true
+        MIGRATED_OK=true
+        log_warn "$OP_ROTATION_JOURNAL_FILE already exists; preserved legacy record at $LEGACY_BACKUP."
+      else
+        log_error "Failed to preserve legacy Operational journal at $LEGACY_BACKUP; keeping $JOURNAL_FILE and continuing local boot."
+      fi
+    fi
+    if [ "$MIGRATED_OK" = "true" ]; then
+      if jq -n --arg ts "$(date -u +"%Y-%m-%dT%H:%M:%SZ")" \
+           '{generation: 1, previous_generation: 0, state: "COMMITTED", participants: [], updated_at: $ts}' \
+           > "${JOURNAL_FILE}.tmp" && \
+         chmod 0600 "${JOURNAL_FILE}.tmp" && \
+         mv -f "${JOURNAL_FILE}.tmp" "$JOURNAL_FILE"; then
+        log_info "Re-initialized local JWT/NATS journal at $JOURNAL_FILE (state: COMMITTED) [OK]."
+      else
+        rm -f "${JOURNAL_FILE}.tmp" 2>/dev/null || true
+        log_error "Failed to re-initialize local JWT/NATS journal at $JOURNAL_FILE; skipping legacy audit so local boot continues."
+        SKIP_LOCAL_JOURNAL_AUDIT="true"
+      fi
+    else
+      SKIP_LOCAL_JOURNAL_AUDIT="true"
+    fi
+  fi
+
+  if [ "$SKIP_LOCAL_JOURNAL_AUDIT" != "true" ]; then
   JOURNAL_STATE=$(jq -r '.state // "UNKNOWN"' "$JOURNAL_FILE" 2>/dev/null || echo "CORRUPT")
   case "$JOURNAL_STATE" in
     "COMMITTED")
@@ -716,6 +766,7 @@ else
       exit 1
       ;;
   esac
+  fi
 fi
 
 # ------------------------------------------------------------------------------

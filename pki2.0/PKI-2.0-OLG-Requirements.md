@@ -30,8 +30,8 @@ Implementing **PKI 2.0** brings dynamic zero-touch cloud onboarding, cryptograph
 ## 2. Upstream OpenWiFi PKI 2.0 Reference Context
 
 Based on the source-code analysis of `wlan-ap/feeds/tip/` documented in `PKI-2.0-OpenLAN-Design.md`, PKI 2.0 establishes a decoupled, two-certificate architecture:
-1. **Birth Certificate (`cert.pem`, `key.pem`):** Injected at the factory, valid for 10–20 years. Subject CN matches the hardware serial number. Used exclusively to authenticate to the EST server during `simpleenroll`.
-2. **Operational Certificate (`operational.pem`, `operational.ca`):** Issued dynamically post-boot via RFC 7030 EST. Valid for 1–5 years (production) or 30–90 days (demo). Reused for daily cloud WebSocket mTLS (`ucentral-client`), remote terminal console (`rtty`), and CDS queries.
+1. **Birth Certificate (`cert.pem`, `key.pem`):** Injected at the factory, valid for a minimum of 10 years (`3,650 days`, no upper bound). Subject CN matches the hardware serial number. Used exclusively to authenticate to the EST server during `simpleenroll`.
+2. **Operational Certificate (`operational.pem`, `operational.ca`):** Issued dynamically post-boot via RFC 7030 EST. No issued lifetime-range restriction (must satisfy `NotBefore <= now < NotAfter`). Reused for daily cloud WebSocket mTLS (`ucentral-client`), remote terminal console (`rtty`), and CDS queries.
 3. **Cloud Discovery Engine:** Prioritizes DHCP Option 138/224, fallback to flash gateway, standard local FQDN (`openwifi.wlan.local`), and global Cloud Discovery Service (CDS) REST lookup.
 4. **Lifecycle Management:** Hourly background expiry monitoring triggering automated re-enrollment (`simplereenroll`).
 
@@ -134,11 +134,11 @@ The reference PKI 2.0 implementation in OpenWiFi was written for monolithic embe
   * **Birth Certificate (`birth.crt`):**
     * `KeyUsage`: `digitalSignature, keyEncipherment` for RSA certificates; `digitalSignature` for ECDSA certificates.
     * `ExtendedKeyUsage`: `clientAuth`
-    * Validity: 10 to 20 years.
+    * Validity: Minimum 10 years (`3,650 days`, no upper bound).
   * **Operational Certificate (`operational.pem`):**
     * `KeyUsage`: `digitalSignature, keyEncipherment` for RSA certificates; `digitalSignature` for ECDSA certificates.
     * `ExtendedKeyUsage`: `clientAuth`
-    * Validity: 1 to 5 years (production) or 30 to 90 days (staging/demo).
+    * Validity: No issued lifetime-range restriction (`NotBefore <= now < NotAfter` enforced during chain verification).
 * **REQ-OLG-PKI-01.4 (Subject DN Standard):**
   * The `CommonName` (CN) of both Birth and Operational certificates must match the authoritative appliance serial number:
     `CN = <SYS_SERIAL>` (e.g. `CN = 9602497672` or standardized uppercase MAC without colons `CN = 001122334455`).
@@ -889,11 +889,11 @@ The reference PKI 2.0 implementation in OpenWiFi was written for monolithic embe
 ### Phase 7: Automated Lifecycle, Expiry Monitoring & Rollback (REQ-OLG-REN-07)
 
 * **REQ-OLG-REN-07.1 (Hourly Expiry Audit):**
-  * An automated systemd timer (`olg-pki-monitor.timer`) executes `/opt/olg/tools/pki2_client --mode check-expiry` once every hour.
-  * Evaluates: `openssl x509 -checkend 2592000 -noout -in /etc/olg/device-certs/operational.pem` (30 days in production, 3 days in demo).
+  * An automated systemd timer (`olg-pki-monitor.timer`) executes `/opt/olg/tools/pki2_client --mode check-expiry --rotate` once every hour.
+  * Evaluates remaining validity of `/etc/olg/device-certs/operational.pem` against an absolute threshold of **1 year (`365 days` / `31536000` seconds)** in production and **`3 days`** in QA/development.
   * If validity is below threshold, triggers transactional re-enrollment.
 * **REQ-OLG-REN-07.2 (Transactional 4-Phase Rotation Journal with Dual-Consumer Acknowledgment):**
-  Certificate renewal must integrate into the appliance credential transaction journal (`/etc/olg/credential-generation.json`):
+  Certificate renewal uses a dedicated Operational rotation journal (`/etc/olg/operational-rotation.json`), separate from the local NATS/JWT appliance journal (`/etc/olg/credential-generation.json`):
   1. **Phase 1 (Staging, Pre-Installation Validation & Durable Writes):**
      - EST client executes `simplereenroll`. Stages candidate files with `.tmp` suffixes in `/etc/olg/device-certs/`:
        `operational.pem.tmp`, `operational.ca.tmp`, `key.pem.tmp`.
@@ -918,15 +918,15 @@ The reference PKI 2.0 implementation in OpenWiFi was written for monolithic embe
        - Restarts container: `docker restart ucentral-client`.
        - Structured status check: Rather than relying on fragile free-form string matching in container logs, the orchestrator queries `ucentral-client`'s structured telemetry on NATS subject `status.ucentral.connection` (or local health endpoint `/healthz`).
        - Verification criteria: Confirms `{"state": "connected", "cert_generation": N+1}` and zero authorization violations within a 15-second probe window.
-     - **Probe 2 (VyOS Guest Credential-Readiness Verification):**
+     - **Probe 2 (Host-Side Credential-Readiness Verification for VyOS VirtIO-FS Share):**
        - Because RTTY is an on-demand process rather than a persistent service (`rtty.service`), rotation does **not** require an active RTTY session, systemd service restart, or live RTTY TCP socket verification.
-       - The orchestrator executes a structured guest credential-readiness verification via QEMU Guest Agent (QGA) or agent-local status check:
-         1. Verifies guest can access the read-only VirtIO-FS mount at `/etc/rtty/`.
-         2. Verifies `/etc/rtty/cert.pem` contains the generation $N+1$ leaf certificate (matching the staged leaf SHA-256 fingerprint).
-         3. Verifies `/etc/rtty/key.pem` is readable by UID 0 (`root` passthrough).
-         4. Verifies algorithm-neutral public key correspondence between `/etc/rtty/cert.pem` and `/etc/rtty/key.pem`.
-         5. Reports successful guest credential readiness to the lifecycle manager.
-       - *Crucial Distinction:* This probe verifies **guest credential readiness**, not an active RTTY TLS connection. No active RTTY process or session is required.
+       - Because VyOS 2026.03 does not ship `qemu-guest-agent` and mounts `/etc/olg/device-certs/` directly via VirtIO-FS (with `/etc/rtty/` pointing to it), Probe 2 verifies credential readiness on the host side (no QGA / `virsh guest-exec` dependency required):
+         1. Verifies the `current` symlink resolves to the expected generation $N+1$.
+         2. Verifies `operational.pem`, `operational.ca`, and `key.pem` exist, are readable, and are regular files.
+         3. Verifies algorithm-neutral public key correspondence between `operational.pem` and `key.pem`.
+         4. Requires all three RTTY aliases (`cert.pem`, `ca.pem`, `key.pem`) to exist (no missing, dangling, or stale aliases), resolve to `generations/<generation>/{operational.pem, operational.ca, key.pem}`, and match the active `operational.pem` and `operational.ca` SHA-256 fingerprints.
+       - *Note:* An optional in-guest QGA probe helper (`ProbeGuestCredentialReadiness`) may remain available if `qemu-guest-agent` is installed in a future image.
+       - *Crucial Distinction:* This probe verifies **credential readiness**, not an active RTTY TLS connection. No active RTTY process or session is required.
      - **Active RTTY Session Behavior:**
        - Any pre-existing RTTY session established prior to rotation continues uninterrupted using its existing TLS socket until closed naturally.
        - Any newly spawned on-demand RTTY session launched after Phase 3 automatically consumes the generation $N+1$ credentials from `/etc/rtty/`, validated by OWGW on connect.

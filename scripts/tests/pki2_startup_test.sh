@@ -298,6 +298,8 @@ printf 'mfg-pub' > "$RESET_ROOT/usr/share/olg/pki2/manufacturing_root.pub"
 printf '{"est_url":"https://est.example.com"}\n' > "$RESET_ROOT/usr/share/olg/pki2/config.json"
 printf 'op-cert' > "$RESET_ROOT/etc/olg/device-certs/operational.pem"
 printf '{}' > "$RESET_ROOT/etc/olg/device-certs/pending-enroll.json"
+printf '{}' > "$RESET_ROOT/etc/olg/device-certs/pending-reenroll.json"
+printf '{"private_key_pem":"interrupted"}' > "$RESET_ROOT/etc/olg/device-certs/.est-tmp-example"
 printf 'client-cfg' > "$RESET_ROOT/etc/olg/client/config.json"
 printf '{}' > "$RESET_ROOT/etc/ucentral/interface_map.json"
 printf '{}' > "$RESET_ROOT/run/olg/factory-verification.json"
@@ -328,8 +330,12 @@ if ! grep -q "pki2_stop_ucentral_client" "$REPO_ROOT/scripts/reset_appliance.sh"
   echo "FAIL: reset_appliance.sh must reuse pki2_stop_ucentral_client" >&2
   exit 1
 fi
-if [ -e "$RESET_ROOT/etc/olg/device-certs/operational.pem" ] || [ -e "$RESET_ROOT/etc/olg/device-certs/pending-enroll.json" ] || [ -e "$RESET_ROOT/etc/olg/client/config.json" ] || [ -e "$RESET_ROOT/etc/ucentral/interface_map.json" ] || [ -e "$RESET_ROOT/run/olg/boot-pki2-context.json" ] || [ -e "$RESET_ROOT/run/olg/cloud-state.json" ] || [ -e "$RESET_ROOT/run/olg/local-state.json" ]; then
+if [ -e "$RESET_ROOT/etc/olg/device-certs/operational.pem" ] || [ -e "$RESET_ROOT/etc/olg/device-certs/pending-enroll.json" ] || [ -e "$RESET_ROOT/etc/olg/device-certs/pending-reenroll.json" ] || [ -e "$RESET_ROOT/etc/olg/device-certs/.est-tmp-example" ] || [ -e "$RESET_ROOT/etc/olg/client/config.json" ] || [ -e "$RESET_ROOT/etc/ucentral/interface_map.json" ] || [ -e "$RESET_ROOT/run/olg/boot-pki2-context.json" ] || [ -e "$RESET_ROOT/run/olg/cloud-state.json" ] || [ -e "$RESET_ROOT/run/olg/local-state.json" ]; then
   echo "FAIL: reset_appliance.sh did not clear operational/lifecycle state" >&2
+  exit 1
+fi
+if [ -n "$(find "$RESET_ROOT/etc/olg/device-certs" -mindepth 1 -maxdepth 1 2>/dev/null)" ]; then
+  echo "FAIL: reset_appliance.sh left hidden or residual entries in /etc/olg/device-certs" >&2
   exit 1
 fi
 
@@ -705,8 +711,16 @@ MODE_FILE="$LIVE_TEST_DIR/mode"
 
 cat > "$MOCK_BIN/systemctl" <<'EOF'
 #!/usr/bin/env bash
+mode="$(cat "$OLG_TEST_MODE" 2>/dev/null || echo exited)"
 if [ "$1" = "stop" ]; then
   echo "systemctl stop $2" >> "$OLG_TEST_LOG"
+  if [ "$mode" = "monitor-stop-fail" ] && [ "$2" = "olg-pki-monitor.service" ]; then
+    exit 1
+  fi
+  exit 0
+fi
+if [ "$1" = "disable" ]; then
+  echo "systemctl disable $2" >> "$OLG_TEST_LOG"
   exit 0
 fi
 if [ "$1" = "is-active" ]; then
@@ -1149,5 +1163,164 @@ if [ "$eval_rc" -ne 0 ] || ! printf '%s' "$eval_out" | grep -q 'RESULT=false'; t
   exit 1
 fi
 rm -rf "$BOOT_CFG_DIR"
+
+# ------------------------------------------------------------------------------
+# 22. Journal separation: Operational rotation journal (/etc/olg/operational-rotation.json)
+#     vs local JWT/NATS journal (/etc/olg/credential-generation.json)
+# ------------------------------------------------------------------------------
+JSEP_DIR=$(mktemp -d)
+PHASE3_BLOCK=$(sed -n '/^log_info "Phase 3: Auditing credential transaction journal\.\.\."$/,/^# Phase 4: Local Appliance PKI/{ /^# Phase 4:/d; p }' "$REPO_ROOT/scripts/startup_node.sh")
+
+run_phase3() {
+  local etc_dir="$1"
+  (
+    set -euo pipefail
+    ETC_OLG_DIR="$etc_dir"
+    JOURNAL_FILE="$ETC_OLG_DIR/credential-generation.json"
+    OP_ROTATION_JOURNAL_FILE="$ETC_OLG_DIR/operational-rotation.json"
+    log_info()  { echo "INFO: $*"; }
+    log_warn()  { echo "WARN: $*"; }
+    log_error() { echo "ERROR: $*" >&2; }
+    eval "$PHASE3_BLOCK"
+  )
+}
+
+# 22a. All four legacy Operational states in credential-generation.json migrate cleanly
+#      without exiting non-zero or marking ROLLBACK_FAILED, and a second boot also succeeds.
+for op_state in COMMITTED PREPARED FILES_INSTALLED ROLLBACK_COMPLETED; do
+  case_dir="$JSEP_DIR/legacy-$op_state"
+  mkdir -p "$case_dir"
+  cat > "$case_dir/credential-generation.json" <<EOF_OPJ
+{
+  "state": "$op_state",
+  "generation": "002",
+  "previous_generation": "001",
+  "participants": ["operational.pem", "operational.ca", "key.pem"],
+  "probe_boot_id": "boot-prev",
+  "updated_at": "2026-12-30T09:00:00Z"
+}
+EOF_OPJ
+  run_phase3 "$case_dir" >/dev/null
+  assert_eq "$(jq -r '.state' "$case_dir/operational-rotation.json")" "$op_state" "legacy $op_state must migrate to operational-rotation.json"
+  assert_eq "$(jq -r '.previous_generation' "$case_dir/operational-rotation.json")" "001" "legacy $op_state must preserve previous_generation"
+  assert_eq "$(jq -r '.state' "$case_dir/credential-generation.json")" "COMMITTED" "local journal must reset to COMMITTED after migrating $op_state"
+  assert_eq "$(jq -r '.participants | length' "$case_dir/credential-generation.json")" "0" "local journal participants must be empty after migrating $op_state"
+  # Second boot must also pass cleanly.
+  run_phase3 "$case_dir" >/dev/null
+done
+
+# 22b. Pre-existing operational-rotation.json is preserved when legacy file is also present.
+PRE_DIR="$JSEP_DIR/preexisting"
+mkdir -p "$PRE_DIR"
+printf '{"state":"FILES_INSTALLED","generation":"003","previous_generation":"002","participants":["operational.pem","operational.ca","key.pem"]}\n' > "$PRE_DIR/operational-rotation.json"
+printf '{"state":"ROLLBACK_COMPLETED","generation":"002","previous_generation":"001","participants":["operational.pem","operational.ca","key.pem"]}\n' > "$PRE_DIR/credential-generation.json"
+run_phase3 "$PRE_DIR" >/dev/null
+assert_eq "$(jq -r '.generation' "$PRE_DIR/operational-rotation.json")" "003" "existing operational-rotation.json must not be overwritten"
+if ! compgen -G "$PRE_DIR/operational-rotation.json.legacy.*" >/dev/null; then
+  echo "FAIL: legacy operational record must be preserved as .legacy.*" >&2
+  exit 1
+fi
+assert_eq "$(jq -r '.state' "$PRE_DIR/credential-generation.json")" "COMMITTED" "local journal must be reset after preserving legacy record"
+
+# 22c. Genuine local JWT/NATS PREPARED transaction with missing .prev snapshot MUST still fail closed (ROLLBACK_FAILED, exit 1).
+LOC_DIR="$JSEP_DIR/local-fail"
+mkdir -p "$LOC_DIR"
+printf '{"state":"PREPARED","generation":2,"previous_generation":1,"participants":["operator.jwt"]}\n' > "$LOC_DIR/credential-generation.json"
+loc_rc=0
+run_phase3 "$LOC_DIR" >/dev/null 2>&1 || loc_rc=$?
+if [ "$loc_rc" -eq 0 ]; then
+  echo "FAIL: genuine local JWT/NATS rollback failure must exit non-zero" >&2
+  exit 1
+fi
+assert_eq "$(jq -r '.state' "$LOC_DIR/credential-generation.json")" "ROLLBACK_FAILED" "local failure must transition to ROLLBACK_FAILED"
+
+# 22d. Corrupt local journal MUST still preserve .corrupt.* and exit 1.
+COR_DIR="$JSEP_DIR/corrupt"
+mkdir -p "$COR_DIR"
+printf '{not-json\n' > "$COR_DIR/credential-generation.json"
+cor_rc=0
+run_phase3 "$COR_DIR" >/dev/null 2>&1 || cor_rc=$?
+if [ "$cor_rc" -eq 0 ] || ! compgen -G "$COR_DIR/credential-generation.json.corrupt.*" >/dev/null; then
+  echo "FAIL: corrupt local journal must exit non-zero and preserve .corrupt.* snapshot" >&2
+  exit 1
+fi
+
+# 22e. Factory reset removes BOTH credential-generation.json and operational-rotation.json (plus .legacy.*).
+RST_DIR="$JSEP_DIR/reset-root"
+mkdir -p "$RST_DIR/etc/olg" "$RST_DIR/run/olg" "$RST_DIR/etc/olg/device-certs" "$RST_DIR/etc/olg/client" "$RST_DIR/etc/olg/factory"
+printf '{"state":"COMMITTED"}\n' > "$RST_DIR/etc/olg/credential-generation.json"
+printf '{"state":"FILES_INSTALLED"}\n' > "$RST_DIR/etc/olg/operational-rotation.json"
+printf '{"state":"ROLLBACK_COMPLETED"}\n' > "$RST_DIR/etc/olg/operational-rotation.json.legacy.123"
+printf 'keep-me\n' > "$RST_DIR/etc/olg/factory/serial.txt"
+"$REPO_ROOT/scripts/reset_appliance.sh" --target-root "$RST_DIR" --no-reboot >/dev/null
+if [ -e "$RST_DIR/etc/olg/credential-generation.json" ] || \
+   [ -e "$RST_DIR/etc/olg/operational-rotation.json" ] || \
+   compgen -G "$RST_DIR/etc/olg/operational-rotation.json.legacy.*" >/dev/null; then
+  echo "FAIL: reset_appliance.sh must remove both local and operational rotation journals" >&2
+  exit 1
+fi
+if [ ! -f "$RST_DIR/etc/olg/factory/serial.txt" ]; then
+  echo "FAIL: reset_appliance.sh must preserve /etc/olg/factory" >&2
+  exit 1
+fi
+rm -rf "$JSEP_DIR"
+
+# 22f. Live reset_appliance.sh stops olg-pki-monitor.timer and olg-pki-monitor.service
+#      before stopping other services/deleting state (and never disables the timer),
+#      and aborts without deleting state if stopping olg-pki-monitor.service fails.
+MON_LOG_DIR=$(mktemp -d)
+MON_BIN="$MON_LOG_DIR/bin"
+MON_ROOT="$MON_LOG_DIR/root"
+mkdir -p "$MON_BIN" "$MON_ROOT/etc/olg/device-certs" "$MON_ROOT/etc/olg/client" "$MON_ROOT/etc/olg/factory" "$MON_ROOT/run/olg"
+touch "$MON_ROOT/docker-compose.yml"
+printf 'keep\n' > "$MON_ROOT/etc/olg/operational-rotation.json"
+printf 'keep\n' > "$MON_ROOT/etc/olg/factory/serial.txt"
+cat > "$MON_BIN/systemctl" <<'EOF_MON_SYS'
+#!/usr/bin/env bash
+echo "systemctl $*" >> "$MON_OPS_LOG"
+if [ "$1" = "stop" ] && [ "$2" = "olg-pki-monitor.service" ] && [ "${MON_FAIL_STOP:-false}" = "true" ]; then
+  exit 1
+fi
+if [ "$1" = "is-active" ]; then
+  exit 1
+fi
+exit 0
+EOF_MON_SYS
+cat > "$MON_BIN/docker" <<'EOF_MON_DOC'
+#!/usr/bin/env bash
+echo "docker $*" >> "$MON_OPS_LOG"
+if [ "$1" = "compose" ] && [ "$4" = "ps" ]; then
+  exit 0
+fi
+exit 0
+EOF_MON_DOC
+chmod +x "$MON_BIN/systemctl" "$MON_BIN/docker"
+: > "$MON_LOG_DIR/ops.log"
+if PATH="$MON_BIN:$PATH" MON_OPS_LOG="$MON_LOG_DIR/ops.log" MON_FAIL_STOP=true \
+   OLG_RESET_FS_ROOT="$MON_ROOT" OLG_RESET_COMPOSE_FILE="$MON_ROOT/docker-compose.yml" OLG_ALLOW_LIVE_NO_REBOOT=true \
+   bash "$REPO_ROOT/scripts/reset_appliance.sh" --no-reboot >/dev/null 2>&1; then
+  echo "FAIL: reset_appliance.sh must abort when stopping olg-pki-monitor.service fails" >&2
+  exit 1
+fi
+if [ ! -f "$MON_ROOT/etc/olg/operational-rotation.json" ]; then
+  echo "FAIL: reset_appliance.sh must preserve operational-rotation.json when stopping monitor fails" >&2
+  exit 1
+fi
+: > "$MON_LOG_DIR/ops.log"
+PATH="$MON_BIN:$PATH" MON_OPS_LOG="$MON_LOG_DIR/ops.log" MON_FAIL_STOP=false \
+  OLG_RESET_FS_ROOT="$MON_ROOT" OLG_RESET_COMPOSE_FILE="$MON_ROOT/docker-compose.yml" OLG_ALLOW_LIVE_NO_REBOOT=true \
+  bash "$REPO_ROOT/scripts/reset_appliance.sh" --no-reboot >/dev/null
+t_line=$(grep -n "systemctl stop olg-pki-monitor.timer" "$MON_LOG_DIR/ops.log" | cut -d: -f1 | head -n1)
+s_line=$(grep -n "systemctl stop olg-pki-monitor.service" "$MON_LOG_DIR/ops.log" | cut -d: -f1 | head -n1)
+d_line=$(grep -n "systemctl stop olg-pki2-discovery" "$MON_LOG_DIR/ops.log" | cut -d: -f1 | head -n1)
+if [ -z "$t_line" ] || [ -z "$s_line" ] || [ -z "$d_line" ] || [ "$t_line" -ge "$s_line" ] || [ "$s_line" -ge "$d_line" ]; then
+  echo "FAIL: reset_appliance.sh must stop monitor timer -> monitor service -> discovery (log: $(cat "$MON_LOG_DIR/ops.log"))" >&2
+  exit 1
+fi
+if grep -q "systemctl disable" "$MON_LOG_DIR/ops.log"; then
+  echo "FAIL: reset_appliance.sh must NOT disable olg-pki-monitor.timer" >&2
+  exit 1
+fi
+rm -rf "$MON_LOG_DIR"
 
 echo "PASS: pki2_startup_test.sh"
