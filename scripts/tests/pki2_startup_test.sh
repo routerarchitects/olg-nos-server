@@ -298,6 +298,8 @@ printf 'mfg-pub' > "$RESET_ROOT/usr/share/olg/pki2/manufacturing_root.pub"
 printf '{"est_url":"https://est.example.com"}\n' > "$RESET_ROOT/usr/share/olg/pki2/config.json"
 printf 'op-cert' > "$RESET_ROOT/etc/olg/device-certs/operational.pem"
 printf '{}' > "$RESET_ROOT/etc/olg/device-certs/pending-enroll.json"
+printf '{}' > "$RESET_ROOT/etc/olg/device-certs/pending-reenroll.json"
+printf '{"private_key_pem":"interrupted"}' > "$RESET_ROOT/etc/olg/device-certs/.est-tmp-example"
 printf 'client-cfg' > "$RESET_ROOT/etc/olg/client/config.json"
 printf '{}' > "$RESET_ROOT/etc/ucentral/interface_map.json"
 printf '{}' > "$RESET_ROOT/run/olg/factory-verification.json"
@@ -328,8 +330,12 @@ if ! grep -q "pki2_stop_ucentral_client" "$REPO_ROOT/scripts/reset_appliance.sh"
   echo "FAIL: reset_appliance.sh must reuse pki2_stop_ucentral_client" >&2
   exit 1
 fi
-if [ -e "$RESET_ROOT/etc/olg/device-certs/operational.pem" ] || [ -e "$RESET_ROOT/etc/olg/device-certs/pending-enroll.json" ] || [ -e "$RESET_ROOT/etc/olg/client/config.json" ] || [ -e "$RESET_ROOT/etc/ucentral/interface_map.json" ] || [ -e "$RESET_ROOT/run/olg/boot-pki2-context.json" ] || [ -e "$RESET_ROOT/run/olg/cloud-state.json" ] || [ -e "$RESET_ROOT/run/olg/local-state.json" ]; then
+if [ -e "$RESET_ROOT/etc/olg/device-certs/operational.pem" ] || [ -e "$RESET_ROOT/etc/olg/device-certs/pending-enroll.json" ] || [ -e "$RESET_ROOT/etc/olg/device-certs/pending-reenroll.json" ] || [ -e "$RESET_ROOT/etc/olg/device-certs/.est-tmp-example" ] || [ -e "$RESET_ROOT/etc/olg/client/config.json" ] || [ -e "$RESET_ROOT/etc/ucentral/interface_map.json" ] || [ -e "$RESET_ROOT/run/olg/boot-pki2-context.json" ] || [ -e "$RESET_ROOT/run/olg/cloud-state.json" ] || [ -e "$RESET_ROOT/run/olg/local-state.json" ]; then
   echo "FAIL: reset_appliance.sh did not clear operational/lifecycle state" >&2
+  exit 1
+fi
+if [ -n "$(find "$RESET_ROOT/etc/olg/device-certs" -mindepth 1 -maxdepth 1 2>/dev/null)" ]; then
+  echo "FAIL: reset_appliance.sh left hidden or residual entries in /etc/olg/device-certs" >&2
   exit 1
 fi
 

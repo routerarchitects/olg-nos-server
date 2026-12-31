@@ -191,7 +191,7 @@
          1. Confirms the `current` symlink resolves to generation $N+1$.
          2. Confirms `operational.pem`, `operational.ca`, and `key.pem` exist, are readable, and are regular files.
          3. Confirms algorithm-neutral public key correspondence between `operational.pem` and `key.pem`.
-         4. Confirms `cert.pem` matches `operational.pem`'s SHA-256 fingerprint and `ca.pem` is readable when those RTTY symlinks are present.
+         4. Requires all three RTTY aliases (`cert.pem`, `ca.pem`, `key.pem`) to exist (no missing, dangling, or stale aliases), resolve to `generations/<generation>/{operational.pem, operational.ca, key.pem}`, and match the active `operational.pem` and `operational.ca` SHA-256 fingerprints.
        - **Active RTTY Session Behavior:** Pre-existing RTTY sessions established prior to rotation continue uninterrupted using their existing TLS socket until closed naturally. Newly spawned on-demand RTTY sessions launched after Phase 3 automatically consume generation $N+1$ credentials from `/etc/rtty/`, validated by OWGW on connect. Zero dataplane interruption and no VyOS VM reboot is required.
        - **Operational Rollback Trigger:** Because cryptographic defects are rejected in Phase 1, Phase 4 probes verify **live operational cloud handshakes** on uCentral and **guest credential readiness** on VyOS. If Probe 1 fails due to controller-side authorization rejection or revocation, or Probe 2 fails due to guest credential unreachability, the orchestrator rolls back to `.prev` snapshots, executes directory `fsync()`, restarts consumers, and transitions journal to `ROLLBACK_COMPLETED`.
     5. **Phase 5 (Commit Transition):** Once **both** Probe 1 (live uCentral activation) and Probe 2 (guest credential readiness) succeed, the journal transitions to `COMMITTED`, unlinks `.prev` snapshots, and executes `fsync()` on directory buffers. The lifecycle manager does **not** block rotation waiting for an on-demand RTTY session that may not exist.
@@ -455,7 +455,7 @@ The following 24 test specifications define the formal validation criteria for t
       1. Confirms the `current` symlink resolves to generation $N+1$.
       2. Confirms `operational.pem`, `operational.ca`, and `key.pem` exist, are readable, and are regular files.
       3. Confirms algorithm-neutral keypair correspondence between `operational.pem` and `key.pem`.
-      4. Confirms `cert.pem` matches `operational.pem`'s SHA-256 fingerprint and `ca.pem` is readable when those RTTY symlinks are present.
+      4. Requires all three RTTY aliases (`cert.pem`, `ca.pem`, `key.pem`) to exist (no missing, dangling, or stale aliases), resolve to `generations/<generation>/{operational.pem, operational.ca, key.pem}`, and match the active `operational.pem` and `operational.ca` SHA-256 fingerprints.
     - **Commit Without Active RTTY Sessions:** Once Probe 1 (uCentral activation) and Probe 2 (guest credential readiness) succeed, the journal transitions directly to `COMMITTED`, unlinks `.prev` snapshots, and fsyncs directory buffers. **Rotation commits without requiring or creating an active RTTY session.**
   - **Subsequent On-Demand RTTY Action:**
     - After rotation commits, OWGW initiates an on-demand remote terminal console session.

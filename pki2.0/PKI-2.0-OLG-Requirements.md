@@ -924,7 +924,7 @@ The reference PKI 2.0 implementation in OpenWiFi was written for monolithic embe
          1. Verifies the `current` symlink resolves to the expected generation $N+1$.
          2. Verifies `operational.pem`, `operational.ca`, and `key.pem` exist, are readable, and are regular files.
          3. Verifies algorithm-neutral public key correspondence between `operational.pem` and `key.pem`.
-         4. Verifies `cert.pem` matches the `operational.pem` SHA-256 fingerprint and `ca.pem` is readable when those RTTY symlinks are present.
+         4. Requires all three RTTY aliases (`cert.pem`, `ca.pem`, `key.pem`) to exist (no missing, dangling, or stale aliases), resolve to `generations/<generation>/{operational.pem, operational.ca, key.pem}`, and match the active `operational.pem` and `operational.ca` SHA-256 fingerprints.
        - *Note:* An optional in-guest QGA probe helper (`ProbeGuestCredentialReadiness`) may remain available if `qemu-guest-agent` is installed in a future image.
        - *Crucial Distinction:* This probe verifies **credential readiness**, not an active RTTY TLS connection. No active RTTY process or session is required.
      - **Active RTTY Session Behavior:**

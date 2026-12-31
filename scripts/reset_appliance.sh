@@ -132,7 +132,13 @@ if [ -z "$TARGET_ROOT" ]; then
 fi
 
 # 4. Clear mutable operational state while preserving /etc/olg/factory and /usr/share/olg/pki2.
-rm -rf "${FS_ROOT}/etc/olg/device-certs"/*
+if [ -d "${FS_ROOT}/etc/olg/device-certs" ]; then
+  # Include hidden temp files (e.g. .est-tmp-* left by interrupted atomic writes).
+  if ! find "${FS_ROOT}/etc/olg/device-certs" -mindepth 1 -maxdepth 1 -exec rm -rf {} +; then
+    log_error "Failed to clear operational credentials directory ${FS_ROOT}/etc/olg/device-certs."
+    exit 1
+  fi
+fi
 rm -rf "${FS_ROOT}/etc/olg/client"/*
 rm -f  "${FS_ROOT}/etc/olg/discovery.state.json"
 rm -f  "${FS_ROOT}/run/olg/discovery.state.json"
