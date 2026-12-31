@@ -252,10 +252,11 @@ func detectMTLSHandshakeRejection(line string) string {
 	lower := strings.ToLower(line)
 	for _, marker := range []string{
 		"remote error: tls: bad certificate",
-		"remote error: tls: certificate revoked",
+		"remote error: tls: unsupported certificate",
+		"remote error: tls: revoked certificate",
+		"remote error: tls: expired certificate",
 		"remote error: tls: unknown certificate",
-		"remote error: tls: certificate expired",
-		"remote error: tls: unknown ca",
+		"remote error: tls: unknown certificate authority",
 	} {
 		if strings.Contains(lower, marker) {
 			return marker

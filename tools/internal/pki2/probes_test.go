@@ -97,7 +97,7 @@ func TestProbeUCentralActivation(t *testing.T) {
 	// 5. Connect write followed by immediate session close with explicit TLS/cert rejection MUST NOT commit.
 	d = baseDeps(&UCentralAuthRecord{CredentialFingerprint: fp, CredentialGeneration: gen, ContainerID: "cid-2"})
 	d.ReadLogs = func(context.Context, string, string) (string, error) {
-		return "[WS STATE] Changed to: connected\nws: session sess-1 ended: remote error: tls: certificate revoked\n", nil
+		return "[WS STATE] Changed to: connected\nws: session sess-1 ended: remote error: tls: revoked certificate\n", nil
 	}
 	err = ProbeUCentralActivation(context.Background(), "002", d)
 	if err == nil || errors.Is(err, ErrTransientProbeOutage) || !strings.Contains(err.Error(), "rejected") {
@@ -136,8 +136,23 @@ func TestProbeUCentralActivation(t *testing.T) {
 			wantNil: true,
 		},
 		{
-			name:      "connected followed by explicit remote client-cert alert",
-			logs:      "[WS STATE] Changed to: connected\nws: session sess-2 ended: remote error: tls: certificate expired\n",
+			name:      "connected followed by explicit remote expired certificate alert",
+			logs:      "[WS STATE] Changed to: connected\nws: session sess-2 ended: remote error: tls: expired certificate\n",
+			wantTrans: false,
+		},
+		{
+			name:      "unsupported certificate alert triggers rejection",
+			logs:      "ws: dial failed: remote error: tls: unsupported certificate\n",
+			wantTrans: false,
+		},
+		{
+			name:      "unknown certificate alert triggers rejection",
+			logs:      "ws: dial failed: remote error: tls: unknown certificate\n",
+			wantTrans: false,
+		},
+		{
+			name:      "unknown certificate authority alert triggers rejection",
+			logs:      "ws: dial failed: remote error: tls: unknown certificate authority\n",
 			wantTrans: false,
 		},
 		{
