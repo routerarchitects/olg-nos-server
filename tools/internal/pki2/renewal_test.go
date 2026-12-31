@@ -103,12 +103,15 @@ func TestRotateOperationalCredentialsCommitRollbackAndTransientOutage(t *testing
 	// 1. Both Probe 1 and Probe 2 succeed -> COMMITTED on gen2.
 	var gen2 string
 	j1, err := RotateOperationalCredentials(context.Background(), RenewalOptions{
-		FactoryDir:     f.factoryDir,
+		FactoryDir:         f.factoryDir,
 		DeviceCertsDir:     f.deviceDir,
 		JournalPath:        journalPath,
+		BootContextPath:    f.bootCtxPath,
+		LocalStatePath:     f.localPath,
 		LifecycleLockPath:  f.lockPath,
 		RebootRequiredPath: filepath.Join(filepath.Dir(f.lockPath), "reboot-required"),
-		Now:            func() time.Time { return f.now },
+		LiveBootID:         "boot-123",
+		Now:                func() time.Time { return f.now },
 		ReenrollFn: func(context.Context, ESTClientOptions) (*ESTEnrollmentResult, error) {
 			gen2 = installGenCert(t, f, f.now.Add(-time.Hour), f.now.Add(365*24*time.Hour))
 			return &ESTEnrollmentResult{Mode: "reenroll", Serial: f.serial}, nil
@@ -126,12 +129,15 @@ func TestRotateOperationalCredentialsCommitRollbackAndTransientOutage(t *testing
 	// 2. Transient WAN outage during Probe 1 -> keeps FILES_INSTALLED on gen3, does NOT roll back.
 	var gen3 string
 	j2, err := RotateOperationalCredentials(context.Background(), RenewalOptions{
-		FactoryDir:     f.factoryDir,
+		FactoryDir:         f.factoryDir,
 		DeviceCertsDir:     f.deviceDir,
 		JournalPath:        journalPath,
+		BootContextPath:    f.bootCtxPath,
+		LocalStatePath:     f.localPath,
 		LifecycleLockPath:  f.lockPath,
 		RebootRequiredPath: filepath.Join(filepath.Dir(f.lockPath), "reboot-required"),
-		Now:            func() time.Time { return f.now },
+		LiveBootID:         "boot-123",
+		Now:                func() time.Time { return f.now },
 		ReenrollFn: func(context.Context, ESTClientOptions) (*ESTEnrollmentResult, error) {
 			gen3 = installGenCert(t, f, f.now.Add(-time.Hour), f.now.Add(365*24*time.Hour))
 			return &ESTEnrollmentResult{Mode: "reenroll", Serial: f.serial}, nil
@@ -152,8 +158,11 @@ func TestRotateOperationalCredentialsCommitRollbackAndTransientOutage(t *testing
 		FactoryDir:         f.factoryDir,
 		DeviceCertsDir:     f.deviceDir,
 		JournalPath:        journalPath,
+		BootContextPath:    f.bootCtxPath,
+		LocalStatePath:     f.localPath,
 		LifecycleLockPath:  f.lockPath,
 		RebootRequiredPath: filepath.Join(filepath.Dir(f.lockPath), "reboot-required"),
+		LiveBootID:         "boot-123",
 		Now:                func() time.Time { return f.now },
 		ReenrollFn: func(context.Context, ESTClientOptions) (*ESTEnrollmentResult, error) {
 			_ = installGenCert(t, f, f.now.Add(-time.Hour), f.now.Add(365*24*time.Hour))
@@ -163,7 +172,7 @@ func TestRotateOperationalCredentialsCommitRollbackAndTransientOutage(t *testing
 			return errors.New("mTLS handshake rejected: certificate revoked")
 		},
 		ProbeGuestReadiness: func(context.Context, string, string) error { return nil },
-		RequestLifecycle:    func(context.Context) { reconcileCalls++ },
+		RequestLifecycle:    func(context.Context) error { reconcileCalls++; return nil },
 	})
 	if err == nil || j3.State != JournalStateRollbackCompleted || currentGenerationName(f.deviceDir) != gen3 {
 		t.Fatalf("expected ROLLBACK_COMPLETED back to %s, got state=%v cur=%s err=%v", gen3, j3, currentGenerationName(f.deviceDir), err)
@@ -249,8 +258,11 @@ func TestRotateOperationalCredentialsRollbackFailurePreservesRecoverableState(t 
 		FactoryDir:         f.factoryDir,
 		DeviceCertsDir:     f.deviceDir,
 		JournalPath:        journalPath,
+		BootContextPath:    f.bootCtxPath,
+		LocalStatePath:     f.localPath,
 		LifecycleLockPath:  f.lockPath,
 		RebootRequiredPath: filepath.Join(filepath.Dir(f.lockPath), "reboot-required"),
+		LiveBootID:         "boot-123",
 		Now:                func() time.Time { return f.now },
 		ReenrollFn: func(context.Context, ESTClientOptions) (*ESTEnrollmentResult, error) {
 			_ = installGenCert(t, f, f.now.Add(-time.Hour), f.now.Add(365*24*time.Hour))
@@ -261,7 +273,7 @@ func TestRotateOperationalCredentialsRollbackFailurePreservesRecoverableState(t 
 			return errors.New("mTLS handshake rejected")
 		},
 		ProbeGuestReadiness: func(context.Context, string, string) error { return nil },
-		RequestLifecycle:    func(context.Context) { reconcileCalls++ },
+		RequestLifecycle:    func(context.Context) error { reconcileCalls++; return nil },
 	})
 	if err == nil {
 		t.Fatal("expected error when both probe and rollback fail")
@@ -391,16 +403,21 @@ func TestRotateOperationalCredentialsAbortsOnResetOrNewerGeneration(t *testing.T
 	journalPath := filepath.Join(t.TempDir(), "credential-generation.json")
 	rebootMarker := filepath.Join(t.TempDir(), "reboot-required")
 
-	// 1. Reset marker appearing before activation aborts BeforeActivate.
+	// 1. Reset marker appearing before EST aborts before ReenrollFn.
 	_ = os.WriteFile(rebootMarker, []byte("reset\n"), 0o600)
+	reenrollOnReset := 0
 	_, err := RotateOperationalCredentials(context.Background(), RenewalOptions{
 		FactoryDir:         f.factoryDir,
 		DeviceCertsDir:     f.deviceDir,
 		JournalPath:        journalPath,
+		BootContextPath:    f.bootCtxPath,
+		LocalStatePath:     f.localPath,
 		LifecycleLockPath:  f.lockPath,
 		RebootRequiredPath: rebootMarker,
+		LiveBootID:         "boot-123",
 		Now:                func() time.Time { return f.now },
 		ReenrollFn: func(_ context.Context, estOpts ESTClientOptions) (*ESTEnrollmentResult, error) {
+			reenrollOnReset++
 			if estOpts.BeforeActivate != nil {
 				if err := estOpts.BeforeActivate(f.serial, "002"); err != nil {
 					return nil, err
@@ -411,8 +428,36 @@ func TestRotateOperationalCredentialsAbortsOnResetOrNewerGeneration(t *testing.T
 		ProbeUCentral:       func(context.Context, string) error { return nil },
 		ProbeGuestReadiness: func(context.Context, string, string) error { return nil },
 	})
-	if err == nil || !strings.Contains(err.Error(), "reset/reboot marker") {
-		t.Fatalf("expected abort when reboot-required marker present, got %v", err)
+	if err == nil || !strings.Contains(err.Error(), "reset in progress") || reenrollOnReset != 0 {
+		t.Fatalf("expected pre-EST abort when reboot-required marker present (calls=%d), got %v", reenrollOnReset, err)
+	}
+	_ = os.Remove(rebootMarker)
+
+	// 1b. Reset marker appearing mid-EST aborts BeforeActivate.
+	_, err = RotateOperationalCredentials(context.Background(), RenewalOptions{
+		FactoryDir:         f.factoryDir,
+		DeviceCertsDir:     f.deviceDir,
+		JournalPath:        journalPath,
+		BootContextPath:    f.bootCtxPath,
+		LocalStatePath:     f.localPath,
+		LifecycleLockPath:  f.lockPath,
+		RebootRequiredPath: rebootMarker,
+		LiveBootID:         "boot-123",
+		Now:                func() time.Time { return f.now },
+		ReenrollFn: func(_ context.Context, estOpts ESTClientOptions) (*ESTEnrollmentResult, error) {
+			_ = os.WriteFile(rebootMarker, []byte("reset\n"), 0o600)
+			if estOpts.BeforeActivate != nil {
+				if err := estOpts.BeforeActivate(f.serial, "002"); err != nil {
+					return nil, err
+				}
+			}
+			return &ESTEnrollmentResult{Mode: "reenroll", Serial: f.serial}, nil
+		},
+		ProbeUCentral:       func(context.Context, string) error { return nil },
+		ProbeGuestReadiness: func(context.Context, string, string) error { return nil },
+	})
+	if err == nil || !strings.Contains(err.Error(), "reset in progress") {
+		t.Fatalf("expected BeforeActivate abort when reboot-required marker appears mid-EST, got %v", err)
 	}
 	_ = os.Remove(rebootMarker)
 
@@ -422,8 +467,11 @@ func TestRotateOperationalCredentialsAbortsOnResetOrNewerGeneration(t *testing.T
 		FactoryDir:         f.factoryDir,
 		DeviceCertsDir:     f.deviceDir,
 		JournalPath:        journalPath,
+		BootContextPath:    f.bootCtxPath,
+		LocalStatePath:     f.localPath,
 		LifecycleLockPath:  f.lockPath,
 		RebootRequiredPath: rebootMarker,
+		LiveBootID:         "boot-123",
 		Now:                func() time.Time { return f.now },
 		ReenrollFn: func(_ context.Context, estOpts ESTClientOptions) (*ESTEnrollmentResult, error) {
 			gen2 = installGenCert(t, f, f.now.Add(-time.Hour), f.now.Add(365*24*time.Hour))
@@ -450,7 +498,7 @@ func TestRotateOperationalCredentialsAbortsOnResetOrNewerGeneration(t *testing.T
 		LifecycleLockPath:  f.lockPath,
 		RebootRequiredPath: rebootMarker,
 		Now:                func() time.Time { return f.now },
-		RequestLifecycle:   func(context.Context) { reconcileCalls++ },
+		RequestLifecycle:   func(context.Context) error { reconcileCalls++; return nil },
 	}
 	j := RotationJournal{State: JournalStateFilesInstalled, Generation: gen1, PreviousGeneration: "000"}
 	rbErr := rollbackAndPersist(context.Background(), opts, &j, "000", "probe 1", errors.New("revoked"))
@@ -511,7 +559,7 @@ func TestResumePendingRotationProbes(t *testing.T) {
 		Now:                 func() time.Time { return f.now },
 		ProbeUCentral:       func(context.Context, string) error { return nil },
 		ProbeGuestReadiness: func(context.Context, string, string) error { return nil },
-		RequestLifecycle:    func(context.Context) {},
+		RequestLifecycle:    func(context.Context) error { return nil },
 	}); err == nil || !strings.Contains(err.Error(), "probe_boot_id") {
 		t.Fatalf("expected boot_id mismatch refusal, got %v", err)
 	}
@@ -528,7 +576,7 @@ func TestResumePendingRotationProbes(t *testing.T) {
 		Now:                 func() time.Time { return f.now },
 		ProbeUCentral:       func(context.Context, string) error { return ErrTransientProbeOutage },
 		ProbeGuestReadiness: func(context.Context, string, string) error { return nil },
-		RequestLifecycle:    func(context.Context) { reconcileCalls++ },
+		RequestLifecycle:    func(context.Context) error { reconcileCalls++; return nil },
 	})
 	if !errors.Is(err, ErrTransientProbeOutage) || j.State != JournalStateFilesInstalled || j.ProbeBootID != "boot-now" || reconcileCalls != 0 {
 		t.Fatalf("expected FILES_INSTALLED preserved on transient outage, got j=%+v calls=%d err=%v", j, reconcileCalls, err)
@@ -544,7 +592,7 @@ func TestResumePendingRotationProbes(t *testing.T) {
 		Now:                 func() time.Time { return f.now },
 		ProbeUCentral:       func(context.Context, string) error { return nil },
 		ProbeGuestReadiness: func(context.Context, string, string) error { return nil },
-		RequestLifecycle:    func(context.Context) { reconcileCalls++ },
+		RequestLifecycle:    func(context.Context) error { reconcileCalls++; return nil },
 	})
 	if err != nil || j.State != JournalStateCommitted || j.ProbeBootID != "" || j.LastError != "" || currentGenerationName(f.deviceDir) != gen2 || reconcileCalls != 0 {
 		t.Fatalf("expected COMMITTED on %s, got j=%+v cur=%s calls=%d err=%v", gen2, j, currentGenerationName(f.deviceDir), reconcileCalls, err)
@@ -566,7 +614,7 @@ func TestResumePendingRotationProbes(t *testing.T) {
 		Now:                 func() time.Time { return f.now },
 		ProbeUCentral:       func(context.Context, string) error { return errors.New("certificate revoked") },
 		ProbeGuestReadiness: func(context.Context, string, string) error { return nil },
-		RequestLifecycle:    func(context.Context) { reconcileCalls++ },
+		RequestLifecycle:    func(context.Context) error { reconcileCalls++; return nil },
 	})
 	if err == nil || j.State != JournalStateRollbackCompleted || currentGenerationName(f.deviceDir) != gen1 || reconcileCalls != 1 {
 		t.Fatalf("expected ROLLBACK_COMPLETED back to %s with 1 reconcile, got j=%+v cur=%s calls=%d err=%v", gen1, j, currentGenerationName(f.deviceDir), reconcileCalls, err)
@@ -655,16 +703,18 @@ func TestRotateOperationalCredentialsResumesHTTP202SameCSR(t *testing.T) {
 			DeviceCertsDir:      f.deviceDir,
 			JournalPath:         journalPath,
 			PendingReenrollPath: pendingPath,
+			BootContextPath:     f.bootCtxPath,
+			LocalStatePath:      f.localPath,
 			LifecycleLockPath:   f.lockPath,
 			RebootRequiredPath:  rebootMarker,
 			HostEnvironment:     EnvProduction,
 			SkipEgressCheck:     true,
 			ExtraRootCAs:        serverPool,
-			LiveBootID:          "boot-202",
+			LiveBootID:          "boot-123",
 			Now:                 func() time.Time { return now },
 			ProbeUCentral:       func(context.Context, string) error { return nil },
 			ProbeGuestReadiness: func(context.Context, string, string) error { return nil },
-			RequestLifecycle:    func(context.Context) {},
+			RequestLifecycle:    func(context.Context) error { return nil },
 		}
 	}
 
@@ -734,7 +784,7 @@ func TestRequestBirthReenrollmentOnExpiry(t *testing.T) {
 		DeviceCertsDir:      f.deviceDir,
 		PendingReenrollPath: pendingReenroll,
 		RebootRequiredPath:  f.rebootPath,
-		RequestLifecycle:    func(context.Context) { calls++ },
+		RequestLifecycle:    func(context.Context) error { calls++; return nil },
 	}); err == nil || calls != 0 {
 		t.Fatalf("expected reboot-required to block expired-cert handoff (calls=%d err=%v)", calls, err)
 	}
@@ -748,7 +798,7 @@ func TestRequestBirthReenrollmentOnExpiry(t *testing.T) {
 		DeviceCertsDir:      f.deviceDir,
 		PendingReenrollPath: pendingReenroll,
 		RebootRequiredPath:  f.rebootPath,
-		RequestLifecycle:    func(context.Context) { calls++ },
+		RequestLifecycle:    func(context.Context) error { calls++; return nil },
 	}); err != nil || calls != 1 {
 		t.Fatalf("expected handoff to succeed with 1 lifecycle call, got calls=%d err=%v", calls, err)
 	}
@@ -856,9 +906,11 @@ func TestRotationRespectsResetMidProbeAndMidResume(t *testing.T) {
 				FactoryDir:         f.factoryDir,
 				DeviceCertsDir:     f.deviceDir,
 				JournalPath:        journalPath,
+				BootContextPath:    f.bootCtxPath,
+				LocalStatePath:     f.localPath,
 				LifecycleLockPath:  f.lockPath,
 				RebootRequiredPath: rebootMarker,
-				LiveBootID:         "boot-rst",
+				LiveBootID:         "boot-123",
 				Now:                func() time.Time { return f.now },
 				ReenrollFn: func(context.Context, ESTClientOptions) (*ESTEnrollmentResult, error) {
 					installGenCert(t, f, f.now.Add(-time.Hour), f.now.Add(180*24*time.Hour))
@@ -870,7 +922,7 @@ func TestRotationRespectsResetMidProbeAndMidResume(t *testing.T) {
 					return tc.probeErr
 				},
 				ProbeGuestReadiness: func(context.Context, string, string) error { return nil },
-				RequestLifecycle:    func(context.Context) { reconcileCalls++ },
+				RequestLifecycle:    func(context.Context) error { reconcileCalls++; return nil },
 			})
 			if err == nil {
 				t.Fatal("expected error when reset started mid-probe")
@@ -911,7 +963,7 @@ func TestRotationRespectsResetMidProbeAndMidResume(t *testing.T) {
 			return nil
 		},
 		ProbeGuestReadiness: func(context.Context, string, string) error { return nil },
-		RequestLifecycle:    func(context.Context) { reconcileCalls++ },
+		RequestLifecycle:    func(context.Context) error { reconcileCalls++; return nil },
 	})
 	if err == nil || reconcileCalls != 0 {
 		t.Fatalf("expected resume aborted on reset with 0 lifecycle calls, got calls=%d err=%v", reconcileCalls, err)
@@ -1038,7 +1090,7 @@ func TestResumePendingRotationHandlesExpiredAndObsoleteGeneration(t *testing.T) 
 		Now:                 func() time.Time { return f.now },
 		ProbeUCentral:       func(context.Context, string) error { probeCalls++; return nil },
 		ProbeGuestReadiness: func(context.Context, string, string) error { probeCalls++; return nil },
-		RequestLifecycle:    func(context.Context) { lifecycleCalls++ },
+		RequestLifecycle:    func(context.Context) error { lifecycleCalls++; return nil },
 	})
 	if !errors.Is(err, ErrPendingRotationExpiredToLifecycle) {
 		t.Fatalf("expected ErrPendingRotationExpiredToLifecycle, got j=%+v err=%v", j, err)
@@ -1071,7 +1123,7 @@ func TestResumePendingRotationHandlesExpiredAndObsoleteGeneration(t *testing.T) 
 		Now:                 func() time.Time { return f.now },
 		ProbeUCentral:       func(context.Context, string) error { probeCalls++; return nil },
 		ProbeGuestReadiness: func(context.Context, string, string) error { probeCalls++; return nil },
-		RequestLifecycle:    func(context.Context) { lifecycleCalls++ },
+		RequestLifecycle:    func(context.Context) error { lifecycleCalls++; return nil },
 	})
 	if !errors.Is(err, ErrPendingRotationSuperseded) || j.State != JournalStateRollbackCompleted || currentGenerationName(f.deviceDir) != gen3 || lifecycleCalls != 0 || probeCalls != 0 {
 		t.Fatalf("expected superseded reconcile keeping %s with 0 calls, got j=%+v cur=%s lc=%d probes=%d err=%v", gen3, j, currentGenerationName(f.deviceDir), lifecycleCalls, probeCalls, err)
@@ -1099,7 +1151,7 @@ func TestResumePendingRotationHandlesExpiredAndObsoleteGeneration(t *testing.T) 
 		Now:                 func() time.Time { return f.now },
 		ProbeUCentral:       func(context.Context, string) error { probeCalls++; return nil },
 		ProbeGuestReadiness: func(context.Context, string, string) error { probeCalls++; return nil },
-		RequestLifecycle:    func(context.Context) { lifecycleCalls++ },
+		RequestLifecycle:    func(context.Context) error { lifecycleCalls++; return nil },
 	})
 	if !errors.Is(err, ErrPendingRotationExpiredToLifecycle) || j.State != JournalStateRollbackCompleted || currentGenerationName(f.deviceDir) != gen4 || lifecycleCalls != 1 || probeCalls != 0 {
 		t.Fatalf("expected obsolete+expired handoff keeping %s with 1 lifecycle call, got j=%+v cur=%s lc=%d probes=%d err=%v", gen4, j, currentGenerationName(f.deviceDir), lifecycleCalls, probeCalls, err)
@@ -1117,6 +1169,7 @@ func TestSingleActivationLockCoversPreparedThroughFilesInstalled(t *testing.T) {
 
 	enteredInstall := make(chan struct{})
 	releaseInstall := make(chan struct{})
+	rotateDone := make(chan struct{})
 	recoveryDone := make(chan struct{})
 	var recJournal *RotationJournal
 	var recFlag bool
@@ -1124,7 +1177,12 @@ func TestSingleActivationLockCoversPreparedThroughFilesInstalled(t *testing.T) {
 	var lockFreeDuringProbe bool
 
 	go func() {
-		<-enteredInstall
+		defer close(recoveryDone)
+		select {
+		case <-enteredInstall:
+		case <-rotateDone:
+			return
+		}
 		// Confirm PREPARED is on disk while current already switched, yet recovery blocks on the lock
 		// and sees COMMITTED (NOT PREPARED) once released — so it CANNOT roll back the live rotation.
 		recJournal, recFlag, recErr = RecoverAbandonedPreparedRotation(RenewalOptions{
@@ -1134,11 +1192,14 @@ func TestSingleActivationLockCoversPreparedThroughFilesInstalled(t *testing.T) {
 			RebootRequiredPath: rebootMarker,
 			Now:                func() time.Time { return f.now },
 		})
-		close(recoveryDone)
 	}()
 
 	go func() {
-		<-enteredInstall
+		select {
+		case <-enteredInstall:
+		case <-rotateDone:
+			return
+		}
 		time.Sleep(100 * time.Millisecond)
 		// Prove lock is still held while paused between symlink switch and FILES_INSTALLED.
 		if lErr := withAuthLock(f.lockPath, 50*time.Millisecond, func() error { return nil }); lErr == nil {
@@ -1151,9 +1212,11 @@ func TestSingleActivationLockCoversPreparedThroughFilesInstalled(t *testing.T) {
 		FactoryDir:         f.factoryDir,
 		DeviceCertsDir:     f.deviceDir,
 		JournalPath:        journalPath,
+		BootContextPath:    f.bootCtxPath,
+		LocalStatePath:     f.localPath,
 		LifecycleLockPath:  f.lockPath,
 		RebootRequiredPath: rebootMarker,
-		LiveBootID:         "boot-lock",
+		LiveBootID:         "boot-123",
 		Now:                func() time.Time { return f.now },
 		ReenrollFn: func(_ context.Context, estOpts ESTClientOptions) (*ESTEnrollmentResult, error) {
 			opCert, opKeyPEM := newTestOpCertAndKey(t, f, f.now.Add(-time.Hour), f.now.Add(180*24*time.Hour))
@@ -1180,8 +1243,9 @@ func TestSingleActivationLockCoversPreparedThroughFilesInstalled(t *testing.T) {
 			return nil
 		},
 		ProbeGuestReadiness: func(context.Context, string, string) error { return nil },
-		RequestLifecycle:    func(context.Context) {},
+		RequestLifecycle:    func(context.Context) error { return nil },
 	})
+	close(rotateDone)
 	<-recoveryDone
 	if err != nil || j.State != JournalStateCommitted {
 		t.Fatalf("expected live rotation to COMMIT, got j=%+v err=%v", j, err)
@@ -1260,5 +1324,163 @@ func TestRecoverAbandonedPreparedRotation(t *testing.T) {
 	seedPrepared(gen2, gen2, "999")
 	if j, rec, err = RecoverAbandonedPreparedRotation(opts); err == nil || rec || j.State != JournalStatePrepared {
 		t.Fatalf("expected failed recovery to keep PREPARED, got rec=%v j=%+v err=%v", rec, j, err)
+	}
+}
+
+func TestRequestLifecycleReconcileFailurePropagates(t *testing.T) {
+	f := newLifecycleFixture(t, true, true)
+	gen1 := installGenCert(t, f, f.now.Add(-time.Hour), f.now.Add(180*24*time.Hour))
+	gen2 := installGenCert(t, f, f.now.Add(-time.Hour), f.now.Add(180*24*time.Hour))
+	journalPath := filepath.Join(t.TempDir(), "operational-rotation.json")
+	pendingReenroll := filepath.Join(f.deviceDir, PendingReenrollFileName)
+	rebootMarker := filepath.Join(t.TempDir(), "reboot-required")
+
+	// 1. Fake systemctl returning exit 1 surfaces error from RequestBirthReenrollmentOnExpiry.
+	binDir := filepath.Join(t.TempDir(), "bin")
+	_ = os.MkdirAll(binDir, 0o755)
+	fakeSystemctl := filepath.Join(binDir, "systemctl")
+	_ = os.WriteFile(fakeSystemctl, []byte("#!/bin/sh\necho 'unit masked' >&2\nexit 1\n"), 0o755)
+	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+
+	err := RequestBirthReenrollmentOnExpiry(context.Background(), RenewalOptions{
+		DeviceCertsDir:      f.deviceDir,
+		PendingReenrollPath: pendingReenroll,
+		RebootRequiredPath:  rebootMarker,
+	})
+	if err == nil || !strings.Contains(err.Error(), "olg-pki2.service") || !strings.Contains(err.Error(), "unit masked") {
+		t.Fatalf("expected systemctl scheduling error with stderr, got %v", err)
+	}
+
+	// 2. rollbackAndPersist also includes the scheduling error when post-rollback handoff fails.
+	j := RotationJournal{State: JournalStateFilesInstalled, Generation: gen2, PreviousGeneration: gen1}
+	rbErr := rollbackAndPersist(context.Background(), RenewalOptions{
+		DeviceCertsDir:     f.deviceDir,
+		JournalPath:        journalPath,
+		LifecycleLockPath:  f.lockPath,
+		RebootRequiredPath: rebootMarker,
+		Now:                func() time.Time { return f.now },
+	}.withDefaults(), &j, gen1, "probe 1", errors.New("remote error: tls: bad certificate"))
+	if rbErr == nil || !strings.Contains(rbErr.Error(), "olg-pki2.service") || !strings.Contains(rbErr.Error(), "bad certificate") {
+		t.Fatalf("expected rollback error to include both probe and systemctl failure, got %v", rbErr)
+	}
+	if j.State != JournalStateRollbackCompleted || currentGenerationName(f.deviceDir) != gen1 {
+		t.Fatalf("expected rollback to still complete to %s, got j=%+v cur=%s", gen1, j, currentGenerationName(f.deviceDir))
+	}
+}
+
+func TestRotateOperationalCredentialsRequiresFactoryVerified(t *testing.T) {
+	// 1. Valid existing operational credentials + factory_verified=false ->
+	//    zero EST calls, unchanged `current`, and no rotation journal created.
+	f := newLifecycleFixture(t, false, true)
+	gen1 := installGenCert(t, f, f.now.Add(-time.Hour), f.now.Add(180*24*time.Hour))
+	journalPath := filepath.Join(t.TempDir(), "operational-rotation.json")
+	rebootMarker := filepath.Join(t.TempDir(), "reboot-required")
+
+	estCalls := 0
+	j, err := RotateOperationalCredentials(context.Background(), RenewalOptions{
+		FactoryDir:         f.factoryDir,
+		DeviceCertsDir:     f.deviceDir,
+		JournalPath:        journalPath,
+		BootContextPath:    f.bootCtxPath,
+		LocalStatePath:     f.localPath,
+		LifecycleLockPath:  f.lockPath,
+		RebootRequiredPath: rebootMarker,
+		LiveBootID:         "boot-123",
+		Now:                func() time.Time { return f.now },
+		ReenrollFn: func(context.Context, ESTClientOptions) (*ESTEnrollmentResult, error) {
+			estCalls++
+			_ = installGenCert(t, f, f.now.Add(-time.Hour), f.now.Add(2*365*24*time.Hour))
+			return &ESTEnrollmentResult{Mode: "reenroll", Serial: f.serial}, nil
+		},
+		ProbeUCentral:       func(context.Context, string) error { return nil },
+		ProbeGuestReadiness: func(context.Context, string, string) error { return nil },
+	})
+	if err == nil || !strings.Contains(err.Error(), "factory identity not verified") {
+		t.Fatalf("expected factory verification error, got err=%v", err)
+	}
+	if j != nil || estCalls != 0 {
+		t.Fatalf("expected 0 EST calls and nil journal, got estCalls=%d journal=%+v", estCalls, j)
+	}
+	if got := currentGenerationName(f.deviceDir); got != gen1 {
+		t.Fatalf("expected current unchanged on %s, got %s", gen1, got)
+	}
+	if _, statErr := os.Stat(journalPath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected no rotation journal created, got statErr=%v", statErr)
+	}
+
+	// 2. factory_verified flips to false mid-EST -> ActivateFn aborts before writing PREPARED or switching current.
+	for _, tc := range []struct {
+		name      string
+		mutateCtx func(bc *BootPKI2Context)
+		wantErr   string
+	}{
+		{
+			name: "factory_verified_flipped_false",
+			mutateCtx: func(bc *BootPKI2Context) {
+				bc.FactoryVerified = false
+			},
+			wantErr: "factory identity not verified",
+		},
+		{
+			name: "execution_id_superseded",
+			mutateCtx: func(bc *BootPKI2Context) {
+				bc.ExecutionID = "exec-2"
+			},
+			wantErr: "execution_id superseded",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fOk := newLifecycleFixture(t, true, true)
+			prev := installGenCert(t, fOk, fOk.now.Add(-time.Hour), fOk.now.Add(180*24*time.Hour))
+			jPath := filepath.Join(t.TempDir(), "operational-rotation.json")
+			rMarker := filepath.Join(t.TempDir(), "reboot-required")
+
+			_, err := RotateOperationalCredentials(context.Background(), RenewalOptions{
+				FactoryDir:         fOk.factoryDir,
+				DeviceCertsDir:     fOk.deviceDir,
+				JournalPath:        jPath,
+				BootContextPath:    fOk.bootCtxPath,
+				LocalStatePath:     fOk.localPath,
+				LifecycleLockPath:  fOk.lockPath,
+				RebootRequiredPath: rMarker,
+				LiveBootID:         "boot-123",
+				Now:                func() time.Time { return fOk.now },
+				ReenrollFn: func(_ context.Context, estOpts ESTClientOptions) (*ESTEnrollmentResult, error) {
+					raw, readErr := os.ReadFile(fOk.bootCtxPath)
+					if readErr != nil {
+						return nil, readErr
+					}
+					var bc BootPKI2Context
+					if uErr := json.Unmarshal(raw, &bc); uErr != nil {
+						return nil, uErr
+					}
+					tc.mutateCtx(&bc)
+					updated, _ := json.Marshal(bc)
+					if wErr := os.WriteFile(fOk.bootCtxPath, updated, 0o600); wErr != nil {
+						return nil, wErr
+					}
+					opCert, opKeyPEM := newTestOpCertAndKey(t, fOk, fOk.now.Add(-time.Hour), fOk.now.Add(2*365*24*time.Hour))
+					activateFn := func(newGen string, installFn func() error) error {
+						return estOpts.ActivateFn(fOk.serial, newGen, installFn)
+					}
+					opPEM, opCA, keyPEM, iErr := installOperationalCredentialsWithActivate(fOk.deviceDir, opCert, []*x509.Certificate{fOk.intCA.Cert}, opKeyPEM, nil, activateFn)
+					if iErr != nil {
+						return nil, iErr
+					}
+					return &ESTEnrollmentResult{Mode: "reenroll", Serial: fOk.serial, OperationalPEM: opPEM, OperationalCA: opCA, PrivateKeyPath: keyPEM}, nil
+				},
+				ProbeUCentral:       func(context.Context, string) error { return nil },
+				ProbeGuestReadiness: func(context.Context, string, string) error { return nil },
+			})
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
+			}
+			if got := currentGenerationName(fOk.deviceDir); got != prev {
+				t.Fatalf("expected current unchanged on %s, got %s", prev, got)
+			}
+			if _, statErr := os.Stat(jPath); !os.IsNotExist(statErr) {
+				t.Fatalf("expected no rotation journal written when activation auth failed, got statErr=%v", statErr)
+			}
+		})
 	}
 }

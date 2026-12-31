@@ -67,7 +67,7 @@ func run(args []string, stdout, stderr io.Writer, inspector pki2.HardwareInspect
 	case "status":
 		return runStatusMode(*localStatePath, *cloudStatePath, *output, stdout, stderr)
 	case "check-expiry":
-		return runCheckExpiryMode(*hostCfgPath, *deviceCertsDir, *journalPath, *rebootReqPath, *lifecycleLockPath, *factoryDir, *operationalCA, *estURL, *composeFile, *vyosDomain, *envFlag, *output, *rotate, stdout, stderr)
+		return runCheckExpiryMode(*hostCfgPath, *deviceCertsDir, *journalPath, *bootContextPath, *localStatePath, *rebootReqPath, *lifecycleLockPath, *factoryDir, *operationalCA, *estURL, *composeFile, *vyosDomain, *envFlag, *output, *rotate, stdout, stderr)
 	case "recover-rotation":
 		return runRecoverRotationMode(*journalPath, *deviceCertsDir, stdout, stderr)
 	case "verify-factory":
@@ -361,7 +361,7 @@ func runStatusMode(localStatePath, cloudStatePath, output string, stdout, stderr
 // runCheckExpiryMode checks for unresolved rotation transactions before the expiry fast path.
 // By default it runs in audit-only mode; with --rotate it executes transactional 4-phase rotation
 // using ProbeUCentral and ProbeGuestReadiness.
-func runCheckExpiryMode(hostCfgPath, deviceCertsDir, journalPath, rebootReqPath, lifecycleLockPath, factoryDir, opCAPath, estURL, composeFile, vyosDomain, envFlag, output string, rotate bool, stdout, stderr io.Writer) int {
+func runCheckExpiryMode(hostCfgPath, deviceCertsDir, journalPath, bootContextPath, localStatePath, rebootReqPath, lifecycleLockPath, factoryDir, opCAPath, estURL, composeFile, vyosDomain, envFlag, output string, rotate bool, stdout, stderr io.Writer) int {
 	effectiveEnv, err := resolveEffectiveEnvironment(hostCfgPath, envFlag)
 	if err != nil {
 		fmt.Fprintf(stderr, "%s: %v\n", pki2.ErrCodeEnvironmentMismatch, err)
@@ -514,6 +514,8 @@ func runCheckExpiryMode(hostCfgPath, deviceCertsDir, journalPath, rebootReqPath,
 		DeviceCertsDir:     deviceCertsDir,
 		OperationalCAPath:  opCAPath,
 		JournalPath:        journalPath,
+		BootContextPath:    bootContextPath,
+		LocalStatePath:     localStatePath,
 		LifecycleLockPath:  lifecycleLockPath,
 		RebootRequiredPath: rebootReqPath,
 		HostEnvironment:    effectiveEnv,

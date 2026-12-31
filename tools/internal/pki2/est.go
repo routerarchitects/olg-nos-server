@@ -965,7 +965,7 @@ func writeAtomicFile(path string, data []byte, mode os.FileMode) error {
 		return fmt.Errorf("est: rename to %q: %w", path, err)
 	}
 	cleanup = false
-	return nil
+	return syncDir(filepath.Dir(path))
 }
 
 func replaceSymlink(target, linkPath string) error {

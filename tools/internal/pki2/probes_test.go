@@ -136,9 +136,29 @@ func TestProbeUCentralActivation(t *testing.T) {
 			wantNil: true,
 		},
 		{
-			name:      "connected followed by explicit TLS rejection",
-			logs:      "[WS STATE] Changed to: connected\nws: session sess-2 ended: x509: certificate expired\n",
+			name:      "connected followed by explicit remote client-cert alert",
+			logs:      "[WS STATE] Changed to: connected\nws: session sess-2 ended: remote error: tls: certificate expired\n",
 			wantTrans: false,
+		},
+		{
+			name:      "expired controller certificate stays transient",
+			logs:      "ws: dial failed: tls: failed to verify certificate: x509: certificate has expired or is not yet valid\n",
+			wantTrans: true,
+		},
+		{
+			name:      "local x509 certificate expired stays transient",
+			logs:      "[WS STATE] Changed to: connected\nws: session sess-2 ended: x509: certificate expired\n",
+			wantTrans: true,
+		},
+		{
+			name:      "ambiguous tls handshake failure stays transient",
+			logs:      "ws: dial failed: remote error: tls: handshake failure\n",
+			wantTrans: true,
+		},
+		{
+			name:      "unrelated remote tls alert stays transient",
+			logs:      "ws: dial failed: remote error: tls: internal error\n",
+			wantTrans: true,
 		},
 		{
 			name:      "ambiguous bad handshake stays transient",

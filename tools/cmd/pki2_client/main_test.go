@@ -550,6 +550,29 @@ func TestCheckExpiryExpiredCertRoutesToLifecycle(t *testing.T) {
 	if err != nil || !strings.Contains(string(called), "start --no-block olg-pki2.service") {
 		t.Fatalf("expected systemctl start --no-block olg-pki2.service, got %q (err=%v)", string(called), err)
 	}
+
+	// When systemctl exits 1, check-expiry --rotate must report failure and exit nonzero
+	// instead of printing CERT_EXPIRED_LIFECYCLE_REQUESTED.
+	_ = os.WriteFile(fakeSystemctl, []byte("#!/bin/sh\necho 'Failed to start olg-pki2.service' >&2\nexit 1\n"), 0o755)
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{
+		"--mode", "check-expiry",
+		"--rotate",
+		"--device-certs-dir", deviceDir,
+		"--host-config", hostCfgPath,
+		"--journal-file", journalPath,
+		"--reboot-required", rebootPath,
+	}, &stdout, &stderr, stubInspector{})
+	if code == 0 {
+		t.Fatalf("expected nonzero exit when systemctl fails, got stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}
+	if strings.Contains(stdout.String(), "CERT_EXPIRED_LIFECYCLE_REQUESTED") {
+		t.Fatalf("must not report CERT_EXPIRED_LIFECYCLE_REQUESTED when systemctl fails, got stdout=%q", stdout.String())
+	}
+	if !strings.Contains(stderr.String(), "Failed to start olg-pki2.service") {
+		t.Fatalf("expected systemctl failure reason on stderr, got %q", stderr.String())
+	}
 }
 
 func TestCheckExpiryPreparedRecoveryAndReadOnly(t *testing.T) {

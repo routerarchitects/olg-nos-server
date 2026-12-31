@@ -244,17 +244,18 @@ func evaluateUCentralProbeLogs(logs string) (liveConnected bool, rejection strin
 	return strings.EqualFold(lastState, "connected") && !sessionEnded, latestRejection
 }
 
+// detectMTLSHandshakeRejection returns a matched server-sent TLS alert only when the peer
+// explicitly rejected the appliance's client certificate. Local server-cert verification errors
+// (x509:*), ambiguous handshake failures, and unrelated server alerts (e.g. internal error)
+// return "" so Probe 1 treats them as transient and preserves FILES_INSTALLED.
 func detectMTLSHandshakeRejection(line string) string {
 	lower := strings.ToLower(line)
 	for _, marker := range []string{
-		"bad certificate",
-		"certificate revoked",
-		"unknown certificate",
-		"certificate expired",
-		"unknown ca",
-		"x509:",
-		"handshake failure",
-		"remote error: tls:",
+		"remote error: tls: bad certificate",
+		"remote error: tls: certificate revoked",
+		"remote error: tls: unknown certificate",
+		"remote error: tls: certificate expired",
+		"remote error: tls: unknown ca",
 	} {
 		if strings.Contains(lower, marker) {
 			return marker

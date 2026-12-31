@@ -1226,12 +1226,27 @@ func restartDockerContainerByID(ctx context.Context, containerID string) error {
 }
 
 func requestLifecycleReconcile(ctx context.Context) {
-	if _, lookErr := exec.LookPath("systemctl"); lookErr != nil {
-		return
+	if err := requestLifecycleReconcileErr(ctx); err != nil {
+		fmt.Fprintf(os.Stderr, "pki2: WARNING failed to schedule olg-pki2.service: %v\n", err)
+	}
+}
+
+func requestLifecycleReconcileErr(ctx context.Context) error {
+	systemctlPath, lookErr := exec.LookPath("systemctl")
+	if lookErr != nil {
+		return fmt.Errorf("systemctl not found in PATH: %w", lookErr)
 	}
 	tCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	_ = exec.CommandContext(tCtx, "systemctl", "start", "--no-block", "olg-pki2.service").Run()
+	out, err := exec.CommandContext(tCtx, systemctlPath, "start", "--no-block", "olg-pki2.service").CombinedOutput()
+	if err != nil {
+		msg := strings.TrimSpace(string(out))
+		if msg != "" {
+			return fmt.Errorf("systemctl start --no-block olg-pki2.service failed: %w (%s)", err, msg)
+		}
+		return fmt.Errorf("systemctl start --no-block olg-pki2.service failed: %w", err)
+	}
+	return nil
 }
 
 // DefaultApplyDiscoveryCandidate updates ucentral-client's config.json (`cloud.url` and `cloud.tls.server_name`)

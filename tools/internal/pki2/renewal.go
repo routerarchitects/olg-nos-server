@@ -127,6 +127,8 @@ type RenewalOptions struct {
 	OperationalCAPath  string
 	JournalPath            string
 	PendingReenrollPath    string
+	BootContextPath        string
+	LocalStatePath         string
 	LifecycleLockPath      string
 	RebootRequiredPath string
 	HostEnvironment    Environment
@@ -137,7 +139,7 @@ type RenewalOptions struct {
 	ReenrollFn         func(ctx context.Context, opts ESTClientOptions) (*ESTEnrollmentResult, error)
 	ProbeUCentral          func(ctx context.Context, generation string) error
 	ProbeGuestReadiness    func(ctx context.Context, generation, certPath string) error
-	RequestLifecycle       func(ctx context.Context)
+	RequestLifecycle       func(ctx context.Context) error
 	LiveBootID             string // optional override for tests; defaults to /proc/sys/kernel/random/boot_id
 }
 
@@ -154,6 +156,12 @@ func (o RenewalOptions) withDefaults() RenewalOptions {
 	if strings.TrimSpace(o.PendingReenrollPath) == "" {
 		o.PendingReenrollPath = filepath.Join(o.DeviceCertsDir, PendingReenrollFileName)
 	}
+	if strings.TrimSpace(o.BootContextPath) == "" {
+		o.BootContextPath = DefaultBootContextPath
+	}
+	if strings.TrimSpace(o.LocalStatePath) == "" {
+		o.LocalStatePath = DefaultLocalStatePath
+	}
 	if strings.TrimSpace(o.LifecycleLockPath) == "" {
 		o.LifecycleLockPath = DefaultLifecycleLockPath
 	}
@@ -169,7 +177,7 @@ func (o RenewalOptions) withDefaults() RenewalOptions {
 		}
 	}
 	if o.RequestLifecycle == nil {
-		o.RequestLifecycle = requestLifecycleReconcile
+		o.RequestLifecycle = requestLifecycleReconcileErr
 	}
 	return o
 }
@@ -222,6 +230,14 @@ func RotateOperationalCredentials(ctx context.Context, opts RenewalOptions) (*Ro
 		return nil, mErr
 	}
 
+	// Fail closed BEFORE invoking EST if current boot authorization (local READY, boot_id,
+	// reset marker, factory_verified=true, valid serial) is not satisfied.
+	bootCtx, authErr := authorizeRenewalBoot(ctx, opts, "")
+	if authErr != nil {
+		return nil, fmt.Errorf("rotation authorization rejected before EST: %w", authErr)
+	}
+	authorizedExecID := bootCtx.ExecutionID
+
 	prevGen := currentGenerationName(opts.DeviceCertsDir)
 
 	// Phase 1: Re-enroll & validate candidate credentials before modifying active state or journal.
@@ -246,8 +262,8 @@ func RotateOperationalCredentials(ctx context.Context, opts RenewalOptions) (*Ro
 	var journal RotationJournal
 	estOpts.BeforeActivate = func(serial, candidateGen string) error {
 		return withAuthLock(opts.LifecycleLockPath, 10*time.Second, func() error {
-			if err := ensureNotResetting(opts.RebootRequiredPath, "rotation aborted"); err != nil {
-				return err
+			if _, authErr := authorizeRenewalBoot(ctx, opts, authorizedExecID); authErr != nil {
+				return fmt.Errorf("rotation aborted before activation: %w", authErr)
 			}
 			if cur := currentGenerationName(opts.DeviceCertsDir); cur != prevGen {
 				return fmt.Errorf("rotation aborted: active generation changed from %q to %q", prevGen, cur)
@@ -269,8 +285,8 @@ func RotateOperationalCredentials(ctx context.Context, opts RenewalOptions) (*Ro
 	}
 	estOpts.ActivateFn = func(serial, candidateGen string, installFn func() error) error {
 		return withAuthLock(opts.LifecycleLockPath, 10*time.Second, func() error {
-			if err := ensureNotResetting(opts.RebootRequiredPath, "rotation aborted"); err != nil {
-				return err
+			if _, authErr := authorizeRenewalBoot(ctx, opts, authorizedExecID); authErr != nil {
+				return fmt.Errorf("rotation aborted before activation: %w", authErr)
 			}
 			if cur := currentGenerationName(opts.DeviceCertsDir); cur != prevGen {
 				return fmt.Errorf("rotation aborted: active generation changed from %q to %q", prevGen, cur)
@@ -313,8 +329,8 @@ func RotateOperationalCredentials(ctx context.Context, opts RenewalOptions) (*Ro
 	newGen := currentGenerationName(opts.DeviceCertsDir)
 	if !preparedSaved || !filesInstalledSaved {
 		if err := withAuthLock(opts.LifecycleLockPath, 10*time.Second, func() error {
-			if err := ensureNotResetting(opts.RebootRequiredPath, "rotation aborted"); err != nil {
-				return err
+			if _, authErr := authorizeRenewalBoot(ctx, opts, authorizedExecID); authErr != nil {
+				return fmt.Errorf("rotation aborted before activation: %w", authErr)
 			}
 			if cur := currentGenerationName(opts.DeviceCertsDir); cur != newGen {
 				return fmt.Errorf("rotation aborted: active generation changed from %q to %q", newGen, cur)
@@ -414,6 +430,23 @@ func RecoverAbandonedPreparedRotation(opts RenewalOptions) (*RotationJournal, bo
 		return nil
 	})
 	return out, recovered, lockErr
+}
+
+func authorizeRenewalBoot(ctx context.Context, opts RenewalOptions, expectedExecID string) (*BootPKI2Context, error) {
+	readBootID := func() (string, error) {
+		bid := firstNonEmpty(opts.LiveBootID, ReadLiveBootID())
+		if bid == "" {
+			return "", errors.New("unable to read live kernel boot_id")
+		}
+		return bid, nil
+	}
+	bootCtx, _, err := validateCurrentAuthorization(ctx, LifecycleOptions{
+		BootContextPath:    opts.BootContextPath,
+		LocalStatePath:     opts.LocalStatePath,
+		RebootRequiredPath: opts.RebootRequiredPath,
+		ReadBootID:         readBootID,
+	}, expectedExecID)
+	return bootCtx, err
 }
 
 func ensureNotResetting(rebootRequiredPath, prefix string) error {
@@ -663,16 +696,19 @@ func rollbackAndPersist(ctx context.Context, opts RenewalOptions, journal *Rotat
 		}
 		return nil
 	})
+	var reqErr error
 	if rolledBack && opts.RequestLifecycle != nil {
 		if rErr := ensureNotResetting(opts.RebootRequiredPath, "skipping post-rollback lifecycle request"); rErr == nil {
 			reconcileCtx := context.Background()
 			if ctx != nil {
 				reconcileCtx = context.WithoutCancel(ctx)
 			}
-			opts.RequestLifecycle(reconcileCtx)
+			if reqErr = opts.RequestLifecycle(reconcileCtx); reqErr != nil {
+				fmt.Fprintf(os.Stderr, "pki2 renewal: ERROR post-rollback lifecycle reconciliation request failed: %v\n", reqErr)
+			}
 		}
 	}
-	return errors.Join(probeErr, lockErr, rbErr, jErr)
+	return errors.Join(probeErr, lockErr, rbErr, jErr, reqErr)
 }
 
 // RecoverPendingRotation implements REQ-OLG-REN-07.3 cold-boot crash recovery:
@@ -1042,7 +1078,9 @@ func RequestBirthReenrollmentOnExpiry(ctx context.Context, opts RenewalOptions) 
 		return fmt.Errorf("remove stale pending reenroll state %q: %w", opts.PendingReenrollPath, err)
 	}
 	if opts.RequestLifecycle != nil {
-		opts.RequestLifecycle(ctx)
+		if err := opts.RequestLifecycle(ctx); err != nil {
+			return fmt.Errorf("request olg-pki2.service reconciliation: %w", err)
+		}
 	}
 	return nil
 }
