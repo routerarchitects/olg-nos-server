@@ -67,7 +67,7 @@ func run(args []string, stdout, stderr io.Writer, inspector pki2.HardwareInspect
 	case "status":
 		return runStatusMode(*localStatePath, *cloudStatePath, *output, stdout, stderr)
 	case "check-expiry":
-		return runCheckExpiryMode(*hostCfgPath, *deviceCertsDir, *journalPath, *rebootReqPath, *factoryDir, *operationalCA, *estURL, *composeFile, *vyosDomain, *envFlag, *output, *rotate, stdout, stderr)
+		return runCheckExpiryMode(*hostCfgPath, *deviceCertsDir, *journalPath, *rebootReqPath, *lifecycleLockPath, *factoryDir, *operationalCA, *estURL, *composeFile, *vyosDomain, *envFlag, *output, *rotate, stdout, stderr)
 	case "recover-rotation":
 		return runRecoverRotationMode(*journalPath, *deviceCertsDir, stdout, stderr)
 	case "verify-factory":
@@ -361,7 +361,7 @@ func runStatusMode(localStatePath, cloudStatePath, output string, stdout, stderr
 // runCheckExpiryMode checks for unresolved rotation transactions before the expiry fast path.
 // By default it runs in audit-only mode; with --rotate it executes transactional 4-phase rotation
 // using ProbeUCentral and ProbeGuestReadiness.
-func runCheckExpiryMode(hostCfgPath, deviceCertsDir, journalPath, rebootReqPath, factoryDir, opCAPath, estURL, composeFile, vyosDomain, envFlag, output string, rotate bool, stdout, stderr io.Writer) int {
+func runCheckExpiryMode(hostCfgPath, deviceCertsDir, journalPath, rebootReqPath, lifecycleLockPath, factoryDir, opCAPath, estURL, composeFile, vyosDomain, envFlag, output string, rotate bool, stdout, stderr io.Writer) int {
 	effectiveEnv, err := resolveEffectiveEnvironment(hostCfgPath, envFlag)
 	if err != nil {
 		fmt.Fprintf(stderr, "%s: %v\n", pki2.ErrCodeEnvironmentMismatch, err)
@@ -377,6 +377,24 @@ func runCheckExpiryMode(hostCfgPath, deviceCertsDir, journalPath, rebootReqPath,
 				fmt.Fprintf(stderr, "pki2_client: check-expiry: invalid rotation journal %q: %v\n", journalPath, uErr)
 				return 1
 			}
+			if journal.State == pki2.JournalStatePrepared && rotate {
+				rec, recovered, pErr := pki2.RecoverAbandonedPreparedRotation(pki2.RenewalOptions{
+					DeviceCertsDir:     deviceCertsDir,
+					JournalPath:        journalPath,
+					LifecycleLockPath:  lifecycleLockPath,
+					RebootRequiredPath: rebootReqPath,
+				})
+				if pErr != nil {
+					fmt.Fprintf(stderr, "pki2_client: recover abandoned PREPARED rotation: %v\n", pErr)
+					return 1
+				}
+				if recovered || rec == nil || (rec.State != pki2.JournalStatePrepared && rec.State != pki2.JournalStateFilesInstalled) {
+					// Consistent generation restored (or already finalized); proceed to normal expiry check / renewal / Birth handoff.
+					journal = pki2.RotationJournal{}
+				} else {
+					journal = *rec
+				}
+			}
 			if journal.State == pki2.JournalStatePrepared || journal.State == pki2.JournalStateFilesInstalled {
 				liveBootID := pki2.ReadLiveBootID()
 				if rotate && journal.State == pki2.JournalStateFilesInstalled &&
@@ -388,6 +406,7 @@ func runCheckExpiryMode(hostCfgPath, deviceCertsDir, journalPath, rebootReqPath,
 						DeviceCertsDir:     deviceCertsDir,
 						OperationalCAPath:  opCAPath,
 						JournalPath:        journalPath,
+						LifecycleLockPath:  lifecycleLockPath,
 						RebootRequiredPath: rebootReqPath,
 						HostEnvironment:    effectiveEnv,
 						ProbeUCentral: func(pCtx context.Context, gen string) error {
@@ -467,6 +486,7 @@ func runCheckExpiryMode(hostCfgPath, deviceCertsDir, journalPath, rebootReqPath,
 		defer cancel()
 		if err := pki2.RequestBirthReenrollmentOnExpiry(ctx, pki2.RenewalOptions{
 			DeviceCertsDir:     deviceCertsDir,
+			LifecycleLockPath:  lifecycleLockPath,
 			RebootRequiredPath: rebootReqPath,
 		}); err != nil {
 			fmt.Fprintf(stderr, "pki2_client: expired-cert lifecycle handoff: %v\n", err)
@@ -494,6 +514,7 @@ func runCheckExpiryMode(hostCfgPath, deviceCertsDir, journalPath, rebootReqPath,
 		DeviceCertsDir:     deviceCertsDir,
 		OperationalCAPath:  opCAPath,
 		JournalPath:        journalPath,
+		LifecycleLockPath:  lifecycleLockPath,
 		RebootRequiredPath: rebootReqPath,
 		HostEnvironment:    effectiveEnv,
 		ProbeUCentral: func(pCtx context.Context, gen string) error {

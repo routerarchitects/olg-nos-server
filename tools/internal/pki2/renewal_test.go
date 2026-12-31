@@ -1108,3 +1108,157 @@ func TestResumePendingRotationHandlesExpiredAndObsoleteGeneration(t *testing.T) 
 		t.Fatalf("expected stale pending-reenroll.json removed on obsolete+expired handoff, got err=%v", statErr)
 	}
 }
+
+func TestSingleActivationLockCoversPreparedThroughFilesInstalled(t *testing.T) {
+	f := newLifecycleFixture(t, true, true)
+	gen1 := installGenCert(t, f, f.now.Add(-time.Hour), f.now.Add(180*24*time.Hour))
+	journalPath := filepath.Join(t.TempDir(), "operational-rotation.json")
+	rebootMarker := filepath.Join(t.TempDir(), "reboot-required")
+
+	enteredInstall := make(chan struct{})
+	releaseInstall := make(chan struct{})
+	recoveryDone := make(chan struct{})
+	var recJournal *RotationJournal
+	var recFlag bool
+	var recErr error
+	var lockFreeDuringProbe bool
+
+	go func() {
+		<-enteredInstall
+		// Confirm PREPARED is on disk while current already switched, yet recovery blocks on the lock
+		// and sees COMMITTED (NOT PREPARED) once released — so it CANNOT roll back the live rotation.
+		recJournal, recFlag, recErr = RecoverAbandonedPreparedRotation(RenewalOptions{
+			DeviceCertsDir:     f.deviceDir,
+			JournalPath:        journalPath,
+			LifecycleLockPath:  f.lockPath,
+			RebootRequiredPath: rebootMarker,
+			Now:                func() time.Time { return f.now },
+		})
+		close(recoveryDone)
+	}()
+
+	go func() {
+		<-enteredInstall
+		time.Sleep(100 * time.Millisecond)
+		// Prove lock is still held while paused between symlink switch and FILES_INSTALLED.
+		if lErr := withAuthLock(f.lockPath, 50*time.Millisecond, func() error { return nil }); lErr == nil {
+			t.Errorf("expected LifecycleLockPath to remain held between symlink switch and FILES_INSTALLED")
+		}
+		close(releaseInstall)
+	}()
+
+	j, err := RotateOperationalCredentials(context.Background(), RenewalOptions{
+		FactoryDir:         f.factoryDir,
+		DeviceCertsDir:     f.deviceDir,
+		JournalPath:        journalPath,
+		LifecycleLockPath:  f.lockPath,
+		RebootRequiredPath: rebootMarker,
+		LiveBootID:         "boot-lock",
+		Now:                func() time.Time { return f.now },
+		ReenrollFn: func(_ context.Context, estOpts ESTClientOptions) (*ESTEnrollmentResult, error) {
+			opCert, opKeyPEM := newTestOpCertAndKey(t, f, f.now.Add(-time.Hour), f.now.Add(180*24*time.Hour))
+			activateFn := func(newGen string, installFn func() error) error {
+				return estOpts.ActivateFn(f.serial, newGen, func() error {
+					if err := installFn(); err != nil {
+						return err
+					}
+					close(enteredInstall)
+					<-releaseInstall
+					return nil
+				})
+			}
+			opPEM, opCA, keyPEM, err := installOperationalCredentialsWithActivate(f.deviceDir, opCert, []*x509.Certificate{f.intCA.Cert}, opKeyPEM, nil, activateFn)
+			if err != nil {
+				return nil, err
+			}
+			return &ESTEnrollmentResult{Mode: "reenroll", Serial: f.serial, OperationalPEM: opPEM, OperationalCA: opCA, PrivateKeyPath: keyPEM}, nil
+		},
+		ProbeUCentral: func(context.Context, string) error {
+			if lErr := withAuthLock(f.lockPath, 200*time.Millisecond, func() error { return nil }); lErr == nil {
+				lockFreeDuringProbe = true
+			}
+			return nil
+		},
+		ProbeGuestReadiness: func(context.Context, string, string) error { return nil },
+		RequestLifecycle:    func(context.Context) {},
+	})
+	<-recoveryDone
+	if err != nil || j.State != JournalStateCommitted {
+		t.Fatalf("expected live rotation to COMMIT, got j=%+v err=%v", j, err)
+	}
+	if recErr != nil || recFlag {
+		t.Fatalf("concurrent recovery must NOT roll back live rotation (recFlag=%v recJournal=%+v recErr=%v)", recFlag, recJournal, recErr)
+	}
+	if !lockFreeDuringProbe {
+		t.Fatal("expected LifecycleLockPath to be free during ProbeUCentral")
+	}
+	if cur := currentGenerationName(f.deviceDir); cur == gen1 {
+		t.Fatalf("expected new active generation after live commit, got %s", cur)
+	}
+}
+
+func TestRecoverAbandonedPreparedRotation(t *testing.T) {
+	f := newLifecycleFixture(t, true, true)
+	gen1 := installGenCert(t, f, f.now.Add(-time.Hour), f.now.Add(180*24*time.Hour))
+	gen2 := installGenCert(t, f, f.now.Add(-time.Hour), f.now.Add(180*24*time.Hour))
+	journalPath := filepath.Join(t.TempDir(), "operational-rotation.json")
+	rebootMarker := filepath.Join(t.TempDir(), "reboot-required")
+	opts := RenewalOptions{
+		DeviceCertsDir:     f.deviceDir,
+		JournalPath:        journalPath,
+		LifecycleLockPath:  f.lockPath,
+		RebootRequiredPath: rebootMarker,
+		Now:                func() time.Time { return f.now },
+	}
+	seedPrepared := func(curGen, candGen, prevGen string) {
+		_ = rollbackToGeneration(f.deviceDir, curGen)
+		_ = saveRotationJournal(journalPath, RotationJournal{
+			State:              JournalStatePrepared,
+			Generation:         candGen,
+			PreviousGeneration: prevGen,
+			Participants:       []string{"operational.pem", "operational.ca", "key.pem"},
+		})
+	}
+
+	// 1. Crash BEFORE symlink switch (current == gen1, PREPARED for gen2) -> keeps gen1, ROLLBACK_COMPLETED.
+	seedPrepared(gen1, gen2, gen1)
+	j, rec, err := RecoverAbandonedPreparedRotation(opts)
+	if err != nil || !rec || j.State != JournalStateRollbackCompleted || currentGenerationName(f.deviceDir) != gen1 {
+		t.Fatalf("before-switch recovery failed: rec=%v j=%+v cur=%s err=%v", rec, j, currentGenerationName(f.deviceDir), err)
+	}
+
+	// 2. Repeated run is safe/idempotent.
+	j, rec, err = RecoverAbandonedPreparedRotation(opts)
+	if err != nil || rec || j.State != JournalStateRollbackCompleted {
+		t.Fatalf("expected idempotent no-op, got rec=%v j=%+v err=%v", rec, j, err)
+	}
+
+	// 3. Crash AFTER symlink switch (current == gen2, PREPARED for gen2) -> rolls back to gen1.
+	seedPrepared(gen2, gen2, gen1)
+	j, rec, err = RecoverAbandonedPreparedRotation(opts)
+	if err != nil || !rec || j.State != JournalStateRollbackCompleted || currentGenerationName(f.deviceDir) != gen1 {
+		t.Fatalf("after-switch recovery failed: rec=%v j=%+v cur=%s err=%v", rec, j, currentGenerationName(f.deviceDir), err)
+	}
+
+	// 4. Reset marker takes precedence and leaves PREPARED untouched.
+	seedPrepared(gen2, gen2, gen1)
+	_ = os.WriteFile(rebootMarker, []byte("factory-reset\n"), 0o600)
+	if _, rec, err = RecoverAbandonedPreparedRotation(opts); err == nil || rec || currentGenerationName(f.deviceDir) != gen2 {
+		t.Fatalf("expected reset to block recovery keeping %s, got rec=%v cur=%s err=%v", gen2, rec, currentGenerationName(f.deviceDir), err)
+	}
+	_ = os.Remove(rebootMarker)
+
+	// 5. Superseding generation (gen3) is preserved while stale PREPARED journal is reconciled.
+	gen3 := installGenCert(t, f, f.now.Add(-time.Hour), f.now.Add(180*24*time.Hour))
+	seedPrepared(gen3, gen2, gen1)
+	j, rec, err = RecoverAbandonedPreparedRotation(opts)
+	if err != nil || !rec || j.State != JournalStateRollbackCompleted || currentGenerationName(f.deviceDir) != gen3 {
+		t.Fatalf("expected superseding %s preserved, got rec=%v j=%+v cur=%s err=%v", gen3, rec, j, currentGenerationName(f.deviceDir), err)
+	}
+
+	// 6. Failed recovery (missing prevGen) returns error and keeps PREPARED (retryable).
+	seedPrepared(gen2, gen2, "999")
+	if j, rec, err = RecoverAbandonedPreparedRotation(opts); err == nil || rec || j.State != JournalStatePrepared {
+		t.Fatalf("expected failed recovery to keep PREPARED, got rec=%v j=%+v err=%v", rec, j, err)
+	}
+}

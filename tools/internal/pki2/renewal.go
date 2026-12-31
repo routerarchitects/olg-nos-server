@@ -238,19 +238,16 @@ func RotateOperationalCredentials(ctx context.Context, opts RenewalOptions) (*Ro
 		Sleep:             opts.Sleep,
 	}
 
-	// Phase 2: Stage new generation outside the lock, then acquire the shared lifecycle lock
-	// to re-verify no reset is in progress and `current` still matches `prevGen` before persisting
-	// PREPARED and switching the active `current` symlink.
-	var preparedSaved bool
+	// Phase 2/3: Stage new generation outside the lock, then hold ONE short LifecycleLockPath
+	// critical section across reset/previous-generation checks, PREPARED write, symlink switch,
+	// directory fsync, candidate verification, and FILES_INSTALLED (+ probe_boot_id) write.
+	// EST calls and consumer probes stay completely outside the lock.
+	var preparedSaved, filesInstalledSaved bool
 	var journal RotationJournal
 	estOpts.BeforeActivate = func(serial, candidateGen string) error {
 		return withAuthLock(opts.LifecycleLockPath, 10*time.Second, func() error {
-			if strings.TrimSpace(opts.RebootRequiredPath) != "" {
-				if _, statErr := os.Stat(opts.RebootRequiredPath); statErr == nil {
-					return fmt.Errorf("rotation aborted: reset/reboot marker %q is present", opts.RebootRequiredPath)
-				} else if !os.IsNotExist(statErr) {
-					return fmt.Errorf("rotation aborted: stat reboot marker %q: %w", opts.RebootRequiredPath, statErr)
-				}
+			if err := ensureNotResetting(opts.RebootRequiredPath, "rotation aborted"); err != nil {
+				return err
 			}
 			if cur := currentGenerationName(opts.DeviceCertsDir); cur != prevGen {
 				return fmt.Errorf("rotation aborted: active generation changed from %q to %q", prevGen, cur)
@@ -270,13 +267,51 @@ func RotateOperationalCredentials(ctx context.Context, opts RenewalOptions) (*Ro
 			return nil
 		})
 	}
+	estOpts.ActivateFn = func(serial, candidateGen string, installFn func() error) error {
+		return withAuthLock(opts.LifecycleLockPath, 10*time.Second, func() error {
+			if err := ensureNotResetting(opts.RebootRequiredPath, "rotation aborted"); err != nil {
+				return err
+			}
+			if cur := currentGenerationName(opts.DeviceCertsDir); cur != prevGen {
+				return fmt.Errorf("rotation aborted: active generation changed from %q to %q", prevGen, cur)
+			}
+			journal = RotationJournal{
+				State:              JournalStatePrepared,
+				Generation:         candidateGen,
+				PreviousGeneration: prevGen,
+				Participants:       []string{"operational.pem", "operational.ca", "key.pem"},
+				Serial:             serial,
+				UpdatedAt:          opts.Now().UTC().Format(time.RFC3339),
+			}
+			if err := saveRotationJournal(opts.JournalPath, journal); err != nil {
+				return err
+			}
+			preparedSaved = true
+			if err := installFn(); err != nil {
+				return err
+			}
+			if cur := currentGenerationName(opts.DeviceCertsDir); cur != candidateGen {
+				return fmt.Errorf("rotation aborted: installed generation %q does not match candidate %q", cur, candidateGen)
+			}
+			journal.State = JournalStateFilesInstalled
+			if bid := firstNonEmpty(opts.LiveBootID, ReadLiveBootID()); bid != "" {
+				journal.ProbeBootID = bid
+			}
+			journal.UpdatedAt = opts.Now().UTC().Format(time.RFC3339)
+			if err := saveRotationJournal(opts.JournalPath, journal); err != nil {
+				return err
+			}
+			filesInstalledSaved = true
+			return nil
+		})
+	}
 
 	res, err := opts.ReenrollFn(ctx, estOpts)
 	if err != nil {
 		return nil, fmt.Errorf("phase 1/3 reenroll: %w", err)
 	}
 	newGen := currentGenerationName(opts.DeviceCertsDir)
-	if !preparedSaved {
+	if !preparedSaved || !filesInstalledSaved {
 		if err := withAuthLock(opts.LifecycleLockPath, 10*time.Second, func() error {
 			if err := ensureNotResetting(opts.RebootRequiredPath, "rotation aborted"); err != nil {
 				return err
@@ -284,41 +319,101 @@ func RotateOperationalCredentials(ctx context.Context, opts RenewalOptions) (*Ro
 			if cur := currentGenerationName(opts.DeviceCertsDir); cur != newGen {
 				return fmt.Errorf("rotation aborted: active generation changed from %q to %q", newGen, cur)
 			}
-			journal = RotationJournal{
-				State:              JournalStatePrepared,
-				Generation:         newGen,
-				PreviousGeneration: prevGen,
-				Participants:       []string{"operational.pem", "operational.ca", "key.pem"},
-				Serial:             res.Serial,
-				UpdatedAt:          now.Format(time.RFC3339),
+			if !preparedSaved {
+				journal = RotationJournal{
+					State:              JournalStatePrepared,
+					Generation:         newGen,
+					PreviousGeneration: prevGen,
+					Participants:       []string{"operational.pem", "operational.ca", "key.pem"},
+					Serial:             res.Serial,
+					UpdatedAt:          now.Format(time.RFC3339),
+				}
+				if err := saveRotationJournal(opts.JournalPath, journal); err != nil {
+					return err
+				}
+				preparedSaved = true
 			}
+			journal.State = JournalStateFilesInstalled
+			if bid := firstNonEmpty(opts.LiveBootID, ReadLiveBootID()); bid != "" {
+				journal.ProbeBootID = bid
+			}
+			journal.UpdatedAt = opts.Now().UTC().Format(time.RFC3339)
 			return saveRotationJournal(opts.JournalPath, journal)
 		}); err != nil {
 			return nil, err
 		}
 	}
 
-	// Phase 3: Files installed (current symlink switched atomically by ReenrollOperational).
-	// Record the current kernel boot_id so olg-pki2.service does not prematurely roll back
-	// an active same-boot rotation probe when ProbeUCentral triggers lifecycle reconciliation.
-	if err := withAuthLock(opts.LifecycleLockPath, 10*time.Second, func() error {
-		if err := ensureNotResetting(opts.RebootRequiredPath, "rotation aborted"); err != nil {
+	return finalizeRotationProbes(ctx, opts, journal, prevGen, newGen)
+}
+
+// RecoverAbandonedPreparedRotation recovers a PREPARED transaction abandoned by a crash or
+// termination before FILES_INSTALLED was written. Because RotateOperationalCredentials holds
+// LifecycleLockPath continuously across PREPARED -> symlink switch -> fsync -> FILES_INSTALLED,
+// acquiring LifecycleLockPath proves no writer is inside that critical section.
+// Returns (journal, recovered, err):
+//   - recovered == true, err == nil: journal is now ROLLBACK_COMPLETED and `current` is consistent
+//     (caller may proceed to expiry check / renewal / Birth handoff).
+//   - recovered == false, err == nil: journal was absent or already moved past PREPARED concurrently.
+//   - err != nil: reset marker, lock contention, or recovery failure (remains retryable).
+func RecoverAbandonedPreparedRotation(opts RenewalOptions) (*RotationJournal, bool, error) {
+	opts = opts.withDefaults()
+	var out *RotationJournal
+	recovered := false
+	lockErr := withAuthLock(opts.LifecycleLockPath, 10*time.Second, func() error {
+		if err := ensureNotResetting(opts.RebootRequiredPath, "prepared recovery aborted"); err != nil {
 			return err
 		}
-		if cur := currentGenerationName(opts.DeviceCertsDir); cur != newGen {
-			return fmt.Errorf("rotation aborted: active generation changed from %q to %q", newGen, cur)
+		raw, err := os.ReadFile(opts.JournalPath)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return fmt.Errorf("read rotation journal %q: %w", opts.JournalPath, err)
 		}
-		journal.State = JournalStateFilesInstalled
-		if bid := firstNonEmpty(opts.LiveBootID, ReadLiveBootID()); bid != "" {
-			journal.ProbeBootID = bid
+		var journal RotationJournal
+		if err := json.Unmarshal(raw, &journal); err != nil {
+			return fmt.Errorf("parse rotation journal %q: %w", opts.JournalPath, err)
 		}
+		if journal.State != JournalStatePrepared {
+			out = &journal
+			return nil
+		}
+		cur := currentGenerationName(opts.DeviceCertsDir)
+		// Preserve any superseding generation installed outside this abandoned transaction.
+		if cur != "" && cur != journal.Generation && cur != journal.PreviousGeneration {
+			journal.State = JournalStateRollbackCompleted
+			journal.ProbeBootID = ""
+			journal.LastError = fmt.Sprintf("superseded abandoned PREPARED rotation %q; preserving active generation %q", journal.Generation, cur)
+			journal.UpdatedAt = opts.Now().UTC().Format(time.RFC3339)
+			if err := saveRotationJournal(opts.JournalPath, journal); err != nil {
+				return err
+			}
+			out = &journal
+			recovered = true
+			return nil
+		}
+		if strings.TrimSpace(journal.PreviousGeneration) == "" {
+			out = &journal
+			return fmt.Errorf("cannot recover abandoned PREPARED rotation %q: previous_generation is empty", journal.Generation)
+		}
+		if err := rollbackToGeneration(opts.DeviceCertsDir, journal.PreviousGeneration); err != nil {
+			out = &journal
+			return fmt.Errorf("recover abandoned PREPARED rotation %q to %q: %w", journal.Generation, journal.PreviousGeneration, err)
+		}
+		journal.State = JournalStateRollbackCompleted
+		journal.ProbeBootID = ""
+		journal.LastError = fmt.Sprintf("recovered abandoned PREPARED rotation %q back to %q", journal.Generation, journal.PreviousGeneration)
 		journal.UpdatedAt = opts.Now().UTC().Format(time.RFC3339)
-		return saveRotationJournal(opts.JournalPath, journal)
-	}); err != nil {
-		return nil, err
-	}
-
-	return finalizeRotationProbes(ctx, opts, journal, prevGen, newGen)
+		if err := saveRotationJournal(opts.JournalPath, journal); err != nil {
+			out = &journal
+			return err
+		}
+		out = &journal
+		recovered = true
+		return nil
+	})
+	return out, recovered, lockErr
 }
 
 func ensureNotResetting(rebootRequiredPath, prefix string) error {
@@ -904,7 +999,13 @@ func reenrollOperationalDurable(ctx context.Context, opts ESTClientOptions, pend
 			return opts.BeforeActivate(serial, newGen)
 		}
 	}
-	opPEMPath, opCAPath, keyPEMPath, err := installOperationalCredentialsWithHook(opts.DeviceCertsDir, leaf, intermediates, opKeyPEM, beforeActivate)
+	var activateFn func(newGen string, installFn func() error) error
+	if opts.ActivateFn != nil {
+		activateFn = func(newGen string, installFn func() error) error {
+			return opts.ActivateFn(serial, newGen, installFn)
+		}
+	}
+	opPEMPath, opCAPath, keyPEMPath, err := installOperationalCredentialsWithActivate(opts.DeviceCertsDir, leaf, intermediates, opKeyPEM, beforeActivate, activateFn)
 	if err != nil {
 		return nil, err
 	}
